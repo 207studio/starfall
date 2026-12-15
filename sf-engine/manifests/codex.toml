@@ -1,0 +1,11 @@
+id = "codex"
+display_name = "Codex (ChatGPT Subscription)"
+binary = "codex"
+transport = "json_rpc"
+args = ["app-server"]
+priority = 100
+subscription_zero_token = true
+auth_hints = ["~/.codex/auth.json","~/.codex/config.toml"]
+supports_image = true
+supports_steer = true
+model_flag = "-m"

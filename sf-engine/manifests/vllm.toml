@@ -1,0 +1,7 @@
+id = "vllm"
+display_name = "vLLM (Local)"
+binary = "vllm"
+transport = "direct_http"
+endpoint = "http://127.0.0.1:8000/v1/chat/completions"
+priority = 40
+subscription_zero_token = true

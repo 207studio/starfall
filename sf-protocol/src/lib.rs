@@ -1,0 +1,591 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub type Id = String;
+pub type TimestampMs = i64;
+
+pub fn new_id() -> Id {
+    ulid::Ulid::new().to_string().to_ascii_lowercase()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub const fn center(self) -> Point {
+        Point {
+            x: self.x + (self.w as i32) / 2,
+            y: self.y + (self.h as i32) / 2,
+        }
+    }
+
+    pub const fn area(self) -> u64 {
+        (self.w as u64) * (self.h as u64)
+    }
+
+    pub const fn contains(self, p: Point) -> bool {
+        p.x >= self.x
+            && p.y >= self.y
+            && p.x < self.x + (self.w as i32)
+            && p.y < self.y + (self.h as i32)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub id: u32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub scale_factor: f32,
+    pub origin_x: i32,
+    pub origin_y: i32,
+}
+
+impl Default for DisplayInfo {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            width_px: 1280,
+            height_px: 800,
+            width_pt: 1280.0,
+            height_pt: 800.0,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiRole {
+    Window,
+    Button,
+    TextField,
+    TextArea,
+    SearchField,
+    Link,
+    MenuItem,
+    Tab,
+    CheckBox,
+    RadioButton,
+    ComboBox,
+    List,
+    ListItem,
+    StaticText,
+    Image,
+    Group,
+    ScrollArea,
+    Toolbar,
+    Dialog,
+    Unknown,
+}
+
+impl UiRole {
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Window => "win",
+            Self::Button => "btn",
+            Self::TextField => "input",
+            Self::TextArea => "textarea",
+            Self::SearchField => "search",
+            Self::Link => "link",
+            Self::MenuItem => "menu",
+            Self::Tab => "tab",
+            Self::CheckBox => "check",
+            Self::RadioButton => "radio",
+            Self::ComboBox => "combo",
+            Self::List => "list",
+            Self::ListItem => "item",
+            Self::StaticText => "text",
+            Self::Image => "img",
+            Self::Group => "grp",
+            Self::ScrollArea => "scroll",
+            Self::Toolbar => "bar",
+            Self::Dialog => "dlg",
+            Self::Unknown => "node",
+        }
+    }
+
+    pub const fn is_interactive(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::TextField
+                | Self::TextArea
+                | Self::SearchField
+                | Self::Link
+                | Self::MenuItem
+                | Self::Tab
+                | Self::CheckBox
+                | Self::RadioButton
+                | Self::ComboBox
+                | Self::ListItem
+        )
+    }
+
+    pub const fn is_text_input(self) -> bool {
+        matches!(
+            self,
+            Self::TextField | Self::TextArea | Self::SearchField | Self::ComboBox
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiNode {
+    pub ref_id: String,
+    pub role: UiRole,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub bounds: Rect,
+    pub enabled: bool,
+    pub focused: bool,
+    pub secure: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    pub children_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiTreeSnapshot {
+    pub epoch: u64,
+    pub seq: u64,
+    pub timestamp_ms: TimestampMs,
+    pub app_name: String,
+    pub app_pid: u32,
+    pub window_title: String,
+    pub display: DisplayInfo,
+    pub nodes: Vec<UiNode>,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UiDelta {
+    Full(UiTreeSnapshot),
+    Patch {
+        base_hash: String,
+        new_hash: String,
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        added: Vec<UiNode>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        updated: Vec<UiNode>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focused_ref: Option<String>,
+    },
+    Unchanged {
+        hash: String,
+        seq: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerceptionTier {
+    SemanticDiff,
+    DirtyTileVision,
+    FullKeyframe,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerceptionPacket {
+    pub tier: PerceptionTier,
+    pub delta: UiDelta,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_rects: Vec<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_jpeg_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_bounds: Option<Rect>,
+    pub ax_coverage: f32,
+    pub estimated_tokens: usize,
+    pub baseline_video_tokens: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    #[default]
+    DryRun,
+    Background,
+    Drive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ActionCommand {
+    ClickRef {
+        target_ref: String,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        count: u8,
+    },
+    TypeRef {
+        target_ref: String,
+        text: String,
+    },
+    FocusRef {
+        target_ref: String,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        count: u8,
+    },
+    DoubleClick {
+        x: i32,
+        y: i32,
+    },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    Type {
+        text: String,
+    },
+    Press {
+        keys: Vec<String>,
+    },
+    Hold {
+        key: String,
+    },
+    Release {
+        key: String,
+    },
+    HoldMouse {
+        #[serde(default)]
+        button: MouseButton,
+    },
+    ReleaseMouse,
+    Wait {
+        ms: u32,
+    },
+    Inspect {
+        rect: Rect,
+    },
+    Say {
+        text: String,
+    },
+    Note {
+        text: String,
+    },
+    Done {
+        summary: String,
+    },
+}
+
+const fn default_click_count() -> u8 {
+    1
+}
+
+impl ActionCommand {
+    pub const fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::ClickRef { .. }
+                | Self::TypeRef { .. }
+                | Self::FocusRef { .. }
+                | Self::Click { .. }
+                | Self::DoubleClick { .. }
+                | Self::Drag { .. }
+                | Self::Scroll { .. }
+                | Self::Type { .. }
+                | Self::Press { .. }
+                | Self::Hold { .. }
+                | Self::HoldMouse { .. }
+        )
+    }
+
+    pub const fn verb(&self) -> &'static str {
+        match self {
+            Self::ClickRef { .. } | Self::Click { .. } => "click",
+            Self::TypeRef { .. } | Self::Type { .. } => "type",
+            Self::FocusRef { .. } => "focus",
+            Self::DoubleClick { .. } => "double",
+            Self::Move { .. } => "move",
+            Self::Drag { .. } => "drag",
+            Self::Scroll { .. } => "scroll",
+            Self::Press { .. } => "press",
+            Self::Hold { .. } | Self::HoldMouse { .. } => "hold",
+            Self::Release { .. } | Self::ReleaseMouse => "release",
+            Self::Wait { .. } => "wait",
+            Self::Inspect { .. } => "inspect",
+            Self::Say { .. } => "say",
+            Self::Note { .. } => "note",
+            Self::Done { .. } => "done",
+        }
+    }
+
+    pub fn target_ref(&self) -> Option<&str> {
+        match self {
+            Self::ClickRef { target_ref, .. }
+            | Self::TypeRef { target_ref, .. }
+            | Self::FocusRef { target_ref } => Some(target_ref.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyAction {
+    Allow,
+    Confirm,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SafetyVerdict {
+    pub action: SafetyAction,
+    pub reason: String,
+    pub risk_score: f32,
+    pub rule_id: String,
+    pub elapsed_us: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionTelemetry {
+    pub seq: u64,
+    pub command_verb: String,
+    pub via: String,
+    pub observe_us: u64,
+    pub diff_us: u64,
+    pub infer_us: u64,
+    pub safety_us: u64,
+    pub dispatch_us: u64,
+    pub settle_us: u64,
+    pub tokens_used: usize,
+    pub tokens_saved: usize,
+}
+
+impl ActionTelemetry {
+    pub const fn total_us(&self) -> u64 {
+        self.observe_us + self.diff_us + self.infer_us + self.safety_us + self.dispatch_us + self.settle_us
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineTransport {
+    JsonRpc,
+    StreamJson,
+    Acp,
+    Pty,
+    DirectHttp,
+    BuiltinDemo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub id: String,
+    pub display_name: String,
+    pub binary: String,
+    pub transport: EngineTransport,
+    pub installed: bool,
+    pub auth_ready: bool,
+    pub subscription_zero_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    pub priority: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionState {
+    pub accessibility: bool,
+    pub screen_recording: bool,
+    pub input_monitoring: bool,
+    pub tier0_ax_ready: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub os: String,
+    pub arch: String,
+    pub permissions: PermissionState,
+    pub engines: Vec<EngineStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_engine: Option<String>,
+    pub first_run_clicks_required: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRunRequest {
+    pub task: String,
+    #[serde(default)]
+    pub mode: InputMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_app: Option<String>,
+    #[serde(default = "default_max_turns")]
+    pub max_turns: u32,
+}
+
+const fn default_max_turns() -> u32 {
+    8
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Idle,
+    Running,
+    NeedsConfirmation,
+    Paused,
+    Stopped,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRunStatus {
+    pub run_id: Id,
+    pub state: RunState,
+    pub mode: InputMode,
+    pub engine: String,
+    pub turn: u32,
+    pub commands_executed: u32,
+    pub tokens_used: usize,
+    pub tokens_saved: usize,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SessionEvent {
+    StatusChanged {
+        status: TaskRunStatus,
+    },
+    Perception {
+        tier: PerceptionTier,
+        ax_coverage: f32,
+        tokens_used: usize,
+        tokens_saved: usize,
+        dirty_rects: Vec<Rect>,
+    },
+    CommandPlanned {
+        seq: u64,
+        command: ActionCommand,
+    },
+    SafetyChecked {
+        seq: u64,
+        verdict: SafetyVerdict,
+    },
+    CommandExecuted {
+        seq: u64,
+        ok: bool,
+        via: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        observed: BTreeMap<String, String>,
+        telemetry: ActionTelemetry,
+    },
+    Say {
+        text: String,
+    },
+    ConfirmationRequired {
+        confirmation_id: Id,
+        command: ActionCommand,
+        verdict: SafetyVerdict,
+        timeout_ms: u64,
+    },
+    Killed {
+        reason: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_geometry_and_command_serialization_round_trip() {
+        let rect = Rect::new(100, 200, 80, 40);
+        assert_eq!(rect.center(), Point { x: 140, y: 220 });
+        assert_eq!(rect.area(), 3200);
+        assert!(rect.contains(Point { x: 100, y: 200 }));
+        assert!(!rect.contains(Point { x: 180, y: 240 }));
+
+        let cmd = ActionCommand::ClickRef {
+            target_ref: "@e2".into(),
+            button: MouseButton::Left,
+            count: 1,
+        };
+        assert!(cmd.is_mutating());
+        assert_eq!(cmd.target_ref(), Some("@e2"));
+        let json = serde_json::to_string(&cmd).unwrap();
+        let decoded: ActionCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, cmd);
+    }
+
+    #[test]
+    fn ui_delta_and_session_event_round_trip() {
+        let ev = SessionEvent::SafetyChecked {
+            seq: 1,
+            verdict: SafetyVerdict {
+                action: SafetyAction::Confirm,
+                reason: "confirm irreversible action".into(),
+                risk_score: 0.8,
+                rule_id: "semantic.send".into(),
+                elapsed_us: 12,
+            },
+        };
+        let s = serde_json::to_string(&ev).unwrap();
+        let back: SessionEvent = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, ev);
+    }
+}

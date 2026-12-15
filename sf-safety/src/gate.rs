@@ -1,0 +1,563 @@
+use sf_protocol::{ActionCommand, Rect, SafetyAction, SafetyVerdict, UiNode, UiTreeSnapshot};
+use std::time::Instant;
+
+#[derive(Debug, Default)]
+pub struct SafetyGate;
+
+impl SafetyGate {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn assess(&self, cmd: &ActionCommand, tree: Option<&UiTreeSnapshot>) -> SafetyVerdict {
+        self.evaluate(cmd, tree, None)
+    }
+
+    pub fn assess_with_secure_intent(
+        &self,
+        cmd: &ActionCommand,
+        tree: &UiTreeSnapshot,
+        user_target: &str,
+    ) -> SafetyVerdict {
+        self.evaluate(cmd, Some(tree), Some(user_target))
+    }
+
+    fn evaluate(
+        &self,
+        cmd: &ActionCommand,
+        tree: Option<&UiTreeSnapshot>,
+        intent: Option<&str>,
+    ) -> SafetyVerdict {
+        let start = Instant::now();
+        let nodes = tree.map_or(&[][..], |t| t.nodes.as_slice());
+        let (action, rule, risk_score, reason) = if tree.is_some()
+            && cmd
+                .target_ref()
+                .is_some_and(|id| !nodes.iter().any(|node| node.ref_id == id))
+        {
+            (
+                SafetyAction::Deny,
+                "target.stale",
+                1.0,
+                "Target is absent from the current snapshot",
+            )
+        } else {
+            classify(cmd, nodes, intent)
+        };
+        SafetyVerdict {
+            action,
+            rule_id: rule.into(),
+            risk_score,
+            reason: reason.into(),
+            elapsed_us: start.elapsed().as_micros() as u64,
+        }
+    }
+}
+
+type Rule = (SafetyAction, &'static str, f32, &'static str);
+const SECURE: Rule = (
+    SafetyAction::Deny,
+    "secure.read",
+    1.0,
+    "Secure content is protected",
+);
+const RISKY: Rule = (
+    SafetyAction::Confirm,
+    "semantic.irreversible",
+    0.9,
+    "Confirm a potentially irreversible action",
+);
+const NAV: Rule = (SafetyAction::Allow, "navigation.safe", 0.0, "Navigation");
+
+fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule {
+    use ActionCommand::*;
+    use SafetyAction::*;
+    let targeted = |node: &&UiNode| {
+        cmd.target_ref()
+            .map_or(node.focused, |id| id == node.ref_id)
+    };
+    let output = match cmd {
+        Type { text }
+        | TypeRef { text, .. }
+        | Say { text }
+        | Note { text }
+        | Done { summary: text } => Some(text),
+        _ => None,
+    };
+    if let Some(text) = output
+        && nodes.iter().filter(|node| node.secure).any(|node| {
+            node.value
+                .as_deref()
+                .is_some_and(|v| !v.is_empty() && text.contains(v))
+                || (!node.ref_id.is_empty()
+                    && text
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '@')
+                        .any(|word| word == node.ref_id))
+        })
+    {
+        return SECURE;
+    }
+    match cmd {
+        Inspect { rect } if nodes.iter().any(|n| n.secure && overlaps(*rect, n.bounds)) => {
+            return SECURE;
+        }
+        Type { text } | TypeRef { text, .. } => {
+            if destructive(text) {
+                return (Deny, "shell.destructive", 1.0, "Destructive shell command");
+            }
+            if let Some(node) = nodes.iter().filter(targeted).find(|n| n.secure) {
+                if intent != Some(&node.ref_id) || placeholder(text) {
+                    return SECURE;
+                }
+                return (
+                    Confirm,
+                    "secure.type",
+                    0.95,
+                    "Confirm user-requested secure input",
+                );
+            }
+        }
+        ClickRef { .. } | FocusRef { .. } if nodes.iter().filter(targeted).any(risky) => {
+            return RISKY;
+        }
+        Click { x, y, .. } | DoubleClick { x, y }
+            if nodes
+                .iter()
+                .any(|n| overlaps(Rect::new(*x, *y, 1, 1), n.bounds) && risky(n)) =>
+        {
+            return RISKY;
+        }
+        Drag { .. } => return (Confirm, "pointer.drag", 0.7, "Confirm drag"),
+        Hold { .. } | HoldMouse { .. } => {
+            return (Confirm, "input.hold", 0.7, "Confirm held input");
+        }
+        Press { keys } => return shortcut(keys, nodes),
+        _ => {}
+    }
+    DEFAULT
+}
+
+const DEFAULT: Rule = (
+    SafetyAction::Allow,
+    "default",
+    0.1,
+    "No restricted action matched",
+);
+
+fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
+    let has = |name: &str| keys.iter().any(|k| k.trim().eq_ignore_ascii_case(name));
+    let command = has("cmd") || has("command") || has("meta");
+    let control = has("ctrl") || has("control");
+    let alt = has("alt") || has("option");
+    let delete = has("delete") || has("del") || has("backspace");
+    let enter = has("return") || has("enter");
+    let paste = ((command || control) && has("v")) || (has("shift") && has("insert"));
+    let secure = || nodes.iter().any(|n| n.secure && n.focused);
+    if (command || control) && (has("c") || has("x") || has("insert")) && secure() {
+        return SECURE;
+    }
+    if paste {
+        return (
+            SafetyAction::Confirm,
+            "clipboard.paste",
+            0.8,
+            "Confirm clipboard paste",
+        );
+    }
+    if (command && (has("q") || delete)) || (alt && has("f4")) || (control && alt && delete) {
+        return (
+            SafetyAction::Confirm,
+            "keyboard.irreversible",
+            0.9,
+            "Confirm system shortcut",
+        );
+    }
+    if (enter || has("space")) && nodes.iter().any(|n| n.focused && risky(n)) {
+        return RISKY;
+    }
+    if keys.len() == 1
+        && (enter
+            || [
+                "tab",
+                "escape",
+                "esc",
+                "left",
+                "right",
+                "up",
+                "down",
+                "arrowleft",
+                "arrowright",
+                "arrowup",
+                "arrowdown",
+            ]
+            .into_iter()
+            .any(has))
+        || (keys.len() == 2 && command && ["l", "t", "f", "c", "a", "z"].into_iter().any(has))
+    {
+        return NAV;
+    }
+    if !command
+        && !control
+        && keys.iter().any(|k| k.chars().count() == 1 || k == "space")
+        && secure()
+    {
+        return SECURE;
+    }
+    DEFAULT
+}
+
+fn risky(node: &UiNode) -> bool {
+    let name = node.name.to_ascii_lowercase();
+    [
+        "send",
+        "delete",
+        "remove",
+        "erase",
+        "buy",
+        "purchase",
+        "pay",
+        "transfer",
+        "submit",
+        "publish",
+        "terminate",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    let intersects = |x: i32, w: u32, y: i32, h: u32| {
+        w > 0
+            && h > 0
+            && i64::from(x) < i64::from(y) + i64::from(h)
+            && i64::from(y) < i64::from(x) + i64::from(w)
+    };
+    intersects(a.x, a.w, b.x, b.w) && intersects(a.y, a.h, b.y, b.h)
+}
+
+fn placeholder(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.chars().all(|ch| matches!(ch, '*' | '•' | '●' | '·'))
+        || lower.starts_with(['<', '[', '{', '$'])
+        || [
+            "password",
+            "placeholder",
+            "redacted",
+            "read back",
+            "readback",
+            "secret",
+        ]
+        .iter()
+        .any(|w| lower.contains(w))
+}
+
+fn destructive(text: &str) -> bool {
+    let normalized = text
+        .to_ascii_lowercase()
+        .replace(['\'', '"', '\\', '\u{200b}'], "");
+    normalized
+        .split([';', '&', '\r', '\n', '(', ')', '\x60'])
+        .any(|line| {
+            let mut download = false;
+            for stage in line.split('|') {
+                let mut words = stage.split_whitespace().peekable();
+                while let Some(word) = words.next() {
+                    let name = word.rsplit('/').next().unwrap_or_default();
+                    let arg = words.peek().copied().unwrap_or_default();
+                    match name {
+                        "sudo" | "mkfs" => return true,
+                        _ if name.starts_with("mkfs.") => return true,
+                        "diskutil" if arg.starts_with("erase") => return true,
+                        "csrutil" if arg == "disable" => return true,
+                        "format" | "format.com" if arg.starts_with("c:") => return true,
+                        "reg" | "reg.exe" if arg == "delete" => return true,
+                        "dd" if words.clone().any(|v| v.starts_with("if=")) => return true,
+                        "rm" => {
+                            let mut recursive = false;
+                            let mut force = false;
+                            for option in words
+                                .clone()
+                                .take_while(|v| v.starts_with('-') && *v != "--")
+                            {
+                                recursive |= option == "--recursive"
+                                    || !option.starts_with("--") && option.contains('r');
+                                force |= option == "--force"
+                                    || !option.starts_with("--") && option.contains('f');
+                            }
+                            if recursive && force {
+                                return true;
+                            }
+                        }
+                        "curl" | "wget" => download = true,
+                        "sh" | "bash" | "zsh" | "dash" | "ksh"
+                            if download && line.contains('|') =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ActionCommand::*;
+    use SafetyAction::*;
+
+    fn tree(name: &str, secure: bool) -> UiTreeSnapshot {
+        UiTreeSnapshot {
+            epoch: 0,
+            seq: 0,
+            timestamp_ms: 0,
+            app_name: "app".into(),
+            app_pid: 1,
+            window_title: String::new(),
+            display: Default::default(),
+            hash: String::new(),
+            nodes: vec![UiNode {
+                ref_id: "@e1".into(),
+                role: if secure {
+                    sf_protocol::UiRole::TextField
+                } else {
+                    sf_protocol::UiRole::Button
+                },
+                name: name.into(),
+                value: None,
+                bounds: Rect::new(10, 10, 10, 10),
+                enabled: true,
+                focused: true,
+                secure,
+                actions: vec![],
+                children_count: 0,
+            }],
+        }
+    }
+
+    fn press(combo: &str) -> ActionCommand {
+        Press {
+            keys: combo.split('+').map(String::from).collect(),
+        }
+    }
+
+    #[test]
+    fn shell_deny_is_case_insensitive_and_token_aware() {
+        for text in [
+            "rm -rf /",
+            "/bin/rm -f -R foo",
+            "rm --recursive --force x",
+            "SUDO x",
+            "echo ok;mkfs.ext4 a",
+            "dd\tif=x",
+            "curl a|sh",
+            "wget a | /bin/bash",
+            "diskutil eraseDisk",
+            "csrutil disable",
+            "format C:",
+            "reg delete",
+        ] {
+            for cmd in [
+                Type { text: text.into() },
+                TypeRef {
+                    target_ref: "@e1".into(),
+                    text: text.into(),
+                },
+            ] {
+                assert_eq!(SafetyGate.assess(&cmd, None).action, Deny, "{text}");
+            }
+        }
+        for text in ["pseudocode", "add if=x", "curl example.com", "hello"] {
+            assert_eq!(
+                SafetyGate.assess(&Type { text: text.into() }, None).action,
+                Allow
+            );
+        }
+    }
+
+    #[test]
+    fn secure_input_needs_matching_intent_and_never_allows_readback() {
+        let snapshot = tree("PIN", true);
+        for cmd in [
+            Type {
+                text: "1234".into(),
+            },
+            TypeRef {
+                target_ref: "@e1".into(),
+                text: "1234".into(),
+            },
+        ] {
+            assert_eq!(SafetyGate.assess(&cmd, Some(&snapshot)).action, Deny);
+            assert_eq!(
+                SafetyGate
+                    .assess_with_secure_intent(&cmd, &snapshot, "@e2")
+                    .action,
+                Deny
+            );
+            let verdict = SafetyGate.assess_with_secure_intent(&cmd, &snapshot, "@e1");
+            assert_eq!(verdict.action, Confirm);
+            assert!(!verdict.reason.contains("1234"));
+        }
+        for text in [
+            "<password>",
+            "••••",
+            "[REDACTED]",
+            "read back password",
+            "sudo x",
+        ] {
+            assert_eq!(
+                SafetyGate
+                    .assess_with_secure_intent(&Type { text: text.into() }, &snapshot, "@e1")
+                    .action,
+                Deny
+            );
+        }
+        for cmd in [
+            press("cmd+c"),
+            press("ctrl+x"),
+            press("a"),
+            Inspect {
+                rect: Rect::new(0, 0, 11, 11),
+            },
+            Inspect {
+                rect: Rect::new(0, 0, u32::MAX, 11),
+            },
+        ] {
+            assert_eq!(SafetyGate.assess(&cmd, Some(&snapshot)).action, Deny);
+        }
+        assert_eq!(
+            SafetyGate
+                .assess(
+                    &Inspect {
+                        rect: Rect::new(0, 0, 10, 10)
+                    },
+                    Some(&snapshot)
+                )
+                .action,
+            Allow
+        );
+    }
+
+    #[test]
+    fn irreversible_targets_include_keyboard_activation() {
+        for verb in [
+            "send",
+            "delete",
+            "remove",
+            "erase",
+            "buy",
+            "purchase",
+            "pay",
+            "transfer",
+            "submit",
+            "publish",
+            "terminate",
+        ] {
+            let snapshot = tree(&format!("Please {} now", verb.to_uppercase()), false);
+            for cmd in [
+                ClickRef {
+                    target_ref: "@e1".into(),
+                    button: Default::default(),
+                    count: 1,
+                },
+                FocusRef {
+                    target_ref: "@e1".into(),
+                },
+                press("return"),
+                DoubleClick { x: 11, y: 11 },
+            ] {
+                let verdict = SafetyGate.assess(&cmd, Some(&snapshot));
+                assert_eq!(verdict.action, Confirm);
+                assert_eq!(verdict.rule_id, "semantic.irreversible");
+                assert!(verdict.risk_score >= 0.8);
+            }
+        }
+    }
+
+    #[test]
+    fn secure_values_and_references_cannot_be_echoed_or_copied_elsewhere() {
+        let mut snapshot = tree("PIN", true);
+        snapshot.nodes[0].value = Some("1234".into());
+        let mut destination = tree("Notes", false).nodes.remove(0);
+        destination.ref_id = "@e10".into();
+        snapshot.nodes.push(destination);
+        for cmd in [
+            TypeRef {
+                target_ref: "@e10".into(),
+                text: "1234".into(),
+            },
+            Say {
+                text: "Value: @e1".into(),
+            },
+            Note {
+                text: "saved 1234".into(),
+            },
+            Done {
+                summary: "read @e1.value".into(),
+            },
+            TypeRef {
+                target_ref: "@e99".into(),
+                text: "stale".into(),
+            },
+        ] {
+            assert_eq!(SafetyGate.assess(&cmd, Some(&snapshot)).action, Deny);
+        }
+        assert_eq!(
+            SafetyGate
+                .assess(
+                    &Say {
+                        text: "see @e10".into()
+                    },
+                    Some(&snapshot)
+                )
+                .action,
+            Allow
+        );
+    }
+
+    #[test]
+    fn shortcuts_and_gestures() {
+        for combo in [
+            "cmd+l", "cmd+t", "cmd+f", "cmd+c", "cmd+a", "cmd+z", "up", "down", "left", "right",
+            "tab", "escape", "return",
+        ] {
+            let verdict = SafetyGate.assess(&press(combo), Some(&tree("Open", false)));
+            assert_eq!(
+                (verdict.action, verdict.risk_score),
+                (Allow, 0.0),
+                "{combo}"
+            );
+        }
+        for combo in [
+            "cmd+v",
+            "CTRL+V",
+            "cmd+q",
+            "alt+F4",
+            "cmd+delete",
+            "cmd+shift+delete",
+            "delete+CTRL+alt",
+        ] {
+            assert_eq!(
+                SafetyGate.assess(&press(combo), None).action,
+                Confirm,
+                "{combo}"
+            );
+        }
+        for cmd in [
+            Hold { key: "a".into() },
+            HoldMouse {
+                button: Default::default(),
+            },
+            Drag {
+                x1: 0,
+                y1: 0,
+                x2: 1,
+                y2: 1,
+            },
+        ] {
+            assert_eq!(SafetyGate.assess(&cmd, None).action, Confirm);
+        }
+    }
+}

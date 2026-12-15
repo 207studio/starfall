@@ -1,0 +1,335 @@
+use sf_protocol::{ActionCommand, MouseButton, Rect};
+
+#[derive(Debug, Default)]
+pub struct LineCommandParser {
+    pending: String,
+}
+
+impl LineCommandParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, chunk: &str) -> Vec<ActionCommand> {
+        let mut commands = Vec::new();
+        for part in chunk.split_inclusive('\n') {
+            self.pending.push_str(part);
+            if part.ends_with('\n') {
+                commands.extend(parse_line(&self.pending));
+                self.pending.clear();
+            }
+        }
+        commands
+    }
+
+    pub fn finish(&mut self) -> Vec<ActionCommand> {
+        let cmd = parse_line(&self.pending);
+        self.pending.clear();
+        cmd.into_iter().collect()
+    }
+}
+
+fn clean(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        let prev = s;
+        if let Some(inner) = s.strip_prefix("**").and_then(|v| v.strip_suffix("**")) {
+            s = inner.trim();
+        } else if let Some(rest) = s.strip_prefix(['-', '*', '+', '•']) {
+            if rest.starts_with(char::is_whitespace) {
+                s = rest.trim_start();
+            }
+        } else if s.starts_with(|c: char| c.is_ascii_digit()) {
+            let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+            if let Some(body) = rest.strip_prefix(['.', ')']) {
+                s = body.trim_start();
+            }
+        } else if s.starts_with('\x60') && s.ends_with('\x60') {
+            s = s.trim_matches('\x60').trim();
+        }
+        if s == prev {
+            return s;
+        }
+    }
+}
+
+fn quoted(s: &str) -> Option<String> {
+    if s.starts_with('"') {
+        return serde_json::from_str(s).ok();
+    }
+    for (left, right) in [('“', '”'), ('‘', '’'), ('\'', '\'')] {
+        if let Some(text) = s.strip_prefix(left).and_then(|v| v.strip_suffix(right)) {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn valid_ref(s: &str) -> bool {
+    s.strip_prefix("@e")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn click_args(args: &[&str]) -> Option<(MouseButton, u8)> {
+    let (button, rest) = match args {
+        ["left", rest @ ..] => (MouseButton::Left, rest),
+        ["right", rest @ ..] => (MouseButton::Right, rest),
+        ["middle", rest @ ..] => (MouseButton::Middle, rest),
+        rest => (MouseButton::Left, rest),
+    };
+    let count = match rest {
+        [] => 1,
+        [n] => n.strip_prefix('x')?.parse().ok()?,
+        _ => return None,
+    };
+    (count > 0).then_some((button, count))
+}
+
+fn key_name(key: &str) -> Option<String> {
+    let key = key.trim().to_ascii_lowercase();
+    (key.chars().count() == 1
+        || matches!(
+            key.as_str(),
+            "cmd"
+                | "command"
+                | "ctrl"
+                | "control"
+                | "meta"
+                | "shift"
+                | "alt"
+                | "option"
+                | "fn"
+                | "super"
+                | "win"
+                | "space"
+                | "enter"
+                | "return"
+                | "tab"
+                | "esc"
+                | "escape"
+                | "delete"
+                | "del"
+                | "backspace"
+                | "insert"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "left"
+                | "right"
+                | "up"
+                | "down"
+                | "arrowup"
+                | "arrowdown"
+                | "arrowleft"
+                | "arrowright"
+                | "capslock"
+        )
+        || key
+            .strip_prefix('f')
+            .and_then(|s| s.parse::<u8>().ok())
+            .is_some_and(|n| (1..=24).contains(&n)))
+    .then_some(key)
+}
+
+pub fn parse_line(line: &str) -> Option<ActionCommand> {
+    use ActionCommand::*;
+    let (verb, rest) = clean(line).split_once(char::is_whitespace)?;
+    let rest = rest.trim();
+    let verb = verb.to_ascii_lowercase();
+    Some(match verb.as_str() {
+        "type" if rest.starts_with('@') => {
+            let (id, text) = rest.split_once(char::is_whitespace)?;
+            if !valid_ref(id) {
+                return None;
+            }
+            TypeRef {
+                target_ref: id.into(),
+                text: quoted(text.trim())?,
+            }
+        }
+        "type" => Type {
+            text: quoted(rest)?,
+        },
+        "say" => Say {
+            text: quoted(rest)?,
+        },
+        "note" => Note {
+            text: quoted(rest)?,
+        },
+        "done" => Done {
+            summary: quoted(rest)?,
+        },
+        "press" => Press {
+            keys: rest.split('+').map(key_name).collect::<Option<Vec<_>>>()?,
+        },
+        "hold" => Hold {
+            key: key_name(rest)?,
+        },
+        "release" => Release {
+            key: key_name(rest)?,
+        },
+        _ => {
+            let fields: Vec<_> = rest.split_whitespace().collect();
+            match (verb.as_str(), fields.as_slice()) {
+                ("click", [id, args @ ..]) if valid_ref(id) => {
+                    let (button, count) = click_args(args)?;
+                    ClickRef {
+                        target_ref: (*id).into(),
+                        button,
+                        count,
+                    }
+                }
+                ("focus", [id]) if valid_ref(id) => FocusRef {
+                    target_ref: (*id).into(),
+                },
+                ("click", [x, y, args @ ..]) => {
+                    let (button, count) = click_args(args)?;
+                    Click {
+                        x: x.parse().ok()?,
+                        y: y.parse().ok()?,
+                        button,
+                        count,
+                    }
+                }
+                ("double", [x, y]) => DoubleClick {
+                    x: x.parse().ok()?,
+                    y: y.parse().ok()?,
+                },
+                ("drag", [x1, y1, x2, y2]) => Drag {
+                    x1: x1.parse().ok()?,
+                    y1: y1.parse().ok()?,
+                    x2: x2.parse().ok()?,
+                    y2: y2.parse().ok()?,
+                },
+                ("scroll", [x, y, dx, dy]) => Scroll {
+                    x: x.parse().ok()?,
+                    y: y.parse().ok()?,
+                    dx: dx.parse().ok()?,
+                    dy: dy.parse().ok()?,
+                },
+                ("inspect", [x, y, w, h]) => Inspect {
+                    rect: Rect::new(
+                        x.parse().ok()?,
+                        y.parse().ok()?,
+                        w.parse().ok()?,
+                        h.parse().ok()?,
+                    ),
+                },
+                ("wait", [ms]) => Wait {
+                    ms: ms.parse().ok()?,
+                },
+                _ => return None,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ActionCommand::*;
+
+    #[test]
+    fn any_chunk_boundary_preserves_commands_with_unicode_and_escapes() {
+        let input = "Here is my plan:\r\n1. \x60click @e1\x60\r\n- type @e2 “안녕”\n• focus @e1\n2) say \"a\\\"b\"\n\x60\x60\x60\ndone ‘ok’";
+        let expected = [
+            ClickRef {
+                target_ref: "@e1".into(),
+                button: MouseButton::Left,
+                count: 1,
+            },
+            TypeRef {
+                target_ref: "@e2".into(),
+                text: "안녕".into(),
+            },
+            FocusRef {
+                target_ref: "@e1".into(),
+            },
+            Say {
+                text: "a\"b".into(),
+            },
+            Done {
+                summary: "ok".into(),
+            },
+        ];
+        for (i, _) in input.char_indices() {
+            let mut parser = LineCommandParser::new();
+            let mut commands = parser.push(&input[..i]);
+            commands.extend(parser.push(&input[i..]));
+            commands.extend(parser.finish());
+            assert_eq!(commands, expected);
+            assert!(parser.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn coordinates_counts_and_keys_are_typed() {
+        let mut p = LineCommandParser::new();
+        let commands=p.push("click -4 6 right x2\nclick 1 2 x3\ndouble 7 8\ndrag 1 2 3 4\nscroll 4 5 -1 30\ntype \"Hello there\"\npress CMD + Shift + Delete\nhold alt\nrelease alt\nwait 200\ninspect 1 2 3 4\nnote 'ok'\n");
+        assert_eq!(
+            commands,
+            [
+                Click {
+                    x: -4,
+                    y: 6,
+                    button: MouseButton::Right,
+                    count: 2
+                },
+                Click {
+                    x: 1,
+                    y: 2,
+                    button: MouseButton::Left,
+                    count: 3
+                },
+                DoubleClick { x: 7, y: 8 },
+                Drag {
+                    x1: 1,
+                    y1: 2,
+                    x2: 3,
+                    y2: 4
+                },
+                Scroll {
+                    x: 4,
+                    y: 5,
+                    dx: -1,
+                    dy: 30
+                },
+                Type {
+                    text: "Hello there".into()
+                },
+                Press {
+                    keys: vec!["cmd".into(), "shift".into(), "delete".into()]
+                },
+                Hold { key: "alt".into() },
+                Release { key: "alt".into() },
+                Wait { ms: 200 },
+                Inspect {
+                    rect: Rect::new(1, 2, 3, 4)
+                },
+                Note { text: "ok".into() }
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_prose_and_malformed_actions_without_partial_dispatch() {
+        for s in [
+            "click here",
+            "press the button",
+            "click @e1 and continue",
+            "focus @e",
+            "wait -1",
+            "click 1 2 x0",
+            "click 1 2 x256",
+            "type @e2 \"x\" more",
+            "type text",
+            "inspect 1 2 -3 4",
+            "say \"unfinished",
+            "press cmd++q",
+            "hold on",
+        ] {
+            assert_eq!(parse_line(s), None, "{s}");
+        }
+    }
+}

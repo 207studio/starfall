@@ -1,0 +1,9 @@
+id = "claude-code"
+display_name = "Claude Code (Subscription)"
+binary = "claude"
+transport = "stream_json"
+args = ["-p","--input-format","stream-json","--output-format","stream-json","--verbose"]
+priority = 90
+subscription_zero_token = true
+auth_hints = ["~/.claude"]
+supports_image = true

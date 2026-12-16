@@ -2170,4 +2170,143 @@ echo '{"id":4,"result":{"session_id":"sf-aether-1","final_text":"click @e1"}}'
         assert_eq!(session.finish_turn().await?, "click @e1");
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aether_bridge_real_binary_plans_and_interrupts_offline() -> Result<()> {
+        let Some(aether_bin) = std::env::var_os("CONSTELLATION_AETHER_TEST_BIN")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(crate::driver::resolve_aether_binary)
+        else {
+            return Ok(());
+        };
+        assert!(aether_bin.is_file());
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "sf-aether-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+        let cfg_dir = root.join("config");
+        std::fs::create_dir_all(&cfg_dir)?;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let second_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_connected_srv = second_connected.clone();
+        let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv_flag = stop_srv.clone();
+        let srv_handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut held = Vec::new();
+            for step in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf);
+                if step == 0 {
+                    let sse = "event: response.output_text.delta\ndata: {\"delta\":\"focus @e9\"}\n\nevent: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: response.output_text.delta\ndata: {\"delta\":\"wait \"}\n\n";
+                    let _ = sock.write_all(head.as_bytes());
+                    held.push(sock);
+                    second_connected_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop_srv_flag.load(std::sync::atomic::Ordering::SeqCst)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let providers_toml = format!(
+            "[providers.openai]\nid = \"openai\"\nwire = \"open_ai_responses\"\nbase_url = \"http://{addr}/v1\"\ndefault_model = \"gpt-6.1-terra\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n"
+        );
+        std::fs::write(cfg_dir.join("providers.toml"), providers_toml)?;
+
+        let mut add_key = Command::new(&aether_bin)
+            .args(["auth", "add-key", "--provider", "openai", "--key-stdin"])
+            .env("AETHER_HOME", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        {
+            use std::io::Write;
+            add_key.stdin.as_mut().unwrap().write_all(b"sk-test-key\n")?;
+        }
+        let add_out = add_key.wait_with_output()?;
+        ensure!(
+            add_out.status.success(),
+            "aether auth add-key failed: {}",
+            String::from_utf8_lossy(&add_out.stderr)
+        );
+
+        let wrapper = root.join("aether-wrap.sh");
+        let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport AETHER_HOME={}\nexec {} \"$@\"\n",
+                quote(&root),
+                quote(&aether_bin)
+            ),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&wrapper)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&wrapper, perms)?;
+        }
+
+        let mut m = manifest("aether");
+        m.binary = wrapper.to_string_lossy().into_owned();
+
+        let mut session = EngineSession::new(&m, None)?;
+        let planned = session.plan("Focus Search", &tree(), None).await?;
+        assert_eq!(planned, [parse_line("focus @e9").unwrap()]);
+        drop(session);
+
+        let mut hanging = EngineSession::new(&m, None)?;
+        let pid = nix::unistd::Pid::from_raw(hanging.process()?.child.id() as i32);
+        hanging.start_turn("hang", None).await?;
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !second_connected.load(std::sync::atomic::Ordering::SeqCst)
+            && tokio::time::Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(second_connected.load(std::sync::atomic::Ordering::SeqCst));
+        hanging.interrupt().await?;
+        stop_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            nix::sys::signal::kill(pid, None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        let _ = srv_handle.join();
+        Ok(())
+    }
 }

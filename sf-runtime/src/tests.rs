@@ -29,6 +29,10 @@ fn task(task: &str, mode: InputMode) -> TaskRunRequest {
         model: None,
         target_app: Some("Directory".into()),
         max_turns: 8,
+        max_turns_hard: None,
+        max_context_tokens: None,
+        stagnation_limit: None,
+        resume_run_id: None,
     }
 }
 
@@ -192,7 +196,7 @@ async fn private_values_and_pixels_never_reach_observations_or_events() -> Resul
     let mut invalid = task("click @e2", InputMode::Drive);
     invalid.engine = Some("unknown".into());
     assert!(brain.run_task(invalid, None).await.is_err());
-    assert_eq!(backend.releases.load(Ordering::Relaxed), 2);
+    assert_eq!(backend.releases.load(Ordering::Relaxed), 1);
     Ok(())
 }
 
@@ -1016,7 +1020,7 @@ mod provider {
     }
 
     impl FakeCli {
-        fn new(script: &str) -> Result<Self> {
+        fn build_registry(script: &str) -> Result<(PathBuf, EngineRegistry)> {
             let log = std::env::temp_dir().join(format!("sf-runtime-{}", new_id()));
             fs::File::create_new(&log)?;
             let builtins = EngineRegistry::builtin();
@@ -1047,6 +1051,11 @@ respond() {
                 manifest,
                 builtins.get("demo").unwrap().clone(),
             ]);
+            Ok((log, registry))
+        }
+
+        fn new(script: &str) -> Result<Self> {
+            let (log, registry) = Self::build_registry(script)?;
             let backend = Arc::new(MockOsBackend::new());
             let sink = Arc::new(MemoryReceiptSink::new());
             let brain =
@@ -1060,8 +1069,21 @@ respond() {
             })
         }
 
+        fn with_backend(script: &str, backend: Arc<dyn OsBackend>) -> Result<(PathBuf, Arc<StarfallBrain>)> {
+            let (log, registry) = Self::build_registry(script)?;
+            let sink = Arc::new(MemoryReceiptSink::new());
+            let brain = StarfallBrain::with_registry(backend, BrainConfig::default(), registry)
+                .with_receipt_sink(sink);
+            Ok((log, Arc::new(brain)))
+        }
+
         async fn run(&self) -> Result<TaskRunStatus> {
             let mut req = task("Search Directory", InputMode::Background);
+            req.engine = Some("fake".into());
+            timeout(Duration::from_secs(5), self.brain.run_task(req, None)).await?
+        }
+
+        async fn run_req(&self, mut req: TaskRunRequest) -> Result<TaskRunStatus> {
             req.engine = Some("fake".into());
             timeout(Duration::from_secs(5), self.brain.run_task(req, None)).await?
         }
@@ -1379,6 +1401,1518 @@ esac
             {}
             assert_eq!(fake.backend.executed_actions().len(), 2);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adaptive_budget_extends_on_progress_and_stops_at_hard_cap() -> Result<()> {
+        let fake = FakeCli::new(
+            r#"
+for i in 1 2 3 4; do
+    receive
+    respond "type @e1 \\\"step-$i\\\""
+done
+receive
+respond 'done \"deep done\"'
+"#,
+        )?;
+        let mut events = fake.brain.subscribe();
+        let mut req = task("open app then verify step; compare state", InputMode::Background);
+        req.max_turns = 2;
+        req.max_turns_hard = Some(6);
+        let status = fake.run_req(req).await?;
+        assert_eq!(status.state, RunState::Done, "{status:?}");
+        assert_eq!(status.turn, 5);
+        assert_eq!(status.stop_reason, Some(StopReason::Completed));
+        assert!(status.extensions_used.unwrap_or(0) >= 1);
+        assert_eq!(status.turn_budget, Some(6));
+        assert_eq!(status.resumable, Some(false));
+        let mut adjusted = 0usize;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, SessionEvent::BudgetAdjusted { .. }) {
+                adjusted += 1;
+            }
+        }
+        assert!(adjusted >= 1);
+
+        let capped = FakeCli::new(
+            r#"
+for i in 1 2 3 4 5 6; do
+    receive
+    respond "type @e1 \\\"step-$i\\\""
+done
+"#,
+        )?;
+        let mut cap_events = capped.brain.subscribe();
+        let mut cap_req = task("endless progress", InputMode::Background);
+        cap_req.max_turns = 2;
+        cap_req.max_turns_hard = Some(4);
+        let cap_status = capped.run_req(cap_req).await?;
+        assert_eq!(cap_status.state, RunState::Stopped, "{cap_status:?}");
+        assert_eq!(cap_status.turn, 4);
+        assert_eq!(cap_status.stop_reason, Some(StopReason::TurnBudgetExhausted));
+        assert_eq!(cap_status.resumable, Some(true));
+        let mut saved = false;
+        while let Ok(ev) = cap_events.try_recv() {
+            if let SessionEvent::CheckpointSaved { checkpoint } = ev {
+                saved = checkpoint.run_id == cap_status.run_id && checkpoint.turn == 4;
+            }
+        }
+        assert!(saved);
+
+        let clamped = FakeCli::new(r#"receive; respond 'done \"ok\"'"#)?;
+        let mut clamp_req = task("simple", InputMode::Background);
+        clamp_req.max_turns = 2;
+        clamp_req.max_turns_hard = Some(9999);
+        let clamp_status = clamped.run_req(clamp_req).await?;
+        assert_eq!(clamp_status.hard_max_turns, Some(crate::ABSOLUTE_MAX_TURNS));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stagnation_detector_stops_repeating_noop_loop_before_hard_cap() -> Result<()> {
+        let fake = FakeCli::new(
+            r#"
+for i in 1 2 3 4 5 6; do
+    receive
+    respond 'wait 0'
+done
+"#,
+        )?;
+        let mut req = task("looping", InputMode::Background);
+        req.max_turns = 2;
+        req.max_turns_hard = Some(10);
+        req.stagnation_limit = Some(2);
+        let status = fake.run_req(req).await?;
+        assert_eq!(status.state, RunState::Stopped, "{status:?}");
+        assert_eq!(status.turn, 2);
+        assert_eq!(status.stop_reason, Some(StopReason::StagnationLimitReached));
+        assert_eq!(status.resumable, Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn context_limit_stops_cleanly_saves_checkpoint_and_allows_fresh_resume() -> Result<()> {
+        let payload = "x".repeat(900);
+        let script = format!(
+            r#"
+receive
+case "$frame" in
+    *"Resuming from checkpoint"*) respond 'done \"resumed ok\"' ;;
+    *) respond 'type @e1 \"{payload}\"'; receive; respond 'type @e1 \"second\"' ;;
+esac
+"#
+        );
+        let fake = FakeCli::new(&script)?;
+        let mut req = task("heavy context", InputMode::Background);
+        req.max_turns = 4;
+        req.max_turns_hard = Some(8);
+        req.max_context_tokens = Some(256);
+        let stopped = fake.run_req(req).await?;
+        assert_eq!(stopped.state, RunState::Stopped, "{stopped:?}");
+        assert_eq!(stopped.stop_reason, Some(StopReason::ContextLimitReached));
+        assert_eq!(stopped.resumable, Some(true));
+
+        let mut resume_req = task("heavy context", InputMode::Background);
+        resume_req.max_turns = 4;
+        resume_req.max_turns_hard = Some(8);
+        resume_req.max_context_tokens = Some(24_000);
+        resume_req.resume_run_id = Some(stopped.run_id.clone());
+        let resumed = fake.run_req(resume_req).await?;
+        assert_eq!(resumed.state, RunState::Done, "{resumed:?}");
+        assert_eq!(resumed.summary, "resumed ok");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_rate_limit_retries_bounded_and_preserves_checkpoint() -> Result<()> {
+        let recover = FakeCli::new(
+            r#"
+turns=$(grep -c '^turn$' "$log" || true)
+receive
+if [ "$turns" = "0" ]; then
+    printf '{"type":"result","status":"error","result":"HTTP 429 rate limit"}\n'
+else
+    respond 'done \"recovered 429\"'
+fi
+"#,
+        )?;
+        let ok = recover.run().await?;
+        assert_eq!(ok.state, RunState::Done, "{ok:?}");
+        assert_eq!(ok.summary, "recovered 429");
+        assert_eq!(recover.counts()?, (2, 2));
+
+        let exhausted = FakeCli::new(
+            r#"
+turns=$(grep -c '^turn$' "$log" || true)
+if [ "$turns" = "0" ]; then
+    receive
+    respond 'type @e1 \"saved\"'
+    receive
+    printf '{"type":"result","status":"error","result":"HTTP 429 rate limit"}\n'
+else
+    receive
+    printf '{"type":"result","status":"error","result":"HTTP 429 rate limit"}\n'
+fi
+"#,
+        )?;
+        let failed = exhausted.run().await?;
+        assert_eq!(failed.state, RunState::Failed, "{failed:?}");
+        assert_eq!(failed.stop_reason, Some(StopReason::RetryLimitReached));
+        assert_eq!(failed.resumable, Some(true));
+        let cp = exhausted
+            .brain
+            .checkpoint_for(&failed.run_id, &Principal::local("local"))
+            .unwrap();
+        assert_eq!(cp.confirmed_steps, vec!["type @e1".to_string()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_preserve_state_enforce_auth_and_recheck_safety() -> Result<()> {
+        let fake = FakeCli::new(
+            r#"
+receive
+case "$frame" in
+    *"Resuming from checkpoint"*)
+        case "$frame" in
+            *"checkpoint-note"*) respond 'press cmd+q\ndone \"resumed safe\"' ;;
+            *) exit 2 ;;
+        esac
+        ;;
+    *)
+        respond 'note \"checkpoint-note\"\ntype @e1 \"part-1\"'
+        receive
+        exec sleep 60
+        ;;
+esac
+"#,
+        )?;
+        let client = authenticated_client(fake.brain.clone());
+        let mut owner_ws = client.websocket(OWNER).await?;
+
+        let started = client
+            .api(
+                "run",
+                OWNER,
+                Some(json!({"task":"deep flow","engine":"fake","mode":"background"})),
+                200,
+            )
+            .await?;
+        assert_eq!(started["state"], "running");
+        fake.wait_for_turn(2).await?;
+
+        for denied in [OTHER, READER] {
+            client.api("pause", denied, Some(json!({})), 403).await?;
+        }
+
+        let paused = client.api("pause", OWNER, Some(json!({})), 200).await?;
+        assert_eq!(paused["ok"], true);
+        assert_eq!(paused["status"]["state"], "paused");
+        assert_eq!(paused["status"]["stop_reason"], "user_paused");
+        assert_eq!(paused["status"]["resumable"], true);
+        assert_eq!(
+            paused["checkpoint"]["confirmed_steps"],
+            json!(["note", "type @e1"])
+        );
+        assert_eq!(paused["checkpoint"]["notes"], json!(["checkpoint-note"]));
+        assert_eq!(fake.brain.active_cli_processes(), 0);
+        fake.assert_reaped()?;
+
+        for denied in [OTHER, READER] {
+            client
+                .api(
+                    "resume",
+                    denied,
+                    Some(json!({"run_id": paused["status"]["run_id"]})),
+                    403,
+                )
+                .await?;
+        }
+        client.api("resume", OTHER, Some(json!({})), 404).await?;
+
+        let resumed = client
+            .api("resume", OWNER, Some(json!({"extra_turns": 4})), 200)
+            .await?;
+        assert_eq!(resumed["state"], "running");
+        let pending = socket_event(&mut owner_ws, "confirmation_required").await?;
+        send_confirmation(&mut owner_ws, &pending["confirmation_id"]).await?;
+        loop {
+            let ev = socket_event(&mut owner_ws, "status_changed").await?;
+            if ev["status"]["state"] == "done" {
+                assert_eq!(ev["status"]["summary"], "resumed safe");
+                break;
+            }
+        }
+        client
+            .api(
+                "resume",
+                OWNER,
+                Some(json!({"run_id": resumed["run_id"]})),
+                400,
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkpoints_isolate_owners_on_id_collision_and_reject_arbitrary_ids() -> Result<()> {
+        let (_, brain) = setup(5);
+        let owner_a = Principal {
+            workspace_id: "workspace".into(),
+            subject: "alice".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let owner_b = Principal {
+            workspace_id: "workspace".into(),
+            subject: "bob".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let sample = |run_id: &str, task_name: &str, stop_reason: StopReason| sf_protocol::RunCheckpoint {
+            run_id: run_id.into(),
+            task: task_name.into(),
+            mode: InputMode::Background,
+            engine: "demo".into(),
+            model: None,
+            target_app: None,
+            turn: 1,
+            allocated_turns: 4,
+            hard_max_turns: 8,
+            commands_executed: 1,
+            tokens_used: 100,
+            max_context_tokens: 24_000,
+            confirmed_steps: vec![],
+            notes: vec![],
+            last_tree_hash: None,
+            stop_reason: Some(stop_reason),
+        };
+
+        brain.save_checkpoint(
+            owner_a.clone(),
+            sample("shared-id", "a-task", StopReason::UserPaused),
+        );
+        brain.save_checkpoint(
+            owner_a.clone(),
+            sample("parent-id", "a-parent", StopReason::UserPaused),
+        );
+        brain.save_checkpoint(
+            owner_b.clone(),
+            sample("shared-id", "b-task", StopReason::UserPaused),
+        );
+
+        assert_eq!(
+            brain.lookup_checkpoint(Some("shared-id"), &owner_a)?.task,
+            "a-task"
+        );
+        assert_eq!(
+            brain.lookup_checkpoint(Some("shared-id"), &owner_b)?.task,
+            "b-task"
+        );
+
+        brain.mark_completed_checkpoints(
+            owner_b.clone(),
+            Some("parent-id"),
+            sample("shared-id", "b-done", StopReason::Completed),
+        );
+
+        let a_parent = brain.lookup_checkpoint(Some("parent-id"), &owner_a)?;
+        assert_eq!(a_parent.stop_reason, Some(StopReason::UserPaused));
+        let a_shared = brain.lookup_checkpoint(Some("shared-id"), &owner_a)?;
+        assert_eq!(a_shared.task, "a-task");
+        assert_eq!(a_shared.stop_reason, Some(StopReason::UserPaused));
+        assert_eq!(
+            brain.lookup_checkpoint(Some("shared-id"), &owner_b),
+            Err(crate::brain::CheckpointError::AlreadyCompleted)
+        );
+
+        let reserved = brain.reserve_run_id();
+        let allocated = reserved.id().to_owned();
+        assert!(!allocated.is_empty());
+        assert_ne!(allocated, "shared-id");
+        assert_ne!(allocated, "parent-id");
+        let second_reserved = brain.reserve_run_id();
+        assert_ne!(allocated, second_reserved.id());
+        assert_eq!(brain.active_reserved_run_ids(), 2);
+        drop(reserved);
+        drop(second_reserved);
+        assert_eq!(brain.active_reserved_run_ids(), 0);
+
+        brain.save_checkpoint(
+            owner_a.clone(),
+            sample("done-id", "a-finished", StopReason::Completed),
+        );
+
+        let client = authenticated_client(brain.clone());
+        for bad_id in ["nonexistent", "", "../escape"] {
+            client
+                .api("resume", OWNER, Some(json!({"run_id": bad_id})), 404)
+                .await?;
+        }
+        client
+            .api(
+                "run",
+                OWNER,
+                Some(json!({"task": "resume missing", "resume_run_id": "nonexistent"})),
+                404,
+            )
+            .await?;
+        client
+            .api(
+                "run",
+                OTHER,
+                Some(json!({"task": "steal", "resume_run_id": "parent-id"})),
+                403,
+            )
+            .await?;
+        assert_eq!(
+            brain.lookup_checkpoint(Some("parent-id"), &owner_a)?.stop_reason,
+            Some(StopReason::UserPaused)
+        );
+        client
+            .api(
+                "run",
+                OWNER,
+                Some(json!({"task": "replay done", "resume_run_id": "done-id"})),
+                400,
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_run_id_reservation_is_atomic_released_and_owner_buckets_prevent_eviction() -> Result<()> {
+        let desktop = Arc::new(PrivateDesktop::default());
+        let brain = Arc::new(StarfallBrain::new(desktop.clone(), BrainConfig::default()));
+        assert_eq!(brain.active_reserved_run_ids(), 0);
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let b = brain.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                b.reserve_run_id()
+            }));
+        }
+        let guards: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(brain.active_reserved_run_ids(), 16);
+        let ids: std::collections::HashSet<String> =
+            guards.iter().map(|g| g.id().to_owned()).collect();
+        assert_eq!(ids.len(), 16);
+        drop(guards);
+        assert_eq!(brain.active_reserved_run_ids(), 0);
+
+        let owner_a = Principal {
+            workspace_id: "workspace".into(),
+            subject: "alice".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let owner_b = Principal {
+            workspace_id: "workspace".into(),
+            subject: "bob".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let bad_req = TaskRunRequest {
+            task: "   ".into(),
+            mode: InputMode::DryRun,
+            engine: Some("demo".into()),
+            model: None,
+            target_app: None,
+            max_turns: 1,
+            max_turns_hard: None,
+            max_context_tokens: None,
+            stagnation_limit: None,
+            resume_run_id: None,
+        };
+        assert!(brain.prepare(bad_req, None, owner_a.clone()).is_err());
+        assert_eq!(desktop.releases.load(Ordering::SeqCst), 0);
+        assert_eq!(brain.active_reserved_run_ids(), 0);
+
+        let unknown_engine_req = TaskRunRequest {
+            engine: Some("does-not-exist".into()),
+            ..task("hello", InputMode::DryRun)
+        };
+        assert!(brain.prepare(unknown_engine_req, None, owner_a.clone()).is_err());
+        assert_eq!(desktop.releases.load(Ordering::SeqCst), 0);
+        assert_eq!(brain.active_reserved_run_ids(), 0);
+
+        let sample = |run_id: &str, stop_reason: StopReason| sf_protocol::RunCheckpoint {
+            run_id: run_id.into(),
+            task: "isolated".into(),
+            mode: InputMode::Background,
+            engine: "demo".into(),
+            model: None,
+            target_app: None,
+            turn: 1,
+            allocated_turns: 4,
+            hard_max_turns: 8,
+            commands_executed: 1,
+            tokens_used: 100,
+            max_context_tokens: 24_000,
+            confirmed_steps: vec![],
+            notes: vec![],
+            last_tree_hash: None,
+            stop_reason: Some(stop_reason),
+        };
+        brain.save_checkpoint(
+            owner_a.clone(),
+            sample("alice-paused", StopReason::UserPaused),
+        );
+        brain.save_checkpoint(
+            owner_a.clone(),
+            sample("alice-done", StopReason::Completed),
+        );
+        for i in 0..80 {
+            brain.save_checkpoint(
+                owner_b.clone(),
+                sample(&format!("bob-run-{i}"), StopReason::UserPaused),
+            );
+        }
+        assert_eq!(
+            brain.lookup_checkpoint(Some("alice-paused"), &owner_a)?.run_id,
+            "alice-paused"
+        );
+        assert_eq!(
+            brain.lookup_checkpoint(Some("alice-done"), &owner_a),
+            Err(crate::brain::CheckpointError::AlreadyCompleted)
+        );
+        assert_eq!(
+            brain.lookup_checkpoint(Some("bob-run-0"), &owner_b),
+            Err(crate::brain::CheckpointError::NotFound)
+        );
+
+        let fake = FakeCli::new("receive; exec sleep 60")?;
+        let client = authenticated_client(fake.brain.clone());
+        let mut owner_ws = client.websocket(OWNER).await?;
+        let mut other_ws = client.websocket(OTHER).await?;
+        let mut reader_ws = client.websocket(READER).await?;
+
+        let started = client
+            .api(
+                "run",
+                OWNER,
+                Some(json!({"task":"ws-isolation","engine":"fake","mode":"background"})),
+                200,
+            )
+            .await?;
+        let run_id = started["run_id"].as_str().unwrap().to_owned();
+        fake.wait_for_turn(1).await?;
+        assert_eq!(fake.brain.active_reserved_run_ids(), 1);
+
+        let paused = client.api("pause", OWNER, Some(json!({})), 200).await?;
+        assert_eq!(paused["status"]["state"], "paused");
+        assert_eq!(paused["status"]["run_id"], run_id);
+        assert_eq!(paused["checkpoint"]["run_id"], run_id);
+        assert_eq!(fake.brain.active_reserved_run_ids(), 0);
+        fake.assert_reaped()?;
+
+        let mut owner_saw_checkpoint = false;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = read_event(&mut owner_ws).await?;
+                if ev["event"] == "checkpoint_saved" {
+                    owner_saw_checkpoint = true;
+                }
+                if ev["event"] == "status_changed" && ev["status"]["state"] == "paused" {
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(owner_saw_checkpoint);
+
+        for sock in [&mut other_ws, &mut reader_ws] {
+            assert!(
+                timeout(Duration::from_millis(200), read_event(sock))
+                    .await
+                    .is_err()
+            );
+        }
+        fake.brain.stop()?;
+        for (is_owner, sock) in [
+            (true, &mut owner_ws),
+            (false, &mut other_ws),
+            (false, &mut reader_ws),
+        ] {
+            loop {
+                let ev = read_event(sock).await?;
+                if ev["event"] == "killed" {
+                    break;
+                }
+                assert!(
+                    is_owner || ev["event"] != "checkpoint_saved",
+                    "unexpected private event before killed fence: {ev}"
+                );
+            }
+        }
+
+        let prepared = brain.prepare(
+            task("drop reserved", InputMode::DryRun),
+            None,
+            owner_a.clone(),
+        )?;
+        assert_eq!(brain.active_reserved_run_ids(), 1);
+        drop(prepared);
+        assert_eq!(brain.active_reserved_run_ids(), 0);
+        assert_eq!(desktop.releases.load(Ordering::SeqCst), 1);
+
+        let blocked = FakeCli::new("receive; exec sleep 60")?;
+        let state = Arc::new(RuntimeState::new(blocked.brain.clone()));
+        let abort_client = Client::start(starfall_router(state.clone()));
+        abort_client
+            .request("run", Some(json!({"task":"abort-release","engine":"fake"})))
+            .await?;
+        blocked.wait_for_turn(1).await?;
+        assert_eq!(blocked.brain.active_reserved_run_ids(), 1);
+        state.shutdown_within(Duration::from_millis(5)).await?;
+        assert!(state.is_closed());
+        assert_eq!(blocked.brain.active_reserved_run_ids(), 0);
+        blocked.assert_reaped()?;
+        for endpoint in ["run", "resume", "pause"] {
+            abort_client
+                .http(
+                    &format!("/v2/starfall/{endpoint}"),
+                    "Host: localhost\r\n",
+                    Some(json!({"task":"late","engine":"fake"})),
+                    503,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkpoint_lineage_tombstones_workspace_isolation_and_pause_terminal_races() -> Result<()> {
+        let (_, brain) = setup(5);
+        let alice = Principal {
+            workspace_id: "workspace".into(),
+            subject: "alice".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let bob = Principal {
+            workspace_id: "workspace".into(),
+            subject: "bob".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let foreign = Principal {
+            workspace_id: "workspace-other".into(),
+            subject: "alice".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let cp = |id: &str, stop_reason: StopReason| sf_protocol::RunCheckpoint {
+            run_id: id.into(),
+            task: "lineage".into(),
+            mode: InputMode::Background,
+            engine: "demo".into(),
+            model: None,
+            target_app: None,
+            turn: 1,
+            allocated_turns: 4,
+            hard_max_turns: 8,
+            commands_executed: 1,
+            tokens_used: 50,
+            max_context_tokens: 24_000,
+            confirmed_steps: vec![],
+            notes: vec![],
+            last_tree_hash: None,
+            stop_reason: Some(stop_reason),
+        };
+
+        brain.save_checkpoint(alice.clone(), cp("r1-paused", StopReason::UserPaused));
+        assert_eq!(
+            brain.lookup_checkpoint(Some("r1-paused"), &foreign),
+            Err(crate::brain::CheckpointError::NotFound)
+        );
+        assert_eq!(
+            brain.lookup_checkpoint(Some("r1-paused"), &bob),
+            Err(crate::brain::CheckpointError::Forbidden)
+        );
+
+        for i in 0..80 {
+            brain.mark_completed_checkpoints(
+                alice.clone(),
+                None,
+                cp(&format!("alice-done-{i}"), StopReason::Completed),
+            );
+        }
+        assert_eq!(
+            brain.lookup_checkpoint(Some("r1-paused"), &alice)?.run_id,
+            "r1-paused"
+        );
+
+        for o in 0..70 {
+            let ephemeral = Principal {
+                workspace_id: "workspace".into(),
+                subject: format!("ephemeral-{o}"),
+                can_read: true,
+                can_write: true,
+                can_approve: true,
+            };
+            brain.mark_completed_checkpoints(
+                ephemeral,
+                None,
+                cp(&format!("eph-done-{o}"), StopReason::Completed),
+            );
+        }
+        assert_eq!(
+            brain.lookup_checkpoint(Some("r1-paused"), &alice)?.run_id,
+            "r1-paused"
+        );
+
+        brain.save_checkpoint_with_parent(
+            alice.clone(),
+            cp("r2-paused", StopReason::UserPaused),
+            Some((alice.clone(), "r1-paused".into())),
+        );
+        brain.mark_completed_lineage(
+            alice.clone(),
+            Some((alice.clone(), "r2-paused".into())),
+            cp("r3-done", StopReason::Completed),
+        );
+        for id in ["r3-done", "r2-paused", "r1-paused"] {
+            assert_eq!(
+                brain.lookup_checkpoint(Some(id), &alice),
+                Err(crate::brain::CheckpointError::AlreadyCompleted)
+            );
+        }
+        assert!(brain.latest_checkpoint(&alice).is_none());
+
+        let denied_cli = FakeCli::new(r#"receive; respond 'type @e3 \"secret\"'"#)?;
+        denied_cli
+            .brain
+            .save_checkpoint(alice.clone(), cp("prior-paused", StopReason::UserPaused));
+        let mut denied_req = task("safety deny", InputMode::Background);
+        denied_req.engine = Some("fake".into());
+        let denied_run = denied_cli
+            .brain
+            .prepare(denied_req, None, alice.clone())?;
+        let denied_status = denied_cli.brain.run(denied_run, None).await;
+        assert_eq!(denied_status.state, RunState::Failed);
+        assert_eq!(denied_status.stop_reason, Some(StopReason::SafetyDenied));
+        assert_eq!(denied_status.resumable, Some(false));
+        assert_eq!(
+            denied_cli
+                .brain
+                .lookup_checkpoint(Some("prior-paused"), &alice)?
+                .run_id,
+            "prior-paused"
+        );
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct HookedBackend {
+        mock: MockOsBackend,
+        fail_release: std::sync::atomic::AtomicBool,
+        pause_on_release: std::sync::Mutex<Option<Arc<StarfallBrain>>>,
+        releases: AtomicUsize,
+    }
+
+    impl OsBackend for HookedBackend {
+        fn os_name(&self) -> &'static str {
+            self.mock.os_name()
+        }
+        fn check_permissions(&self, prompt: bool) -> PermissionState {
+            self.mock.check_permissions(prompt)
+        }
+        fn displays(&self) -> Result<Vec<DisplayInfo>> {
+            self.mock.displays()
+        }
+        fn windows(&self, app: Option<&str>) -> Result<Vec<WindowInfo>> {
+            self.mock.windows(app)
+        }
+        fn capture_tree(&self, app: Option<&str>, max_nodes: usize) -> Result<UiTreeSnapshot> {
+            self.mock.capture_tree(app, max_nodes)
+        }
+        fn capture_screen(&self, id: Option<u32>, excluded: &[String]) -> Result<RawFrame> {
+            self.mock.capture_screen(id, excluded)
+        }
+        fn execute(
+            &self,
+            cmd: &ActionCommand,
+            mode: InputMode,
+            tree: Option<&UiTreeSnapshot>,
+            app: Option<&str>,
+        ) -> Result<ExecOutcome> {
+            self.mock.execute(cmd, mode, tree, app)
+        }
+        fn release_all(&self) -> Result<()> {
+            self.releases.fetch_add(1, Ordering::SeqCst);
+            let brain = self.pause_on_release.lock().unwrap().take();
+            if let Some(brain) = brain {
+                let _ = brain.pause();
+            }
+            if self.fail_release.load(Ordering::SeqCst) {
+                anyhow::bail!("forced release failure");
+            }
+            self.mock.release_all()
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_failure_and_terminal_pause_races_preserve_non_resumable_states() -> Result<()> {
+        let alice = Principal {
+            workspace_id: "workspace".into(),
+            subject: "alice".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let hooked_deny = Arc::new(HookedBackend::default());
+        hooked_deny.fail_release.store(true, Ordering::SeqCst);
+        let (deny_log, deny_brain) =
+            FakeCli::with_backend(r#"receive; respond 'type @e3 \"secret\"'"#, hooked_deny.clone())?;
+        *hooked_deny.pause_on_release.lock().unwrap() = Some(deny_brain.clone());
+        let mut deny_req = task("safety deny cleanup fail", InputMode::Background);
+        deny_req.engine = Some("fake".into());
+        let deny_run = deny_brain.prepare(deny_req, None, alice.clone())?;
+        let deny_id = deny_run.status.run_id.clone();
+        let deny_status = deny_brain.run(deny_run, None).await;
+        let _ = fs::remove_file(&deny_log);
+        assert_eq!(deny_status.state, RunState::Failed);
+        assert_eq!(deny_status.stop_reason, Some(StopReason::SafetyDenied));
+        assert_eq!(deny_status.resumable, Some(false));
+        assert!(
+            deny_status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Input release failed: forced release failure"))
+        );
+        assert_eq!(
+            deny_brain.lookup_checkpoint(Some(&deny_id), &alice),
+            Err(crate::brain::CheckpointError::NotFound)
+        );
+        assert!(deny_brain.latest_checkpoint(&alice).is_none());
+
+        let hooked_done = Arc::new(HookedBackend::default());
+        hooked_done.fail_release.store(true, Ordering::SeqCst);
+        let (done_log, done_brain) =
+            FakeCli::with_backend(r#"receive; respond 'done \"finished\"'"#, hooked_done.clone())?;
+        *hooked_done.pause_on_release.lock().unwrap() = Some(done_brain.clone());
+        done_brain.save_checkpoint(
+            alice.clone(),
+            RunCheckpoint {
+                run_id: "parent-paused".into(),
+                task: "done race".into(),
+                mode: InputMode::Background,
+                engine: "fake".into(),
+                model: None,
+                target_app: None,
+                turn: 1,
+                allocated_turns: 4,
+                hard_max_turns: 8,
+                commands_executed: 1,
+                tokens_used: 100,
+                max_context_tokens: 24_000,
+                confirmed_steps: vec![],
+                notes: vec![],
+                last_tree_hash: None,
+                stop_reason: Some(StopReason::UserPaused),
+            },
+        );
+        let mut done_req = task("done cleanup fail", InputMode::Background);
+        done_req.engine = Some("fake".into());
+        done_req.resume_run_id = Some("parent-paused".into());
+        let done_run = done_brain.prepare(done_req, None, alice.clone())?;
+        let done_id = done_run.status.run_id.clone();
+        let done_status = done_brain.run(done_run, None).await;
+        let _ = fs::remove_file(&done_log);
+        assert_eq!(done_status.state, RunState::Done);
+        assert_eq!(done_status.stop_reason, Some(StopReason::Completed));
+        assert_eq!(done_status.resumable, Some(false));
+        assert!(
+            done_status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Input release failed: forced release failure"))
+        );
+        assert!(done_brain.checkpoint_for(&done_id, &alice).is_none());
+        assert!(done_brain.latest_checkpoint(&alice).is_none());
+        assert_eq!(
+            done_brain.lookup_checkpoint(Some("parent-paused"), &alice),
+            Err(crate::brain::CheckpointError::AlreadyCompleted)
+        );
+        Ok(())
+    }
+
+    struct MultiWorkspaceAuthorizer {
+        tokens: std::collections::HashMap<String, Principal>,
+    }
+
+    impl crate::HostAuthorizer for MultiWorkspaceAuthorizer {
+        fn authorize(
+            &self,
+            headers: &axum::http::HeaderMap,
+            _host: Option<&str>,
+            operation: &str,
+        ) -> std::result::Result<Principal, crate::AuthError> {
+            let token = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split_once(' '))
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map(|(_, tok)| tok)
+                .ok_or(crate::AuthError::Unauthorized)?;
+            let principal = self
+                .tokens
+                .get(token)
+                .ok_or(crate::AuthError::Unauthorized)?;
+            let allowed = match operation {
+                "starfall.read" => principal.can_read,
+                "starfall.write" => principal.can_write,
+                "decisions.write" => principal.can_approve,
+                _ => false,
+            };
+            allowed
+                .then(|| principal.clone())
+                .ok_or(crate::AuthError::Forbidden)
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_sentinel_filtering_cross_workspace_cap_idle_stop_and_status_precedence() -> Result<()> {
+        let fake = FakeCli::new(
+            r#"
+receive
+respond 'say \"ws-say-sentinel\"\nclick @e2'
+receive
+respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-done-sentinel\"'
+"#,
+        )?;
+        let foreign = "Authorization: Bearer foreign\r\n";
+        let tokens: std::collections::HashMap<String, Principal> = [
+            ("owner", "workspace", "alice", true, true),
+            ("other", "workspace", "bob", true, true),
+            ("reader", "workspace", "alice", false, false),
+            ("foreign", "workspace-other", "carol", true, true),
+        ]
+        .map(|(token, ws, subject, can_write, can_approve)| {
+            (
+                token.to_string(),
+                Principal {
+                    workspace_id: ws.into(),
+                    subject: subject.into(),
+                    can_read: true,
+                    can_write,
+                    can_approve,
+                },
+            )
+        })
+        .into();
+        let strict_client = Client::start(mounted_router(
+            Arc::new(RuntimeState::new(fake.brain.clone())),
+            Arc::new(ConstellationAuthPolicy::authenticated(
+                "workspace",
+                tokens.clone(),
+            )),
+        ));
+        strict_client.api("doctor", foreign, None, 401).await?;
+
+        let policy = Arc::new(MultiWorkspaceAuthorizer { tokens });
+        let state = Arc::new(RuntimeState::new(fake.brain.clone()));
+        let client = Client::start(mounted_router(state.clone(), policy));
+        let mut owner_ws = client.websocket(OWNER).await?;
+        let mut other_ws = client.websocket(OTHER).await?;
+        let mut foreign_ws = client.websocket(foreign).await?;
+
+        let started = client
+            .api(
+                "run",
+                OWNER,
+                Some(json!({
+                    "task": "sentinel ws test",
+                    "engine": "fake",
+                    "mode": "background",
+                    "max_turns": 1,
+                    "max_turns_hard": 4
+                })),
+                200,
+            )
+            .await?;
+        let run_id = started["run_id"].as_str().unwrap().to_owned();
+
+        let mut saw_planned_type = false;
+        let mut saw_say = false;
+        let mut saw_executed = false;
+        let mut saw_budget = false;
+        let mut saw_done = false;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = read_event(&mut owner_ws).await?;
+                let text = ev.to_string();
+                match ev["event"].as_str() {
+                    Some("command_planned") if text.contains("ws-type-sentinel") => {
+                        saw_planned_type = true;
+                    }
+                    Some("say") if ev["text"] == "ws-say-sentinel" => {
+                        saw_say = true;
+                    }
+                    Some("command_executed") => {
+                        saw_executed = true;
+                    }
+                    Some("budget_adjusted") => {
+                        saw_budget = true;
+                    }
+                    Some("status_changed")
+                        if ev["status"]["run_id"] == run_id && ev["status"]["state"] == "done" =>
+                    {
+                        saw_done = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(saw_planned_type && saw_say && saw_executed && saw_budget && saw_done);
+
+        let exhausted_run = client
+            .api(
+                "run",
+                OWNER,
+                Some(json!({
+                    "task": "sentinel checkpoint",
+                    "engine": "fake",
+                    "mode": "background",
+                    "max_turns": 1,
+                    "max_turns_hard": 1
+                })),
+                200,
+            )
+            .await?;
+        let exhausted_id = exhausted_run["run_id"].as_str().unwrap().to_owned();
+        let mut saw_checkpoint = false;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = read_event(&mut owner_ws).await?;
+                if ev["event"] == "checkpoint_saved" && ev["checkpoint"]["run_id"] == exhausted_id {
+                    saw_checkpoint = true;
+                }
+                if ev["event"] == "status_changed"
+                    && ev["status"]["run_id"] == exhausted_id
+                    && ev["status"]["state"] == "stopped"
+                {
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(saw_checkpoint);
+
+        for sock in [&mut other_ws, &mut foreign_ws] {
+            assert!(
+                timeout(Duration::from_millis(200), read_event(sock))
+                    .await
+                    .is_err()
+            );
+        }
+        fake.brain.stop()?;
+        for sock in [&mut other_ws, &mut foreign_ws] {
+            let ev = read_event(sock).await?;
+            assert_eq!(ev["event"], "killed", "expected only killed fence, got {ev}");
+        }
+
+        let pause_cli = FakeCli::new("receive; exec sleep 60")?;
+        let alice = Principal {
+            workspace_id: "workspace".into(),
+            subject: "alice".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let ws_a = Principal {
+            workspace_id: "workspace-a".into(),
+            ..alice.clone()
+        };
+        let cp = |id: &str| RunCheckpoint {
+            run_id: id.into(),
+            task: "cap".into(),
+            mode: InputMode::Background,
+            engine: "demo".into(),
+            model: None,
+            target_app: None,
+            turn: 1,
+            allocated_turns: 4,
+            hard_max_turns: 8,
+            commands_executed: 1,
+            tokens_used: 40,
+            max_context_tokens: 24_000,
+            confirmed_steps: vec![],
+            notes: vec![],
+            last_tree_hash: None,
+            stop_reason: Some(StopReason::UserPaused),
+        };
+        pause_cli
+            .brain
+            .save_checkpoint(ws_a.clone(), cp("ws-a-paused"));
+        for i in 0..70 {
+            let ws_b_owner = Principal {
+                workspace_id: "workspace-b".into(),
+                subject: format!("b-owner-{i}"),
+                can_read: true,
+                can_write: true,
+                can_approve: true,
+            };
+            pause_cli
+                .brain
+                .save_checkpoint(ws_b_owner, cp(&format!("ws-b-paused-{i}")));
+        }
+        assert_eq!(
+            pause_cli.brain.lookup_checkpoint(Some("ws-a-paused"), &ws_a)?.run_id,
+            "ws-a-paused"
+        );
+
+        let demo_desktop = Arc::new(PrivateDesktop::default());
+        let demo_brain = Arc::new(StarfallBrain::new(demo_desktop.clone(), BrainConfig::default()));
+        let demo_policy = Arc::new(MultiWorkspaceAuthorizer {
+            tokens: [
+                ("owner", "workspace", "alice", true, true),
+                ("other", "workspace", "bob", true, true),
+                ("foreign", "workspace-other", "carol", true, true),
+            ]
+            .map(|(token, ws, subject, can_write, can_approve)| {
+                (
+                    token.to_string(),
+                    Principal {
+                        workspace_id: ws.into(),
+                        subject: subject.into(),
+                        can_read: true,
+                        can_write,
+                        can_approve,
+                    },
+                )
+            })
+            .into(),
+        });
+        let demo_state = Arc::new(RuntimeState::new(demo_brain.clone()));
+        let demo_client = Client::start(mounted_router(demo_state.clone(), demo_policy));
+        let mut demo_owner = demo_client.websocket(OWNER).await?;
+        let mut demo_other = demo_client.websocket(OTHER).await?;
+        let mut demo_foreign = demo_client.websocket(foreign).await?;
+
+        demo_client
+            .api(
+                "run",
+                OWNER,
+                Some(json!({"task":"hold shift","mode":"background","engine":"demo"})),
+                200,
+            )
+            .await?;
+        let owner_confirm = socket_event(&mut demo_owner, "confirmation_required").await?;
+        let other_confirm = socket_event(&mut demo_other, "confirmation_required").await?;
+        assert_eq!(owner_confirm["confirmation_id"], other_confirm["confirmation_id"]);
+        assert!(
+            timeout(Duration::from_millis(200), read_event(&mut demo_foreign))
+                .await
+                .is_err()
+        );
+        send_confirmation(&mut demo_other, &other_confirm["confirmation_id"]).await?;
+        assert_eq!(
+            socket_event(&mut demo_other, "rejected").await?["reason"],
+            "Permission denied"
+        );
+        demo_client.api("resume", OWNER, Some(json!({})), 409).await?;
+        demo_client.api("stop", OWNER, Some(json!({})), 200).await?;
+        let _ = socket_event(&mut demo_owner, "killed").await?;
+        loop {
+            let ev = read_event(&mut demo_owner).await?;
+            if ev["event"] == "status_changed" && ev["status"]["state"] == "stopped" {
+                break;
+            }
+        }
+
+        let releases_idle_before = demo_desktop.releases.load(Ordering::SeqCst);
+        demo_client.api("stop", OTHER, Some(json!({})), 403).await?;
+        assert_eq!(
+            demo_desktop.releases.load(Ordering::SeqCst),
+            releases_idle_before
+        );
+        demo_client.api("stop", OWNER, Some(json!({})), 200).await?;
+        assert_eq!(
+            demo_desktop.releases.load(Ordering::SeqCst),
+            releases_idle_before
+        );
+        assert!(
+            timeout(Duration::from_millis(150), read_event(&mut demo_owner))
+                .await
+                .is_err()
+        );
+
+        demo_state.shutdown().await?;
+        for endpoint in ["run", "resume", "pause"] {
+            demo_client
+                .api(
+                    endpoint,
+                    OWNER,
+                    Some(json!({"task":"after shutdown","engine":"demo"})),
+                    503,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn done_tombstones_never_evict_paused_owners_or_workspaces_and_preflight_start_matches_state() -> Result<()> {
+        let (_, brain) = setup(5);
+        let paused_cp = |id: &str| RunCheckpoint {
+            run_id: id.into(),
+            task: "paused".into(),
+            mode: InputMode::Background,
+            engine: "demo".into(),
+            model: None,
+            target_app: None,
+            turn: 1,
+            allocated_turns: 4,
+            hard_max_turns: 8,
+            commands_executed: 1,
+            tokens_used: 50,
+            max_context_tokens: 24_000,
+            confirmed_steps: vec![],
+            notes: vec![],
+            last_tree_hash: None,
+            stop_reason: Some(StopReason::UserPaused),
+        };
+        let done_cp = |id: &str| RunCheckpoint {
+            stop_reason: Some(StopReason::Completed),
+            ..paused_cp(id)
+        };
+        for i in 0..64 {
+            let owner = Principal {
+                workspace_id: "workspace-full".into(),
+                subject: format!("u-{i}"),
+                can_read: true,
+                can_write: true,
+                can_approve: true,
+            };
+            brain.save_checkpoint(owner, paused_cp(&format!("pause-u-{i}")));
+        }
+        let eph_owner = Principal {
+            workspace_id: "workspace-full".into(),
+            subject: "ephemeral-done".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        brain.mark_completed_lineage(eph_owner.clone(), None, done_cp("done-eph"));
+        assert_eq!(
+            brain.lookup_checkpoint(Some("done-eph"), &eph_owner),
+            Err(crate::brain::CheckpointError::NotFound)
+        );
+        for i in 0..64 {
+            let owner = Principal {
+                workspace_id: "workspace-full".into(),
+                subject: format!("u-{i}"),
+                can_read: true,
+                can_write: true,
+                can_approve: true,
+            };
+            assert_eq!(
+                brain
+                    .lookup_checkpoint(Some(&format!("pause-u-{i}")), &owner)?
+                    .run_id,
+                format!("pause-u-{i}")
+            );
+        }
+
+        let (_, brain_ws) = setup(5);
+        for i in 0..64 {
+            let ws_owner = Principal {
+                workspace_id: format!("ws-{i}"),
+                subject: "alice".into(),
+                can_read: true,
+                can_write: true,
+                can_approve: true,
+            };
+            brain_ws.save_checkpoint(ws_owner, paused_cp(&format!("pause-ws-{i}")));
+        }
+        let overflow_ws = Principal {
+            workspace_id: "ws-64".into(),
+            subject: "alice".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        brain_ws.mark_completed_lineage(overflow_ws.clone(), None, done_cp("done-ws-64"));
+        assert_eq!(
+            brain_ws.lookup_checkpoint(Some("done-ws-64"), &overflow_ws),
+            Err(crate::brain::CheckpointError::NotFound)
+        );
+        for i in 0..64 {
+            let ws_owner = Principal {
+                workspace_id: format!("ws-{i}"),
+                subject: "alice".into(),
+                can_read: true,
+                can_write: true,
+                can_approve: true,
+            };
+            assert_eq!(
+                brain_ws
+                    .lookup_checkpoint(Some(&format!("pause-ws-{i}")), &ws_owner)?
+                    .run_id,
+                format!("pause-ws-{i}")
+            );
+        }
+
+        let fake = FakeCli::new(
+            r#"receive; while [ -s "$log" ]; do sleep 0.01; done; respond 'done \"k1-done\"'"#,
+        )?;
+        let state = Arc::new(RuntimeState::new(fake.brain.clone()));
+        let alice = Principal {
+            workspace_id: "workspace".into(),
+            subject: "alice".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        let bob = Principal {
+            workspace_id: "workspace".into(),
+            subject: "bob".into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+        assert!(matches!(
+            state.preflight_start(&alice, Some("k1")),
+            crate::server::StartPreflight::Ready
+        ));
+        let r1 = state
+            .start_run(
+                alice.clone(),
+                Some("k1"),
+                crate::server::RunInput {
+                    task: "preflight active".into(),
+                    mode: Some(InputMode::Background),
+                    engine: Some("fake".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        fake.wait_for_turn(1).await?;
+        assert!(matches!(
+            state.preflight_start(&alice, Some("k1")),
+            crate::server::StartPreflight::IdempotentReplay(ref st) if st.run_id == r1.run_id
+        ));
+        assert!(matches!(
+            state.preflight_start(&alice, None),
+            crate::server::StartPreflight::ActiveConflict
+        ));
+        assert!(matches!(
+            state.preflight_start(&alice, Some("k2")),
+            crate::server::StartPreflight::ActiveConflict
+        ));
+        assert!(matches!(
+            state.preflight_start(&bob, Some("k1")),
+            crate::server::StartPreflight::ActiveConflict
+        ));
+
+        fs::write(&fake.log, "")?;
+        timeout(Duration::from_secs(3), async {
+            while !state
+                .latest_status()
+                .is_some_and(|s| s.run_id == r1.run_id && s.state == RunState::Done)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert!(matches!(
+            state.preflight_start(&alice, Some("k1")),
+            crate::server::StartPreflight::IdempotentReplay(ref st)
+                if st.run_id == r1.run_id && st.state == RunState::Done
+        ));
+        assert!(matches!(
+            state.preflight_start(&alice, Some("k2")),
+            crate::server::StartPreflight::Ready
+        ));
+        assert!(matches!(
+            state.preflight_start(&bob, Some("k1")),
+            crate::server::StartPreflight::Ready
+        ));
+
+        state.shutdown().await?;
+        assert!(matches!(
+            state.preflight_start(&alice, Some("k1")),
+            crate::server::StartPreflight::Closed
+        ));
+        assert!(matches!(
+            state.preflight_start(&alice, None),
+            crate::server::StartPreflight::Closed
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tombstone_eviction_can_reclaim_mru_tombstone_only_owner_and_workspace() -> Result<()> {
+        let (_, brain) = setup(5);
+        let mk_cp = |id: &str, reason: StopReason| RunCheckpoint {
+            run_id: id.into(),
+            task: "p2a".into(),
+            mode: InputMode::Background,
+            engine: "demo".into(),
+            model: None,
+            target_app: None,
+            turn: 1,
+            allocated_turns: 4,
+            hard_max_turns: 8,
+            commands_executed: 1,
+            tokens_used: 50,
+            max_context_tokens: 24_000,
+            confirmed_steps: vec![],
+            notes: vec![],
+            last_tree_hash: None,
+            stop_reason: Some(reason),
+        };
+        let mk_owner = |ws: &str, sub: &str| Principal {
+            workspace_id: ws.into(),
+            subject: sub.into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+
+        for i in 0..63 {
+            let owner = mk_owner("workspace-p2a", &format!("paused-{i}"));
+            brain.save_checkpoint(owner, mk_cp(&format!("p-{i}"), StopReason::UserPaused));
+        }
+        let mru_tombstone_owner = mk_owner("workspace-p2a", "tombstone-mru");
+        brain.save_checkpoint(
+            mru_tombstone_owner.clone(),
+            mk_cp("mru-done", StopReason::Completed),
+        );
+        assert_eq!(
+            brain.lookup_checkpoint(Some("mru-done"), &mru_tombstone_owner),
+            Err(crate::brain::CheckpointError::AlreadyCompleted)
+        );
+
+        let new_done_owner = mk_owner("workspace-p2a", "done-65");
+        brain.save_checkpoint(
+            new_done_owner.clone(),
+            mk_cp("new-done", StopReason::Completed),
+        );
+        assert_eq!(
+            brain.lookup_checkpoint(Some("new-done"), &new_done_owner),
+            Err(crate::brain::CheckpointError::AlreadyCompleted)
+        );
+        for i in 0..63 {
+            let owner = mk_owner("workspace-p2a", &format!("paused-{i}"));
+            assert_eq!(
+                brain
+                    .lookup_checkpoint(Some(&format!("p-{i}")), &owner)?
+                    .run_id,
+                format!("p-{i}")
+            );
+        }
+
+        let (_, brain_ws) = setup(5);
+        for i in 0..63 {
+            let owner = mk_owner(&format!("ws-paused-{i}"), "alice");
+            brain_ws.save_checkpoint(owner, mk_cp(&format!("ws-p-{i}"), StopReason::UserPaused));
+        }
+        let mru_done_ws = mk_owner("ws-tombstone-mru", "alice");
+        brain_ws.save_checkpoint(
+            mru_done_ws.clone(),
+            mk_cp("ws-mru-done", StopReason::Completed),
+        );
+        let overflow_ws = mk_owner("ws-done-65", "alice");
+        brain_ws.save_checkpoint(
+            overflow_ws.clone(),
+            mk_cp("ws-new-done", StopReason::Completed),
+        );
+        assert_eq!(
+            brain_ws.lookup_checkpoint(Some("ws-new-done"), &overflow_ws),
+            Err(crate::brain::CheckpointError::AlreadyCompleted)
+        );
+        for i in 0..63 {
+            let owner = mk_owner(&format!("ws-paused-{i}"), "alice");
+            assert_eq!(
+                brain_ws
+                    .lookup_checkpoint(Some(&format!("ws-p-{i}")), &owner)?
+                    .run_id,
+                format!("ws-p-{i}")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mark_completed_lineage_skips_evicted_ancestor_without_evicting_resumable_owners()
+    -> Result<()> {
+        let (_, brain) = setup(5);
+        let mk_cp = |id: &str, reason: StopReason| RunCheckpoint {
+            run_id: id.into(),
+            task: "p2b".into(),
+            mode: InputMode::Background,
+            engine: "demo".into(),
+            model: None,
+            target_app: None,
+            turn: 1,
+            allocated_turns: 4,
+            hard_max_turns: 8,
+            commands_executed: 1,
+            tokens_used: 50,
+            max_context_tokens: 24_000,
+            confirmed_steps: vec![],
+            notes: vec![],
+            last_tree_hash: None,
+            stop_reason: Some(reason),
+        };
+        let mk_owner = |sub: &str| Principal {
+            workspace_id: "workspace-p2b".into(),
+            subject: sub.into(),
+            can_read: true,
+            can_write: true,
+            can_approve: true,
+        };
+
+        let retry_owner = mk_owner("retry-owner");
+        brain.save_checkpoint(
+            retry_owner.clone(),
+            mk_cp("retry-cp", StopReason::RetryLimitReached),
+        );
+        for i in 0..63 {
+            brain.save_checkpoint(
+                mk_owner(&format!("paused-{i}")),
+                mk_cp(&format!("p-{i}"), StopReason::UserPaused),
+            );
+        }
+        let evicted_ancestor = mk_owner("evicted-ancestor");
+        let child_owner = mk_owner("paused-0");
+        brain.mark_completed_lineage(
+            child_owner.clone(),
+            Some((evicted_ancestor.clone(), "missing-ancestor".into())),
+            mk_cp("child-done", StopReason::Completed),
+        );
+        assert_eq!(
+            brain.lookup_checkpoint(Some("child-done"), &child_owner),
+            Err(crate::brain::CheckpointError::AlreadyCompleted)
+        );
+        assert_eq!(
+            brain.lookup_checkpoint(Some("missing-ancestor"), &evicted_ancestor),
+            Err(crate::brain::CheckpointError::NotFound)
+        );
+        assert_eq!(
+            brain.lookup_checkpoint(Some("retry-cp"), &retry_owner)?.run_id,
+            "retry-cp"
+        );
         Ok(())
     }
 }

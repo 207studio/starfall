@@ -30,19 +30,11 @@ pub struct EngineManifest {
 pub struct EngineRegistry(Vec<EngineManifest>);
 
 #[derive(Deserialize)]
-enum ConstellationTransport {
-    #[serde(rename = "aether_bridge")]
-    AetherBridge,
-    #[serde(untagged)]
-    Engine(EngineTransport),
-}
-
-#[derive(Deserialize)]
 struct ConstellationManifest {
     id: String,
     display_name: String,
     binary: String,
-    transport: ConstellationTransport,
+    transport: EngineTransport,
     #[serde(default)]
     args: Vec<String>,
     endpoint: Option<String>,
@@ -64,9 +56,7 @@ struct ConstellationManifest {
 
 impl ConstellationManifest {
     fn into_manifest(self, defaults: &EngineRegistry) -> Option<EngineManifest> {
-        let ConstellationTransport::Engine(transport) = self.transport else {
-            return None;
-        };
+        let transport = self.transport;
         let builtin = defaults.get(&self.id);
         Some(EngineManifest {
             id: self.id,
@@ -79,10 +69,12 @@ impl ConstellationManifest {
             supports_steer: self
                 .supports_steer
                 .unwrap_or_else(|| builtin.is_some_and(|m| m.supports_steer)),
-            subscription_zero_token: transport != EngineTransport::DirectHttp
-                && self
-                    .subscription_zero_token
-                    .unwrap_or_else(|| builtin.is_some_and(|m| m.subscription_zero_token)),
+            subscription_zero_token: !matches!(
+                transport,
+                EngineTransport::DirectHttp | EngineTransport::AetherBridge
+            ) && self
+                .subscription_zero_token
+                .unwrap_or_else(|| builtin.is_some_and(|m| m.subscription_zero_token)),
             priority: self
                 .priority
                 .or_else(|| builtin.map(|m| m.priority))
@@ -153,6 +145,7 @@ impl EngineRegistry {
             include_str!("../manifests/antigravity.toml"),
             include_str!("../manifests/opencode.toml"),
             include_str!("../manifests/pi.toml"),
+            include_str!("../manifests/aether.toml"),
             include_str!("../manifests/ollama.toml"),
             include_str!("../manifests/vllm.toml"),
             include_str!("../manifests/demo.toml"),
@@ -217,10 +210,49 @@ fn executable(path: &Path) -> bool {
     meta.is_file()
 }
 
+pub(crate) fn resolve_aether_binary() -> Option<PathBuf> {
+    if let Some(custom) = env::var_os("CONSTELLATION_AETHER_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(custom);
+        if executable(&p) {
+            return Some(p);
+        }
+    }
+    let bin_name = if cfg!(windows) { "aether.exe" } else { "aether" };
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if executable(&sibling) {
+                return Some(sibling);
+            }
+            if let Some(parent) = dir.parent() {
+                let parent_sibling = parent.join(bin_name);
+                if executable(&parent_sibling) {
+                    return Some(parent_sibling);
+                }
+            }
+        }
+    }
+    let path_hit = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(&bin_name))
+        .find(|p| executable(p));
+    if path_hit.is_some() {
+        return path_hit;
+    }
+    env::home_dir()
+        .map(|home| home.join(".local").join("bin").join(bin_name))
+        .filter(|p| executable(p))
+}
+
 fn probe(manifest: &EngineManifest, paths: &[PathBuf], home: Option<&Path>) -> EngineStatus {
     let builtin = manifest.transport == EngineTransport::BuiltinDemo;
     let resolved_path = if builtin {
         None
+    } else if manifest.transport == EngineTransport::AetherBridge && manifest.binary == "aether" {
+        resolve_aether_binary()
     } else {
         paths
             .iter()
@@ -313,7 +345,10 @@ subscription_zero_token = false"#,
             registry.get("unknown").unwrap().model_flag.as_deref(),
             Some("--model")
         );
-        assert!(registry.get("aether-harness").is_none());
+        assert_eq!(
+            registry.get("aether-harness").unwrap().transport,
+            EngineTransport::AetherBridge
+        );
         assert_eq!(
             registry.get("ollama").unwrap().transport,
             EngineTransport::DirectHttp
@@ -385,8 +420,18 @@ supports_multi_session = "yes""#;
             .iter()
             .map(|m| m.id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(ids.len(), 9);
-        assert!(registry.iter().all(|m| m.subscription_zero_token));
+        assert_eq!(ids.len(), 10);
+        assert!(registry.get("aether").is_some());
+        assert_eq!(
+            registry.get("aether").unwrap().transport,
+            EngineTransport::AetherBridge
+        );
+        assert!(
+            registry
+                .iter()
+                .filter(|m| m.id != "aether")
+                .all(|m| m.subscription_zero_token)
+        );
         let statuses: Vec<_> = registry.iter().map(|m| probe(m, &[], None)).collect();
         assert_eq!(EngineProbe::auto_select(&statuses).unwrap().id, "demo");
         assert!(registry.get("codex").unwrap().supports_steer);

@@ -223,6 +223,7 @@ impl EngineImage<'_> {
                 json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}})
             }
             EngineTransport::Acp => json!({"type":"image","mimeType":mime,"data":data}),
+            EngineTransport::AetherBridge => json!({"mime_type": mime, "data_base64": data}),
             EngineTransport::DirectHttp => {
                 json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}})
             }
@@ -496,6 +497,19 @@ impl EngineSession {
             p.active && p.supports_steer,
             EngineError::protocol("No steerable turn")
         );
+        if p.transport == EngineTransport::AetherBridge {
+            let sid = p
+                .session_id
+                .as_ref()
+                .ok_or_else(|| EngineError::protocol("Missing active Aether session ID"))?;
+            let params = json!({"session_id": sid, "text": text});
+            let result =
+                tokio::time::timeout(Duration::from_secs(60), p.request("turn/steer", params))
+                    .await;
+            let id = self.check_process(result)?;
+            self.process()?.steers.push(id);
+            return Ok(());
+        }
         let turn = p
             .turn_id
             .as_ref()
@@ -575,8 +589,10 @@ struct Process {
     pi: bool,
     supports_steer: bool,
     model: Option<String>,
+    aether_provider: String,
     session_id: Option<String>,
     turn_id: Option<String>,
+    turn_req_id: Option<u64>,
     sequence: u64,
     active: bool,
     steers: Vec<u64>,
@@ -671,6 +687,14 @@ impl Process {
                 let params = json!({"threadId":self.session_id,"turnId":self.turn_id});
                 self.request("turn/interrupt", params).await?;
             }
+            EngineTransport::AetherBridge => {
+                if self.active && self.session_id.is_some() {
+                    let _ = self
+                        .request("turn/cancel", json!({"session_id": self.session_id}))
+                        .await;
+                }
+                let _ = self.request("shutdown", json!({})).await;
+            }
             EngineTransport::Acp if self.session_id.is_some() => {
                 self.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session_id}})).await?;
             }
@@ -680,7 +704,14 @@ impl Process {
     }
 
     fn spawn(m: &EngineManifest, model: Option<&str>) -> Result<Self> {
-        let mut cmd = Command::new(&m.binary);
+        let binary_path = if m.transport == EngineTransport::AetherBridge && m.binary == "aether" {
+            crate::driver::resolve_aether_binary()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| m.binary.clone())
+        } else {
+            m.binary.clone()
+        };
+        let mut cmd = Command::new(&binary_path);
         cmd.args(&m.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -723,8 +754,10 @@ impl Process {
             pi: m.id == "pi",
             supports_steer: m.supports_steer,
             model: model.map(str::to_owned),
+            aether_provider: "openai".to_string(),
             session_id: None,
             turn_id: None,
+            turn_req_id: None,
             sequence: 0,
             active: false,
             steers: vec![],
@@ -781,10 +814,13 @@ impl Process {
                 );
                 continue;
             }
-            if event["type"] == "error"
-                || event["is_error"] == true
-                || event["method"] == "error"
-                || (event["id"].is_null() && !event["error"].is_null())
+            let is_turn_response =
+                self.transport == EngineTransport::AetherBridge && event["id"].as_u64() == self.turn_req_id;
+            if !is_turn_response
+                && (event["type"] == "error"
+                    || event["is_error"] == true
+                    || event["method"] == "error"
+                    || (event["id"].is_null() && !event["error"].is_null()))
             {
                 bail!(EngineError::diagnostic(format!("Engine error: {event}")));
             }
@@ -857,6 +893,55 @@ impl Process {
             }
             EngineTransport::JsonRpc if self.pi => {
                 self.send(json!({"type":"prompt","message":prompt})).await?;
+            }
+            EngineTransport::AetherBridge => {
+                if self.session_id.is_none() {
+                    let _ = self.rpc("initialize", json!({})).await?;
+                    if let Ok(accounts) = self.rpc("auth/status", json!({})).await {
+                        if let Some(prov) = accounts
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|a| a["provider"].as_str())
+                        {
+                            self.aether_provider = prov.to_owned();
+                        }
+                    }
+                    let created = self
+                        .rpc(
+                            "session/create",
+                            json!({
+                                "workspace": std::env::current_dir()?,
+                                "sandbox_policy": "read_only"
+                            }),
+                        )
+                        .await?;
+                    self.session_id = Some(
+                        created["session_id"]
+                            .as_str()
+                            .context("Missing Aether session_id")?
+                            .to_owned(),
+                    );
+                }
+                let (provider, resolved_model) =
+                    parse_aether_target(self.model.as_deref(), &self.aether_provider);
+                let mut params = json!({
+                    "session_id": self.session_id,
+                    "prompt": prompt,
+                    "provider": provider,
+                });
+                if let Some(mdl) = resolved_model {
+                    params["model"] = json!(mdl);
+                }
+                let media_blocks: Vec<Value> = input
+                    .into_iter()
+                    .filter(|b| b.get("mime_type").is_some() && b.get("data_base64").is_some())
+                    .collect();
+                if !media_blocks.is_empty() {
+                    params["media"] = Value::Array(media_blocks);
+                }
+                let req_id = self.request("turn/run", params).await?;
+                self.turn_req_id = Some(req_id);
+                self.turn_id = Some(req_id.to_string());
             }
             EngineTransport::JsonRpc => {
                 if self.session_id.is_none() {
@@ -959,7 +1044,7 @@ impl Process {
                     "agent_end" => break,
                     _ => {}
                 },
-                EngineTransport::JsonRpc => {
+                    EngineTransport::JsonRpc => {
                     if params.get("threadId").is_some()
                         && params["threadId"].as_str() != self.session_id.as_deref()
                     {
@@ -1008,6 +1093,45 @@ impl Process {
                         _ => {}
                     }
                 }
+                EngineTransport::AetherBridge => {
+                    if event["id"].as_u64() == self.turn_req_id {
+                        if !event["error"].is_null() {
+                            let code = event["error"]["code"].as_i64().unwrap_or(0);
+                            let msg = event["error"]["message"]
+                                .as_str()
+                                .unwrap_or("Aether turn failed")
+                                .to_owned();
+                            if code == -32004 {
+                                bail!(EngineErrorKind::Interrupted.error(msg));
+                            }
+                            bail!(EngineError::diagnostic(msg));
+                        }
+                        if let Some(text) = event["result"]["final_text"].as_str()
+                            && !text.is_empty()
+                        {
+                            completed.push(text.to_owned());
+                        }
+                        break;
+                    }
+                    match method {
+                        "turn/delta"
+                            if params["session_id"].as_str() == self.session_id.as_deref() =>
+                        {
+                            self.text
+                                .push_str(params["delta"].as_str().unwrap_or_default());
+                        }
+                        "turn/error"
+                            if params["session_id"].as_str() == self.session_id.as_deref() =>
+                        {
+                            let msg = params["error"]
+                                .as_str()
+                                .unwrap_or("Aether turn error")
+                                .to_owned();
+                            bail!(EngineError::diagnostic(msg));
+                        }
+                        _ => {}
+                    }
+                }
                 _ => bail!("Invalid process transport"),
             }
         }
@@ -1016,6 +1140,29 @@ impl Process {
         }
         Ok(std::mem::take(&mut self.text))
     }
+}
+
+fn parse_aether_target(configured: Option<&str>, default_provider: &str) -> (String, Option<String>) {
+    let trimmed = configured.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed == "default" {
+        return (default_provider.to_owned(), None);
+    }
+    if let Some((provider, model)) = trimmed.split_once('/')
+        && !provider.trim().is_empty()
+        && !model.trim().is_empty()
+    {
+        return (provider.trim().to_owned(), Some(model.trim().to_owned()));
+    }
+    let provider = if trimmed.starts_with("claude") {
+        "anthropic"
+    } else if trimmed.starts_with("gemini") {
+        "google"
+    } else if trimmed.starts_with("gpt") {
+        "openai"
+    } else {
+        default_provider
+    };
+    (provider.to_owned(), Some(trimmed.to_owned()))
 }
 
 #[derive(Default)]
@@ -1035,7 +1182,23 @@ enum Phase {
 impl BuiltinDemo {
     pub fn plan(&mut self, task: &str, tree: &UiTreeSnapshot) -> Vec<ActionCommand> {
         use ActionCommand::*;
-        let task = task.trim();
+        let mut raw = task.trim();
+        if raw.starts_with("Resuming from checkpoint (")
+            && let Some((_, after)) = raw.split_once('\n')
+        {
+            raw = after.trim_start();
+            if raw.starts_with("Already confirmed (do not repeat): ")
+                && let Some((_, after)) = raw.split_once('\n')
+            {
+                raw = after.trim_start();
+            }
+            if raw.starts_with("Notes: ")
+                && let Some((_, after)) = raw.split_once('\n')
+            {
+                raw = after.trim_start();
+            }
+        }
+        let task = raw;
         if self.task != task {
             self.task = task.to_owned();
             self.phase = Phase::Ready;
@@ -1972,6 +2135,39 @@ echo '{"type":"response","success":false}'
         )?;
         assert_eq!(session.turn("go", None).await?, "wait 5");
         assert!(session.turn("again", None).await.is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aether_bridge_handles_session_image_steer_and_interrupt() -> Result<()> {
+        let mut session = fake(
+            "aether",
+            r#"
+expect '"method":"initialize"'
+echo '{"id":1,"result":{"protocol":"ndjson-rpc-2.0","capabilities":{"turn_steer":true}}}'
+expect '"method":"auth/status"'
+echo '{"id":2,"result":[{"id":"g-1","provider":"google"}]}'
+expect '"method":"session/create"' '"sandbox_policy":"read_only"'
+echo '{"id":3,"result":{"session_id":"sf-aether-1"}}'
+expect '"method":"turn/run"' '"provider":"google"' '"mime_type":"image/png"' '"data_base64":"YQ=="'
+echo '{"method":"turn/delta","params":{"session_id":"sf-aether-1","delta":"click @e1"}}'
+expect '"method":"turn/steer"' '"session_id":"sf-aether-1"' '"text":"adjust"'
+echo '{"id":5,"result":{"ok":true,"queued":true}}'
+echo '{"id":4,"result":{"session_id":"sf-aether-1","final_text":"click @e1"}}'
+"#,
+        )?;
+        session
+            .start_turn(
+                "click button",
+                Some(EngineImage::Base64 {
+                    mime_type: "image/png",
+                    data: "YQ==",
+                }),
+            )
+            .await?;
+        session.steer("adjust").await?;
+        assert_eq!(session.finish_turn().await?, "click @e1");
         Ok(())
     }
 }

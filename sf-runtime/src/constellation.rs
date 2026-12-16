@@ -21,7 +21,7 @@ impl Principal {
         }
     }
 
-    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+    pub fn same_owner(&self, other: &Self) -> bool {
         self.workspace_id == other.workspace_id && self.subject == other.subject
     }
 }

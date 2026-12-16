@@ -421,6 +421,7 @@ pub enum EngineTransport {
     Pty,
     DirectHttp,
     BuiltinDemo,
+    AetherBridge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,6 +458,47 @@ pub struct DoctorReport {
     pub first_run_clicks_required: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Completed,
+    UserCancelled,
+    UserPaused,
+    ConfirmationDeclined,
+    SafetyDenied,
+    TurnBudgetExhausted,
+    ContextLimitReached,
+    StagnationLimitReached,
+    RetryLimitReached,
+    ActionFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCheckpoint {
+    pub run_id: Id,
+    pub task: String,
+    pub mode: InputMode,
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_app: Option<String>,
+    pub turn: u32,
+    pub allocated_turns: u32,
+    pub hard_max_turns: u32,
+    pub commands_executed: u32,
+    pub tokens_used: usize,
+    pub max_context_tokens: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tree_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRunRequest {
     pub task: String,
@@ -470,6 +512,14 @@ pub struct TaskRunRequest {
     pub target_app: Option<String>,
     #[serde(default = "default_max_turns")]
     pub max_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns_hard: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stagnation_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_run_id: Option<Id>,
 }
 
 const fn default_max_turns() -> u32 {
@@ -501,6 +551,20 @@ pub struct TaskRunStatus {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens_used: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumable: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -508,6 +572,18 @@ pub struct TaskRunStatus {
 pub enum SessionEvent {
     StatusChanged {
         status: TaskRunStatus,
+    },
+    BudgetAdjusted {
+        turn: u32,
+        previous_limit: u32,
+        new_limit: u32,
+        hard_max_turns: u32,
+        tokens_used: usize,
+        max_context_tokens: usize,
+        reason: String,
+    },
+    CheckpointSaved {
+        checkpoint: RunCheckpoint,
     },
     Perception {
         tier: PerceptionTier,
@@ -587,5 +663,53 @@ mod tests {
         let s = serde_json::to_string(&ev).unwrap();
         let back: SessionEvent = serde_json::from_str(&s).unwrap();
         assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn adaptive_protocol_types_round_trip_and_preserve_legacy_requests() {
+        let legacy: TaskRunRequest =
+            serde_json::from_str(r#"{"task":"open app"}"#).unwrap();
+        assert_eq!(legacy.max_turns, 8);
+        assert!(legacy.max_turns_hard.is_none());
+        assert!(legacy.max_context_tokens.is_none());
+        assert!(legacy.stagnation_limit.is_none());
+        assert!(legacy.resume_run_id.is_none());
+
+        let checkpoint = RunCheckpoint {
+            run_id: "run_1".into(),
+            task: "verify flow".into(),
+            mode: InputMode::Background,
+            engine: "demo".into(),
+            model: Some("m1".into()),
+            target_app: Some("Notes".into()),
+            turn: 3,
+            allocated_turns: 8,
+            hard_max_turns: 24,
+            commands_executed: 4,
+            tokens_used: 900,
+            max_context_tokens: 24_000,
+            confirmed_steps: vec!["click @e1".into()],
+            notes: vec!["step 1 done".into()],
+            last_tree_hash: Some("abc".into()),
+            stop_reason: Some(StopReason::UserPaused),
+        };
+        for ev in [
+            SessionEvent::BudgetAdjusted {
+                turn: 4,
+                previous_limit: 4,
+                new_limit: 8,
+                hard_max_turns: 24,
+                tokens_used: 1200,
+                max_context_tokens: 24_000,
+                reason: "sustained progress within hard budget".into(),
+            },
+            SessionEvent::CheckpointSaved {
+                checkpoint: checkpoint.clone(),
+            },
+        ] {
+            let encoded = serde_json::to_string(&ev).unwrap();
+            let decoded: SessionEvent = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, ev);
+        }
     }
 }

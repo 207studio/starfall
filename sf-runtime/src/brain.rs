@@ -1,8 +1,16 @@
-use crate::{AuditPhase, AuditReceipt, Principal, ReceiptSink};
+use crate::{
+    ABSOLUTE_MAX_TURNS, AdaptiveBudget, AuditPhase, AuditReceipt, BudgetDecision,
+    DEFAULT_EXTENSION_STEP, DEFAULT_HARD_MAX_TURNS, DEFAULT_MAX_CONTEXT_TOKENS,
+    DEFAULT_STAGNATION_LIMIT, DEFAULT_TRANSIENT_RETRIES, Principal, ReceiptSink,
+    adaptive::{
+        COMPACT_KEEP_STEPS, command_signature, compact_steps, format_step, push_bounded_note,
+        push_bounded_step,
+    },
+};
 use anyhow::{Context, Result, bail, ensure};
 use sf_engine::{
     EngineError, EngineErrorKind, EngineImage, EngineManifest, EngineProbe, EngineRegistry,
-    EngineSession, TokenLedger,
+    EngineSession, TokenLedger, estimate_text_tokens,
 };
 use sf_os::{ExecOutcome, OsBackend, RawFrame};
 use sf_perception::{
@@ -10,18 +18,24 @@ use sf_perception::{
 };
 use sf_protocol::{
     ActionCommand, ActionTelemetry, DoctorReport, EngineTransport, InputMode, PerceptionPacket,
-    RunState, SafetyAction, SafetyVerdict, SessionEvent, TaskRunRequest, TaskRunStatus,
-    UiTreeSnapshot, new_id,
+    RunCheckpoint, RunState, SafetyAction, SafetyVerdict, SessionEvent, StopReason, TaskRunRequest,
+    TaskRunStatus, UiTreeSnapshot, new_id,
 };
 use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate};
 use std::{
+    collections::{HashSet, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, OwnedMutexGuard, broadcast, oneshot, watch};
+
+const CHECKPOINT_HISTORY_PER_OWNER: usize = 64;
+const COMPLETED_TOMBSTONE_LIMIT_PER_OWNER: usize = 64;
+const MAX_CHECKPOINT_OWNERS_PER_WORKSPACE: usize = 64;
+const MAX_CHECKPOINT_WORKSPACES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct BrainConfig {
@@ -30,6 +44,11 @@ pub struct BrainConfig {
     pub model: Option<String>,
     pub target_app: Option<String>,
     pub max_turns: u32,
+    pub hard_max_turns: u32,
+    pub max_context_tokens: usize,
+    pub stagnation_limit: u32,
+    pub extension_step: u32,
+    pub max_transient_retries: u32,
     pub exclude_bundle_ids: Vec<String>,
     pub confirm_timeout_ms: u64,
 }
@@ -42,11 +61,35 @@ impl Default for BrainConfig {
             model: None,
             target_app: None,
             max_turns: 8,
+            hard_max_turns: DEFAULT_HARD_MAX_TURNS,
+            max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
+            stagnation_limit: DEFAULT_STAGNATION_LIMIT,
+            extension_step: DEFAULT_EXTENSION_STEP,
+            max_transient_retries: DEFAULT_TRANSIENT_RETRIES,
             exclude_bundle_ids: Vec::new(),
             confirm_timeout_ms: 15_000,
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointError {
+    NotFound,
+    Forbidden,
+    AlreadyCompleted,
+}
+
+impl std::fmt::Display for CheckpointError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("Checkpoint not found"),
+            Self::Forbidden => f.write_str("Permission denied for checkpoint"),
+            Self::AlreadyCompleted => f.write_str("Completed run cannot be resumed"),
+        }
+    }
+}
+
+impl std::error::Error for CheckpointError {}
 
 struct Pending {
     id: String,
@@ -100,17 +143,286 @@ impl ConfirmBroker {
     }
 }
 
+#[derive(Clone)]
+struct StoredCheckpoint {
+    checkpoint: RunCheckpoint,
+    parent: Option<(Principal, String)>,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct OwnerCheckpoints {
+    resumable: VecDeque<StoredCheckpoint>,
+    completed_ids: VecDeque<String>,
+}
+
+#[derive(Default)]
+struct CheckpointStore {
+    active_ids: HashSet<String>,
+    next_seq: u64,
+    by_workspace: VecDeque<(String, VecDeque<(Principal, OwnerCheckpoints)>)>,
+}
+
+impl CheckpointStore {
+    fn next_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+
+    fn find_workspace(&self, workspace_id: &str) -> Option<&VecDeque<(Principal, OwnerCheckpoints)>> {
+        self.by_workspace
+            .iter()
+            .find(|(ws, _)| ws == workspace_id)
+            .map(|(_, owners)| owners)
+    }
+
+    fn find_owner(&self, owner: &Principal) -> Option<&OwnerCheckpoints> {
+        self.find_workspace(&owner.workspace_id).and_then(|owners| {
+            owners
+                .iter()
+                .find(|(existing_owner, _)| existing_owner.same_owner(owner))
+                .map(|(_, bucket)| bucket)
+        })
+    }
+
+    fn find_owner_mut(&mut self, owner: &Principal) -> Option<&mut OwnerCheckpoints> {
+        self.by_workspace
+            .iter_mut()
+            .find(|(ws, _)| ws == &owner.workspace_id)
+            .and_then(|(_, owners)| {
+                owners
+                    .iter_mut()
+                    .find(|(existing_owner, _)| existing_owner.same_owner(owner))
+                    .map(|(_, bucket)| bucket)
+            })
+    }
+
+    fn any_checkpoint_id(&self, id: &str) -> bool {
+        self.by_workspace.iter().any(|(_, owners)| {
+            owners.iter().any(|(_, bucket)| {
+                bucket.resumable.iter().any(|s| s.checkpoint.run_id == id)
+                    || bucket.completed_ids.iter().any(|done| done == id)
+            })
+        })
+    }
+
+    fn any_checkpoint_id_in_workspace(&self, workspace_id: &str, id: &str) -> bool {
+        self.find_workspace(workspace_id).is_some_and(|owners| {
+            owners.iter().any(|(_, bucket)| {
+                bucket.resumable.iter().any(|s| s.checkpoint.run_id == id)
+                    || bucket.completed_ids.iter().any(|done| done == id)
+            })
+        })
+    }
+
+    fn has_paused_checkpoint_in_workspace(&self, workspace_id: &str) -> bool {
+        self.find_workspace(workspace_id).is_some_and(|owners| {
+            owners.iter().any(|(_, bucket)| {
+                bucket
+                    .resumable
+                    .iter()
+                    .any(|s| s.checkpoint.stop_reason == Some(StopReason::UserPaused))
+            })
+        })
+    }
+
+    fn has_any_resumable_in_workspace(&self, workspace_id: &str) -> bool {
+        self.find_workspace(workspace_id)
+            .is_some_and(|owners| owners.iter().any(|(_, bucket)| !bucket.resumable.is_empty()))
+    }
+
+    fn select_evictable_workspace(&self, skip_front: bool) -> Option<usize> {
+        self.by_workspace
+            .iter()
+            .enumerate()
+            .skip(usize::from(skip_front))
+            .rev()
+            .find(|(_, (_, owners))| owners.iter().all(|(_, b)| b.resumable.is_empty()))
+            .or_else(|| {
+                self.by_workspace
+                    .iter()
+                    .enumerate()
+                    .skip(usize::from(skip_front))
+                    .rev()
+                    .find(|(_, (_, owners))| {
+                        !owners.iter().any(|(_, b)| {
+                            b.resumable
+                                .iter()
+                                .any(|s| s.checkpoint.stop_reason == Some(StopReason::UserPaused))
+                        })
+                    })
+            })
+            .map(|(idx, _)| idx)
+    }
+
+    fn select_evictable_owner(
+        ws_owners: &VecDeque<(Principal, OwnerCheckpoints)>,
+        skip_front: bool,
+    ) -> Option<usize> {
+        ws_owners
+            .iter()
+            .enumerate()
+            .skip(usize::from(skip_front))
+            .rev()
+            .find(|(_, (_, b))| b.resumable.is_empty())
+            .or_else(|| {
+                ws_owners
+                    .iter()
+                    .enumerate()
+                    .skip(usize::from(skip_front))
+                    .rev()
+                    .find(|(_, (_, b))| {
+                        !b.resumable
+                            .iter()
+                            .any(|s| s.checkpoint.stop_reason == Some(StopReason::UserPaused))
+                    })
+            })
+            .map(|(idx, _)| idx)
+    }
+
+    fn move_workspace_front(&mut self, workspace_id: &str) -> bool {
+        if let Some(ws_pos) = self
+            .by_workspace
+            .iter()
+            .position(|(ws, _)| ws == workspace_id)
+        {
+            if ws_pos != 0
+                && let Some(entry) = self.by_workspace.remove(ws_pos)
+            {
+                self.by_workspace.push_front(entry);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn move_owner_front(
+        ws_owners: &mut VecDeque<(Principal, OwnerCheckpoints)>,
+        owner: &Principal,
+    ) -> bool {
+        if let Some(pos) = ws_owners
+            .iter()
+            .position(|(existing_owner, _)| existing_owner.same_owner(owner))
+        {
+            if pos != 0
+                && let Some(entry) = ws_owners.remove(pos)
+            {
+                ws_owners.push_front(entry);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn bucket_mut(&mut self, owner: &Principal) -> &mut OwnerCheckpoints {
+        if !self.move_workspace_front(&owner.workspace_id) {
+            self.by_workspace
+                .push_front((owner.workspace_id.clone(), VecDeque::new()));
+            while self.by_workspace.len() > MAX_CHECKPOINT_WORKSPACES {
+                let victim = self
+                    .select_evictable_workspace(true)
+                    .unwrap_or(self.by_workspace.len() - 1);
+                self.by_workspace.remove(victim);
+            }
+        }
+        let ws_owners = &mut self.by_workspace.front_mut().unwrap().1;
+        if !Self::move_owner_front(ws_owners, owner) {
+            ws_owners.push_front((owner.clone(), OwnerCheckpoints::default()));
+            while ws_owners.len() > MAX_CHECKPOINT_OWNERS_PER_WORKSPACE {
+                let victim =
+                    Self::select_evictable_owner(ws_owners, true).unwrap_or(ws_owners.len() - 1);
+                ws_owners.remove(victim);
+            }
+        }
+        &mut ws_owners.front_mut().unwrap().1
+    }
+
+    fn bucket_mut_for_tombstone(&mut self, owner: &Principal) -> Option<&mut OwnerCheckpoints> {
+        if !self.move_workspace_front(&owner.workspace_id) {
+            if self.by_workspace.len() >= MAX_CHECKPOINT_WORKSPACES {
+                let victim = self.select_evictable_workspace(false)?;
+                self.by_workspace.remove(victim);
+            }
+            self.by_workspace
+                .push_front((owner.workspace_id.clone(), VecDeque::new()));
+        }
+        let ws_owners = &mut self.by_workspace.front_mut().unwrap().1;
+        if !Self::move_owner_front(ws_owners, owner) {
+            if ws_owners.len() >= MAX_CHECKPOINT_OWNERS_PER_WORKSPACE {
+                let victim = Self::select_evictable_owner(ws_owners, false)?;
+                ws_owners.remove(victim);
+            }
+            ws_owners.push_front((owner.clone(), OwnerCheckpoints::default()));
+        }
+        Some(&mut ws_owners.front_mut().unwrap().1)
+    }
+
+    fn push_resumable(bucket: &mut OwnerCheckpoints, entry: StoredCheckpoint) {
+        bucket
+            .resumable
+            .retain(|existing| existing.checkpoint.run_id != entry.checkpoint.run_id);
+        bucket.resumable.push_front(entry);
+        while bucket.resumable.len() > CHECKPOINT_HISTORY_PER_OWNER {
+            if let Some(pos) = bucket
+                .resumable
+                .iter()
+                .rposition(|s| s.checkpoint.stop_reason != Some(StopReason::UserPaused))
+            {
+                bucket.resumable.remove(pos);
+            } else {
+                bucket.resumable.pop_back();
+            }
+        }
+    }
+
+    fn push_completed_id(bucket: &mut OwnerCheckpoints, run_id: String) {
+        bucket
+            .resumable
+            .retain(|existing| existing.checkpoint.run_id != run_id);
+        bucket.completed_ids.retain(|done| done != &run_id);
+        bucket.completed_ids.push_front(run_id);
+        bucket
+            .completed_ids
+            .truncate(COMPLETED_TOMBSTONE_LIMIT_PER_OWNER);
+    }
+}
+
+pub(crate) struct ReservedRunId {
+    id: String,
+    store: Arc<Mutex<CheckpointStore>>,
+}
+
+impl ReservedRunId {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for ReservedRunId {
+    fn drop(&mut self) {
+        if let Ok(mut store) = self.store.lock() {
+            store.active_ids.remove(&self.id);
+        }
+    }
+}
+
 pub struct StarfallBrain {
     pub config: BrainConfig,
     backend: Arc<dyn OsBackend>,
     perception: Mutex<PerceptionEngine>,
     gate: SafetyGate,
     pub killswitch: KillSwitch,
+    pause_requested: AtomicBool,
     wake: Notify,
     registry: EngineRegistry,
     sink: Option<Arc<dyn ReceiptSink>>,
     confirmations: Arc<Mutex<Option<ConfirmBroker>>>,
+    checkpoints: Arc<Mutex<CheckpointStore>>,
     events: broadcast::Sender<SessionEvent>,
+    scoped_events: broadcast::Sender<(Option<Principal>, SessionEvent)>,
     active: Arc<tokio::sync::Mutex<()>>,
     active_cli: Arc<AtomicUsize>,
     dispatch: Mutex<()>,
@@ -135,9 +447,39 @@ pub(crate) struct Run {
     action: Option<ActionCommand>,
     cleanup: Option<Arc<dyn OsBackend>>,
     owner: Principal,
+    parent_checkpoint: Option<(Principal, String)>,
     confirmations: Arc<Mutex<Option<ConfirmBroker>>>,
     _permit: OwnedMutexGuard<()>,
+    _reserved_id: ReservedRunId,
     pub progress: watch::Sender<TaskRunStatus>,
+    budget: AdaptiveBudget,
+    confirmed_steps: Vec<String>,
+    notes: Vec<String>,
+    last_tree_hash: Option<String>,
+    resume_banner: Option<String>,
+}
+
+impl Run {
+    fn snapshot_checkpoint(&self) -> RunCheckpoint {
+        RunCheckpoint {
+            run_id: self.status.run_id.clone(),
+            task: self.request.task.clone(),
+            mode: self.status.mode,
+            engine: self.status.engine.clone(),
+            model: self.request.model.clone(),
+            target_app: self.request.target_app.clone(),
+            turn: self.status.turn,
+            allocated_turns: self.budget.allocated_turns,
+            hard_max_turns: self.budget.hard_max_turns,
+            commands_executed: self.status.commands_executed,
+            tokens_used: self.budget.context_tokens_used,
+            max_context_tokens: self.budget.max_context_tokens,
+            confirmed_steps: self.confirmed_steps.clone(),
+            notes: self.notes.clone(),
+            last_tree_hash: self.last_tree_hash.clone(),
+            stop_reason: self.status.stop_reason,
+        }
+    }
 }
 
 impl Drop for Run {
@@ -172,19 +514,63 @@ struct TurnCost {
 struct Recovery {
     repaired: bool,
     respawned: bool,
+    transient_retries: u32,
+    max_transient_retries: u32,
+    retry_limit_hit: bool,
     confirmed: Vec<String>,
     mutations: Vec<ActionCommand>,
+    resume_banner: Option<String>,
 }
 
 impl Recovery {
+    fn from_run(run: &Run, max_transient_retries: u32) -> Self {
+        Self {
+            repaired: false,
+            respawned: false,
+            transient_retries: 0,
+            max_transient_retries,
+            retry_limit_hit: false,
+            confirmed: run.confirmed_steps.clone(),
+            mutations: Vec::new(),
+            resume_banner: run.resume_banner.clone(),
+        }
+    }
+
     fn record(&mut self, cmd: &ActionCommand) {
-        self.confirmed.push(match cmd.target_ref() {
-            Some(target) => format!("{} {target}", cmd.verb()),
-            None => cmd.verb().into(),
-        });
+        push_bounded_step(&mut self.confirmed, format_step(cmd));
         if cmd.is_mutating() {
             self.mutations.push(cmd.clone());
         }
+    }
+
+    fn respawn_session(
+        &self,
+        brain: &StarfallBrain,
+        session: &mut EngineSession,
+        manifest: &EngineManifest,
+        req: &TaskRunRequest,
+        tree: &mut UiTreeSnapshot,
+        image: &mut Option<EngineImage<'_>>,
+        prompt: &mut String,
+        dry_run: bool,
+    ) -> Result<()> {
+        let fresh = normalize_and_hash(
+            brain
+                .backend
+                .capture_tree(req.target_app.as_deref(), 1500)?,
+        );
+        ensure!(
+            fresh.app_pid == tree.app_pid,
+            "Target changed during recovery"
+        );
+        *tree = fresh;
+        *image = None;
+        if !dry_run && !self.confirmed.is_empty() && !prompt.contains("\nDo not repeat already executed actions.") {
+            prompt.push_str("\nDo not repeat already executed actions. Confirmed: ");
+            prompt.push_str(&self.confirmed.join("; "));
+        }
+        *session = EngineSession::new(manifest, req.model.as_deref())?;
+        Ok(())
     }
 
     async fn plan(
@@ -204,16 +590,22 @@ impl Recovery {
                 data,
             });
         let mut attempt = 1;
-        let mut prompt = req.task.clone();
+        let mut prompt = match &self.resume_banner {
+            Some(banner) => format!("{banner}\n{}", req.task),
+            None => req.task.clone(),
+        };
         loop {
             let error = match session
                 .plan_with_context(&prompt, tree, image, dry_run, &self.confirmed)
                 .await
             {
-                Ok(commands) => return Ok((commands, attempt)),
+                Ok(commands) => {
+                    self.resume_banner = None;
+                    return Ok((commands, attempt));
+                }
                 Err(error) => error,
             };
-            if brain.killswitch.is_tripped() {
+            if brain.is_interrupted() {
                 return Err(error);
             }
             match error.downcast_ref::<EngineError>().map(|e| e.kind) {
@@ -225,22 +617,52 @@ impl Recovery {
                     if !self.respawned =>
                 {
                     self.respawned = true;
-                    let fresh = normalize_and_hash(
-                        brain
-                            .backend
-                            .capture_tree(req.target_app.as_deref(), 1500)?,
-                    );
-                    ensure!(
-                        fresh.app_pid == tree.app_pid,
-                        "Target changed during recovery"
-                    );
-                    *tree = fresh;
-                    image = None;
-                    if !dry_run && !self.confirmed.is_empty() {
-                        prompt.push_str("\nDo not repeat already executed actions. Confirmed: ");
-                        prompt.push_str(&self.confirmed.join("; "));
+                    self.respawn_session(
+                        brain,
+                        session,
+                        manifest,
+                        req,
+                        tree,
+                        &mut image,
+                        &mut prompt,
+                        dry_run,
+                    )?;
+                }
+                Some(EngineErrorKind::RateLimited | EngineErrorKind::Timeout)
+                    if self.transient_retries < self.max_transient_retries =>
+                {
+                    self.transient_retries = self.transient_retries.saturating_add(1);
+                    let delay = Duration::from_millis(50 * u64::from(self.transient_retries));
+                    tokio::select! {
+                        biased;
+                        _ = brain.interrupted() => return Err(error),
+                        _ = tokio::time::sleep(delay) => {}
                     }
-                    *session = EngineSession::new(manifest, req.model.as_deref())?;
+                    if !matches!(
+                        manifest.transport,
+                        EngineTransport::DirectHttp | EngineTransport::BuiltinDemo
+                    ) {
+                        self.respawn_session(
+                            brain,
+                            session,
+                            manifest,
+                            req,
+                            tree,
+                            &mut image,
+                            &mut prompt,
+                            dry_run,
+                        )?;
+                    }
+                }
+                Some(
+                    EngineErrorKind::MalformedOutput
+                    | EngineErrorKind::TransportClosed
+                    | EngineErrorKind::ProcessExited
+                    | EngineErrorKind::RateLimited
+                    | EngineErrorKind::Timeout,
+                ) => {
+                    self.retry_limit_hit = true;
+                    return Err(error);
                 }
                 _ => return Err(error),
             }
@@ -366,11 +788,14 @@ impl StarfallBrain {
             perception: Mutex::default(),
             gate: SafetyGate::new(),
             killswitch: KillSwitch::new(),
+            pause_requested: AtomicBool::new(false),
             wake: Notify::new(),
             registry,
             sink: None,
             confirmations: Arc::default(),
+            checkpoints: Arc::default(),
             events: broadcast::channel(256).0,
+            scoped_events: broadcast::channel(256).0,
             active: Arc::default(),
             active_cli: Arc::default(),
             dispatch: Mutex::default(),
@@ -386,18 +811,30 @@ impl StarfallBrain {
         self.events.subscribe()
     }
 
+    pub(crate) fn subscribe_scoped(&self) -> broadcast::Receiver<(Option<Principal>, SessionEvent)> {
+        self.scoped_events.subscribe()
+    }
+
     pub fn active_cli_processes(&self) -> usize {
         self.active_cli.load(Ordering::Relaxed)
     }
 
-    fn emit(&self, event: SessionEvent) {
-        let _ = self.events.send(event);
+    fn emit_for(&self, owner: Option<Principal>, event: SessionEvent) {
+        let _ = self.events.send(event.clone());
+        let _ = self.scoped_events.send((owner, event));
     }
 
-    fn status(&self, status: &TaskRunStatus) {
-        self.emit(SessionEvent::StatusChanged {
-            status: status.clone(),
-        });
+    fn emit(&self, event: SessionEvent) {
+        self.emit_for(None, event);
+    }
+
+    fn status_for(&self, owner: &Principal, status: &TaskRunStatus) {
+        self.emit_for(
+            Some(owner.clone()),
+            SessionEvent::StatusChanged {
+                status: status.clone(),
+            },
+        );
     }
 
     pub fn doctor_report(&self) -> DoctorReport {
@@ -471,6 +908,10 @@ impl StarfallBrain {
         })
     }
 
+    pub fn is_interrupted(&self) -> bool {
+        self.killswitch.is_tripped() || self.pause_requested.load(Ordering::SeqCst)
+    }
+
     pub fn stop(&self) -> Result<()> {
         self.killswitch.trip(KillReason::Manual);
         if let Some(broker) = self.confirmations.lock().unwrap().as_ref() {
@@ -485,8 +926,185 @@ impl StarfallBrain {
         released
     }
 
-    async fn cancelled(&self) {
-        while !self.killswitch.is_tripped() {
+    pub fn pause(&self) -> Result<()> {
+        self.pause_requested.store(true, Ordering::SeqCst);
+        if let Some(broker) = self.confirmations.lock().unwrap().as_ref() {
+            broker.cancel_all();
+        }
+        self.wake.notify_one();
+        let _lock = self.dispatch.lock().unwrap();
+        self.backend.release_all()
+    }
+
+    pub fn latest_checkpoint(&self, owner: &Principal) -> Option<RunCheckpoint> {
+        let guard = self.checkpoints.lock().unwrap();
+        guard
+            .find_owner(owner)
+            .and_then(|bucket| bucket.resumable.front().map(|s| s.checkpoint.clone()))
+    }
+
+    pub fn latest_checkpoint_among(&self, owners: &[&Principal]) -> Option<(Principal, RunCheckpoint)> {
+        let guard = self.checkpoints.lock().unwrap();
+        let mut best: Option<(u64, Principal, RunCheckpoint)> = None;
+        for owner in owners {
+            if let Some(bucket) = guard.find_owner(owner)
+                && let Some(entry) = bucket.resumable.iter().max_by_key(|s| s.seq)
+                && best.as_ref().is_none_or(|(seq, _, _)| entry.seq >= *seq)
+            {
+                best = Some((entry.seq, (*owner).clone(), entry.checkpoint.clone()));
+            }
+        }
+        best.map(|(_, owner, cp)| (owner, cp))
+    }
+
+    pub fn has_paused_checkpoint_in_workspace(&self, workspace_id: &str) -> bool {
+        self.checkpoints
+            .lock()
+            .unwrap()
+            .has_paused_checkpoint_in_workspace(workspace_id)
+    }
+
+    pub fn has_any_resumable_in_workspace(&self, workspace_id: &str) -> bool {
+        self.checkpoints
+            .lock()
+            .unwrap()
+            .has_any_resumable_in_workspace(workspace_id)
+    }
+
+    pub fn checkpoint_for(&self, run_id: &str, owner: &Principal) -> Option<RunCheckpoint> {
+        let guard = self.checkpoints.lock().unwrap();
+        guard.find_owner(owner).and_then(|bucket| {
+            bucket
+                .resumable
+                .iter()
+                .find(|s| s.checkpoint.run_id == run_id)
+                .map(|s| s.checkpoint.clone())
+        })
+    }
+
+    pub fn lookup_checkpoint(
+        &self,
+        run_id: Option<&str>,
+        owner: &Principal,
+    ) -> std::result::Result<RunCheckpoint, CheckpointError> {
+        let guard = self.checkpoints.lock().unwrap();
+        match run_id {
+            Some(id) => {
+                if let Some(bucket) = guard.find_owner(owner) {
+                    if let Some(entry) = bucket.resumable.iter().find(|s| s.checkpoint.run_id == id) {
+                        return Ok(entry.checkpoint.clone());
+                    }
+                    if bucket.completed_ids.iter().any(|done| done == id) {
+                        return Err(CheckpointError::AlreadyCompleted);
+                    }
+                }
+                if guard.any_checkpoint_id_in_workspace(&owner.workspace_id, id) {
+                    return Err(CheckpointError::Forbidden);
+                }
+                Err(CheckpointError::NotFound)
+            }
+            None => guard
+                .find_owner(owner)
+                .and_then(|bucket| bucket.resumable.front().map(|s| s.checkpoint.clone()))
+                .ok_or(CheckpointError::NotFound),
+        }
+    }
+
+    pub(crate) fn reserve_run_id(&self) -> ReservedRunId {
+        let mut store = self.checkpoints.lock().unwrap();
+        loop {
+            let id = new_id();
+            if !store.active_ids.contains(&id) && !store.any_checkpoint_id(&id) {
+                store.active_ids.insert(id.clone());
+                return ReservedRunId {
+                    id,
+                    store: self.checkpoints.clone(),
+                };
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_reserved_run_ids(&self) -> usize {
+        self.checkpoints.lock().unwrap().active_ids.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_checkpoint(&self, owner: Principal, checkpoint: RunCheckpoint) {
+        self.save_checkpoint_with_parent(owner, checkpoint, None);
+    }
+
+    pub(crate) fn save_checkpoint_with_parent(
+        &self,
+        owner: Principal,
+        checkpoint: RunCheckpoint,
+        parent: Option<(Principal, String)>,
+    ) {
+        let mut guard = self.checkpoints.lock().unwrap();
+        let seq = guard.next_seq();
+        if checkpoint.stop_reason == Some(StopReason::Completed) {
+            if let Some(bucket) = guard.bucket_mut_for_tombstone(&owner) {
+                CheckpointStore::push_completed_id(bucket, checkpoint.run_id);
+            }
+        } else {
+            let bucket = guard.bucket_mut(&owner);
+            CheckpointStore::push_resumable(
+                bucket,
+                StoredCheckpoint {
+                    checkpoint,
+                    parent,
+                    seq,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn mark_completed_lineage(
+        &self,
+        owner: Principal,
+        parent: Option<(Principal, String)>,
+        completed: RunCheckpoint,
+    ) {
+        let mut guard = self.checkpoints.lock().unwrap();
+        let mut visited = HashSet::new();
+        visited.insert(completed.run_id.clone());
+        if let Some(bucket) = guard.bucket_mut_for_tombstone(&owner) {
+            CheckpointStore::push_completed_id(bucket, completed.run_id);
+        }
+        let mut next = parent;
+        while let Some((cur_owner, cur_id)) = next {
+            if !visited.insert(cur_id.clone()) {
+                break;
+            }
+            let Some(bucket) = guard.find_owner_mut(&cur_owner) else {
+                break;
+            };
+            let Some(grand) = bucket
+                .resumable
+                .iter()
+                .find(|s| s.checkpoint.run_id == cur_id)
+                .map(|s| s.parent.clone())
+            else {
+                break;
+            };
+            CheckpointStore::push_completed_id(bucket, cur_id);
+            next = grand;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_completed_checkpoints(
+        &self,
+        owner: Principal,
+        parent_run_id: Option<&str>,
+        completed: RunCheckpoint,
+    ) {
+        let parent = parent_run_id.map(|id| (owner.clone(), id.to_owned()));
+        self.mark_completed_lineage(owner, parent, completed);
+    }
+
+    async fn interrupted(&self) {
+        while !self.is_interrupted() {
             tokio::select! {
                 _ = self.wake.notified() => {},
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {},
@@ -496,55 +1114,36 @@ impl StarfallBrain {
 
     pub(crate) fn prepare(
         &self,
-        mut request: TaskRunRequest,
+        request: TaskRunRequest,
         action: Option<ActionCommand>,
         owner: Principal,
     ) -> Result<Run> {
-        let permit = self
-            .active
-            .clone()
-            .try_lock_owned()
-            .context("A task is already running")?;
-        self.killswitch.reset();
+        self.prepare_with_parent_owner(request, action, owner, None)
+    }
+
+    pub(crate) fn prepare_with_parent_owner(
+        &self,
+        mut request: TaskRunRequest,
+        action: Option<ActionCommand>,
+        owner: Principal,
+        checkpoint_owner: Option<Principal>,
+    ) -> Result<Run> {
+        ensure!(
+            !request.task.trim().is_empty() && request.max_turns > 0,
+            "Task and positive max_turns required"
+        );
         if request.target_app.is_none() {
             request.target_app.clone_from(&self.config.target_app);
         }
         if request.model.is_none() {
             request.model.clone_from(&self.config.model);
         }
-        let status = TaskRunStatus {
-            run_id: new_id(),
-            state: RunState::Running,
-            mode: request.mode,
-            engine: String::new(),
-            turn: 0,
-            commands_executed: 0,
-            tokens_used: 0,
-            tokens_saved: 0,
-            summary: String::new(),
-            error: None,
-        };
-        let mut run = Run {
-            owner,
-            confirmations: self.confirmations.clone(),
-            progress: watch::channel(status.clone()).0,
-            status,
-            action,
-            cleanup: Some(self.backend.clone()),
-            _permit: permit,
-            request,
-        };
-        ensure!(
-            !run.request.task.trim().is_empty() && run.request.max_turns > 0,
-            "Task and positive max_turns required"
-        );
-        run.status.engine = match run
-            .request
+        let engine = match request
             .engine
             .as_deref()
             .or(self.config.engine.as_deref())
         {
-            _ if run.action.is_some() => "local".into(),
+            _ if action.is_some() => "local".into(),
             None | Some("auto") => self
                 .registry
                 .auto_select()
@@ -554,8 +1153,105 @@ impl StarfallBrain {
                 .clone(),
             Some(id) => self.registry.get(id).context("Unknown engine")?.id.clone(),
         };
+
+        let permit = self
+            .active
+            .clone()
+            .try_lock_owned()
+            .context("A task is already running")?;
+
+        let mut confirmed_steps = Vec::new();
+        let mut notes = Vec::new();
+        let mut last_tree_hash = None;
+        let mut resume_banner = None;
+        let mut parent_checkpoint = None;
+        if let Some(ref resume_id) = request.resume_run_id {
+            let lookup_owner = checkpoint_owner.unwrap_or_else(|| owner.clone());
+            if lookup_owner.workspace_id != owner.workspace_id {
+                return Err(anyhow::Error::new(CheckpointError::Forbidden));
+            }
+            let cp = self
+                .lookup_checkpoint(Some(resume_id), &lookup_owner)
+                .map_err(anyhow::Error::new)?;
+            confirmed_steps = cp.confirmed_steps.clone();
+            notes = cp.notes.clone();
+            last_tree_hash = cp.last_tree_hash.clone();
+            parent_checkpoint = Some((lookup_owner, cp.run_id));
+            let mut banner = format!(
+                "Resuming from checkpoint (prior turns: {}, commands: {}).",
+                cp.turn, cp.commands_executed
+            );
+            if !confirmed_steps.is_empty() {
+                banner.push_str("\nAlready confirmed (do not repeat): ");
+                banner.push_str(&confirmed_steps.join("; "));
+            }
+            if !notes.is_empty() {
+                banner.push_str("\nNotes: ");
+                banner.push_str(&notes.join(" | "));
+            }
+            resume_banner = Some(banner);
+        }
+
+        let hard_max = request
+            .max_turns_hard
+            .unwrap_or(request.max_turns)
+            .clamp(1, ABSOLUTE_MAX_TURNS);
+        let initial_turns = request.max_turns.clamp(1, hard_max);
+        let max_context_tokens = request
+            .max_context_tokens
+            .unwrap_or(self.config.max_context_tokens);
+        let stagnation_limit = request
+            .stagnation_limit
+            .unwrap_or(self.config.stagnation_limit);
+        let budget = AdaptiveBudget::new(
+            initial_turns,
+            hard_max,
+            self.config.extension_step,
+            max_context_tokens,
+            stagnation_limit,
+        );
+
+        self.killswitch.reset();
+        self.pause_requested.store(false, Ordering::SeqCst);
+        let reserved_id = self.reserve_run_id();
+        let status = TaskRunStatus {
+            run_id: reserved_id.id().to_owned(),
+            state: RunState::Running,
+            mode: request.mode,
+            engine,
+            turn: 0,
+            commands_executed: 0,
+            tokens_used: 0,
+            tokens_saved: 0,
+            summary: String::new(),
+            error: None,
+            turn_budget: Some(budget.allocated_turns),
+            hard_max_turns: Some(budget.hard_max_turns),
+            extensions_used: Some(0),
+            context_tokens_used: Some(0),
+            max_context_tokens: Some(budget.max_context_tokens),
+            stop_reason: None,
+            resumable: Some(false),
+        };
+        let run = Run {
+            owner,
+            parent_checkpoint,
+            confirmations: self.confirmations.clone(),
+            progress: watch::channel(status.clone()).0,
+            status,
+            action,
+            cleanup: Some(self.backend.clone()),
+            _permit: permit,
+            _reserved_id: reserved_id,
+            request,
+            budget,
+            confirmed_steps,
+            notes,
+            last_tree_hash,
+            resume_banner,
+        };
         run.progress.send_replace(run.status.clone());
-        self.status(&run.status);
+        self.status_for(&run.owner, &run.status);
         Ok(run)
     }
 
@@ -566,6 +1262,37 @@ impl StarfallBrain {
     ) -> Result<TaskRunStatus> {
         let run = self.prepare(req, None, Principal::local("local"))?;
         Ok(self.run(run, confirm_rx).await)
+    }
+
+    pub async fn resume_task(
+        &self,
+        run_id: Option<&str>,
+        extra_turns: Option<u32>,
+        mode_override: Option<InputMode>,
+        broker: Option<ConfirmBroker>,
+    ) -> Result<TaskRunStatus> {
+        let owner = Principal::local("local");
+        let cp = match self.lookup_checkpoint(run_id, &owner) {
+            Ok(cp) => cp,
+            Err(CheckpointError::NotFound) => bail!("Checkpoint not found"),
+            Err(CheckpointError::Forbidden) => bail!("Permission denied for checkpoint"),
+            Err(CheckpointError::AlreadyCompleted) => bail!("Completed run cannot be resumed"),
+        };
+        let extra = extra_turns.unwrap_or(self.config.extension_step).max(1);
+        let hard_cap = extra.max(cp.hard_max_turns).min(ABSOLUTE_MAX_TURNS);
+        let req = TaskRunRequest {
+            task: cp.task,
+            mode: mode_override.unwrap_or(cp.mode),
+            engine: Some(cp.engine),
+            model: cp.model,
+            target_app: cp.target_app,
+            max_turns: extra,
+            max_turns_hard: Some(hard_cap),
+            max_context_tokens: Some(cp.max_context_tokens),
+            stagnation_limit: None,
+            resume_run_id: Some(cp.run_id),
+        };
+        self.run_task(req, broker).await
     }
 
     pub async fn act(
@@ -582,6 +1309,10 @@ impl StarfallBrain {
             engine: None,
             model: None,
             max_turns: 1,
+            max_turns_hard: None,
+            max_context_tokens: None,
+            stagnation_limit: None,
+            resume_run_id: None,
         };
         let run = self.prepare(request, Some(command), Principal::local("local"))?;
         Ok(self.run(run, broker).await)
@@ -590,12 +1321,13 @@ impl StarfallBrain {
     pub(crate) async fn run(&self, mut run: Run, broker: Option<ConfirmBroker>) -> TaskRunStatus {
         *self.confirmations.lock().unwrap() = broker.clone();
         let mut session = None;
+        let mut retry_limit_hit = false;
         let result = tokio::select! {
             biased;
-            _ = self.cancelled() => Ok(()),
-            result = self.execute(&mut run, broker.as_ref(), &mut session) => result,
+            _ = self.interrupted() => Ok(()),
+            result = self.execute(&mut run, broker.as_ref(), &mut session, &mut retry_limit_hit) => result,
         };
-        if self.killswitch.is_tripped()
+        if self.is_interrupted()
             && let Some(session) = session.as_mut()
         {
             let _ = session.engine.interrupt().await;
@@ -605,26 +1337,80 @@ impl StarfallBrain {
         if cleanup.is_ok() {
             run.cleanup = None;
         }
-        let status = &mut run.status;
-        if let Err(e) = cleanup {
-            status.state = RunState::Failed;
-            status.error = Some(format!("Input release failed: {e}"));
+        let safety_denied = run.status.stop_reason == Some(StopReason::SafetyDenied);
+        let already_done = matches!(result, Ok(())) && run.status.state == RunState::Done;
+        if safety_denied {
+            run.status.state = RunState::Failed;
+            let base_err = result.err().map(|e| e.to_string());
+            run.status.error = match (base_err, cleanup.err()) {
+                (Some(err), Some(ce)) => Some(format!("{err}; Input release failed: {ce}")),
+                (Some(err), None) => Some(err),
+                (None, Some(ce)) => Some(format!("Input release failed: {ce}")),
+                (None, None) => None,
+            };
+        } else if already_done {
+            run.status.stop_reason = Some(StopReason::Completed);
+            if let Err(ce) = cleanup {
+                run.status.error = Some(format!("Input release failed: {ce}"));
+            }
+        } else if let Err(e) = cleanup {
+            run.status.state = RunState::Failed;
+            run.status.stop_reason = Some(StopReason::ActionFailed);
+            run.status.error = Some(format!("Input release failed: {e}"));
         } else if let Some(reason) = self.killswitch.reason() {
-            status.state = RunState::Stopped;
-            status.summary = format!("Stopped ({reason:?})");
+            run.status.state = RunState::Stopped;
+            run.status.stop_reason = Some(StopReason::UserCancelled);
+            run.status.summary = format!("Stopped ({reason:?})");
+        } else if self.pause_requested.load(Ordering::SeqCst) {
+            run.status.state = RunState::Paused;
+            run.status.stop_reason = Some(StopReason::UserPaused);
+            run.status.summary = "Paused by user".into();
         } else if let Err(e) = result {
-            status.state = RunState::Failed;
-            status.error = Some(match e.downcast_ref::<EngineError>() {
+            run.status.state = RunState::Failed;
+            if run.status.stop_reason.is_none() {
+                run.status.stop_reason = Some(if retry_limit_hit || e.is::<EngineError>() {
+                    StopReason::RetryLimitReached
+                } else {
+                    StopReason::ActionFailed
+                });
+            }
+            run.status.error = Some(match e.downcast_ref::<EngineError>() {
                 Some(engine) if let Some(tail) = &engine.stderr_tail => {
                     format!("{}: {}", engine.message, tail.trim())
                 }
                 _ => e.to_string(),
             });
         }
-        let status = status.clone();
+
+        let can_resume = run.action.is_none()
+            && !already_done
+            && !safety_denied
+            && run.status.state != RunState::Done
+            && run.status.stop_reason != Some(StopReason::SafetyDenied);
+        run.status.resumable = Some(can_resume);
+        if can_resume {
+            let checkpoint = run.snapshot_checkpoint();
+            self.save_checkpoint_with_parent(
+                run.owner.clone(),
+                checkpoint.clone(),
+                run.parent_checkpoint.clone(),
+            );
+            self.emit_for(
+                Some(run.owner.clone()),
+                SessionEvent::CheckpointSaved { checkpoint },
+            );
+        } else if run.action.is_none() && run.status.state == RunState::Done {
+            self.mark_completed_lineage(
+                run.owner.clone(),
+                run.parent_checkpoint.clone(),
+                run.snapshot_checkpoint(),
+            );
+        }
+
+        let status = run.status.clone();
+        self.status_for(&run.owner, &status);
         run.progress.send_replace(status.clone());
         drop(run);
-        self.status(&status);
         status
     }
 
@@ -633,14 +1419,14 @@ impl StarfallBrain {
         run: &mut Run,
         broker: Option<&ConfirmBroker>,
         session: &mut Option<TrackedSession>,
+        retry_limit_hit: &mut bool,
     ) -> Result<()> {
-        let req = &run.request;
-        let status = &mut run.status;
+        let req = run.request.clone();
         let target = req.target_app.as_deref();
         let manifest = if run.action.is_none() {
             let manifest = self
                 .registry
-                .get(&status.engine)
+                .get(&run.status.engine)
                 .context("Unknown engine")?;
             let engine = EngineSession::new(manifest, req.model.as_deref())?;
             let cli = match manifest.transport {
@@ -660,7 +1446,7 @@ impl StarfallBrain {
         let audit = self
             .sink
             .as_deref()
-            .map(|sink| AuditLog::new(sink, &run.owner, &status.run_id));
+            .map(|sink| AuditLog::new(sink, &run.owner, &run.status.run_id));
         let dispatch_action =
             |cmd: &ActionCommand, context: Option<(u32, u32, &UiTreeSnapshot)>| {
                 if let Some(log) = &audit {
@@ -688,12 +1474,14 @@ impl StarfallBrain {
         });
         let mut last = Instant::now();
         let mut force_vision = false;
-        let mut recovery = Recovery::default();
-        for turn in 1..=req.max_turns {
-            if self.killswitch.is_tripped() {
+        let mut recovery = Recovery::from_run(run, self.config.max_transient_retries);
+        let mut turn: u32 = 0;
+        loop {
+            turn = turn.saturating_add(1);
+            if self.is_interrupted() {
                 return Ok(());
             }
-            status.turn = turn;
+            run.status.turn = turn;
             let obs = self.capture(&mut perception, target, force_vision)?;
             force_vision = false;
             let packet = obs.packet;
@@ -701,32 +1489,62 @@ impl StarfallBrain {
             let saved = sf_perception::FREEFALL_TOKENS_PER_TURN.saturating_sub(used);
             ledger.record_turn(used, last.elapsed().as_millis() as u64);
             last = Instant::now();
-            status.tokens_used = ledger.starfall_tokens;
-            status.tokens_saved = ledger.tokens_saved();
-            self.emit(SessionEvent::Perception {
-                tier: packet.tier,
-                ax_coverage: packet.ax_coverage,
-                tokens_used: used,
-                tokens_saved: saved,
-                dirty_rects: packet.dirty_rects,
-            });
-            if self.killswitch.is_tripped() {
+            run.status.tokens_used = ledger.starfall_tokens;
+            run.status.tokens_saved = ledger.tokens_saved();
+
+            let before_turn_hash = obs.tree.hash.clone();
+            let mut ui_changed = match run.last_tree_hash.as_deref() {
+                Some(prev) => prev != before_turn_hash,
+                None => false,
+            };
+            run.last_tree_hash = Some(before_turn_hash.clone());
+
+            let turn_ctx_tokens = used.max(estimate_text_tokens(&obs.text));
+            let ctx_exceeded = run.budget.record_context_tokens(turn_ctx_tokens);
+            run.status.context_tokens_used = Some(run.budget.context_tokens_used);
+            if run.budget.should_compact_history() {
+                compact_steps(&mut run.confirmed_steps, COMPACT_KEEP_STEPS);
+                compact_steps(&mut recovery.confirmed, COMPACT_KEEP_STEPS);
+            }
+
+            self.emit_for(
+                Some(run.owner.clone()),
+                SessionEvent::Perception {
+                    tier: packet.tier,
+                    ax_coverage: packet.ax_coverage,
+                    tokens_used: used,
+                    tokens_saved: saved,
+                    dirty_rects: packet.dirty_rects,
+                },
+            );
+            if self.is_interrupted() {
                 return Ok(());
             }
+            if ctx_exceeded && session.is_some() {
+                run.status.state = RunState::Stopped;
+                run.status.stop_reason = Some(StopReason::ContextLimitReached);
+                run.status.summary = "Context limit reached".into();
+                return Ok(());
+            }
+
             let mut tree = obs.tree;
             let infer = Instant::now();
             let (commands, attempt) =
                 if let (Some(session), Some(manifest)) = (session.as_mut(), manifest) {
-                    recovery
+                    let plan_res = recovery
                         .plan(
                             self,
                             &mut session.engine,
                             manifest,
-                            req,
+                            &req,
                             &mut tree,
                             packet.tile_jpeg_b64.as_deref(),
                         )
-                        .await?
+                        .await;
+                    if recovery.retry_limit_hit {
+                        *retry_limit_hit = true;
+                    }
+                    plan_res?
                 } else {
                     (vec![run.action.take().context("Missing action")?], 1)
                 };
@@ -737,44 +1555,56 @@ impl StarfallBrain {
                 tokens_used: used,
                 tokens_saved: saved,
             };
+            let mut had_inspect = false;
+            let mut had_mutating = false;
+            let mut turn_signatures = Vec::new();
             let mut commands = commands.into_iter();
             while let Some(cmd) = commands.next() {
                 tokio::task::yield_now().await;
-                if self.killswitch.is_tripped() {
+                if self.is_interrupted() {
                     return Ok(());
                 }
                 if (recovery.respawned || recovery.repaired) && recovery.mutations.contains(&cmd) {
                     continue;
                 }
-                let seq = u64::from(status.commands_executed) + 1;
+                let seq = u64::from(run.status.commands_executed) + 1;
                 let verdict = self.gate.assess(&cmd, Some(&tree));
                 if verdict.action != SafetyAction::Deny {
-                    self.emit(SessionEvent::CommandPlanned {
-                        seq,
-                        command: cmd.clone(),
-                    });
+                    self.emit_for(
+                        Some(run.owner.clone()),
+                        SessionEvent::CommandPlanned {
+                            seq,
+                            command: cmd.clone(),
+                        },
+                    );
                 }
-                self.emit(SessionEvent::SafetyChecked {
-                    seq,
-                    verdict: verdict.clone(),
-                });
+                self.emit_for(
+                    Some(run.owner.clone()),
+                    SessionEvent::SafetyChecked {
+                        seq,
+                        verdict: verdict.clone(),
+                    },
+                );
                 if verdict.action == SafetyAction::Deny {
+                    run.status.stop_reason = Some(StopReason::SafetyDenied);
                     bail!("{}", verdict.reason);
                 }
                 if verdict.action == SafetyAction::Confirm && req.mode != InputMode::DryRun {
                     let Some(broker) = broker else {
-                        status.state = RunState::Stopped;
-                        status.error = Some(
+                        run.status.state = RunState::Stopped;
+                        run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
+                        run.status.error = Some(
                             "Approval required but no confirmation channel is available".into(),
                         );
                         return Ok(());
                     };
                     if !self
-                        .approve(status, &run.progress, broker, &cmd, &verdict)
+                        .approve(&run.owner, &mut run.status, &run.progress, broker, &cmd, &verdict)
                         .await
                     {
-                        status.state = RunState::Stopped;
-                        status.summary = "Confirmation declined or expired".into();
+                        run.status.state = RunState::Stopped;
+                        run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
+                        run.status.summary = "Confirmation declined or expired".into();
                         return Ok(());
                     }
                     let current = normalize_and_hash(self.backend.capture_tree(target, 1500)?);
@@ -786,7 +1616,7 @@ impl StarfallBrain {
                 let dispatch = Instant::now();
                 let outcome = {
                     let _lock = self.dispatch.lock().unwrap();
-                    if self.killswitch.is_tripped() {
+                    if self.is_interrupted() {
                         return Ok(());
                     }
                     let send = match cmd {
@@ -801,17 +1631,31 @@ impl StarfallBrain {
                 if outcome.ok {
                     guard.track(&cmd);
                     recovery.record(&cmd);
+                    push_bounded_step(&mut run.confirmed_steps, format_step(&cmd));
+                    match &cmd {
+                        ActionCommand::Note { text } | ActionCommand::Say { text } => {
+                            push_bounded_note(&mut run.notes, text);
+                        }
+                        _ => {}
+                    }
+                    had_inspect |= matches!(cmd, ActionCommand::Inspect { .. });
+                    had_mutating |= cmd.is_mutating();
+                    turn_signatures.push(command_signature(&cmd));
+
                     if let ActionCommand::Wait { ms } = cmd
                         && req.mode != InputMode::DryRun
                     {
                         tokio::time::sleep(Duration::from_millis(ms.into())).await;
                     }
                     if let ActionCommand::Say { text } = &cmd {
-                        self.emit(SessionEvent::Say { text: text.clone() });
+                        self.emit_for(
+                            Some(run.owner.clone()),
+                            SessionEvent::Say { text: text.clone() },
+                        );
                     }
                     force_vision |= matches!(cmd, ActionCommand::Inspect { .. });
-                    status.commands_executed += 1;
-                    run.progress.send_replace(status.clone());
+                    run.status.commands_executed += 1;
+                    run.progress.send_replace(run.status.clone());
                     if commands.len() > 0
                         && req.mode != InputMode::DryRun
                         && (cmd.is_mutating() || matches!(cmd, ActionCommand::Wait { .. }))
@@ -837,43 +1681,102 @@ impl StarfallBrain {
                     tokens_used: turn.tokens_used,
                     tokens_saved: turn.tokens_saved,
                 };
-                self.emit(SessionEvent::CommandExecuted {
-                    seq,
-                    ok: outcome.ok,
-                    via: outcome.via,
-                    error: outcome.error.clone(),
-                    observed: outcome.observed,
-                    telemetry,
-                });
+                self.emit_for(
+                    Some(run.owner.clone()),
+                    SessionEvent::CommandExecuted {
+                        seq,
+                        ok: outcome.ok,
+                        via: outcome.via,
+                        error: outcome.error.clone(),
+                        observed: outcome.observed,
+                        telemetry,
+                    },
+                );
+                if !outcome.ok {
+                    run.status.stop_reason = Some(StopReason::ActionFailed);
+                }
                 ensure!(
                     outcome.ok,
                     "{}",
                     outcome.error.as_deref().unwrap_or("Action failed")
                 );
                 if let ActionCommand::Done { summary } = cmd {
-                    status.state = RunState::Done;
-                    status.summary = summary;
+                    run.status.state = RunState::Done;
+                    run.status.stop_reason = Some(StopReason::Completed);
+                    run.status.resumable = Some(false);
+                    run.status.summary = summary;
                     return Ok(());
                 }
                 if session.is_none() {
-                    status.state = RunState::Done;
-                    status.summary = "Action complete".into();
+                    run.status.state = RunState::Done;
+                    run.status.stop_reason = Some(StopReason::Completed);
+                    run.status.resumable = Some(false);
+                    run.status.summary = "Action complete".into();
                     return Ok(());
                 }
                 if let Some(live) = refresh {
                     let live = live?;
                     ensure!(live.app_pid == tree.app_pid, "Target changed");
+                    ui_changed |= live.hash != before_turn_hash;
+                    run.last_tree_hash = Some(live.hash.clone());
                     tree = live;
                 }
             }
+
+            if session.is_some() {
+                match run.budget.evaluate_turn_end(
+                    turn,
+                    req.mode,
+                    ui_changed,
+                    had_inspect,
+                    had_mutating,
+                    turn_signatures,
+                ) {
+                    BudgetDecision::Continue => {}
+                    BudgetDecision::Extended {
+                        previous_limit,
+                        new_limit,
+                        reason,
+                    } => {
+                        run.status.turn_budget = Some(new_limit);
+                        run.status.extensions_used = Some(run.budget.extensions_used);
+                        run.progress.send_replace(run.status.clone());
+                        self.emit_for(
+                            Some(run.owner.clone()),
+                            SessionEvent::BudgetAdjusted {
+                                turn,
+                                previous_limit,
+                                new_limit,
+                                hard_max_turns: run.budget.hard_max_turns,
+                                tokens_used: run.budget.context_tokens_used,
+                                max_context_tokens: run.budget.max_context_tokens,
+                                reason,
+                            },
+                        );
+                        self.status_for(&run.owner, &run.status);
+                    }
+                    BudgetDecision::Stop(reason) => {
+                        run.status.state = RunState::Stopped;
+                        run.status.stop_reason = Some(reason);
+                        run.status.summary = match reason {
+                            StopReason::TurnBudgetExhausted => "Turn limit reached",
+                            StopReason::ContextLimitReached => "Context limit reached",
+                            StopReason::StagnationLimitReached => {
+                                "No progress detected; stopped to avoid loop"
+                            }
+                            _ => "Stopped",
+                        }
+                        .into();
+                        return Ok(());
+                    }
+                }
+            }
         }
-        status.state = RunState::Stopped;
-        status.summary = "Turn limit reached".into();
-        Ok(())
     }
 
     async fn approve(
         &self,
+        owner: &Principal,
         status: &mut TaskRunStatus,
         progress: &watch::Sender<TaskRunStatus>,
         broker: &ConfirmBroker,
@@ -882,7 +1785,7 @@ impl StarfallBrain {
     ) -> bool {
         let id = new_id();
         let reply = broker.register(&id);
-        if self.killswitch.is_tripped() {
+        if self.is_interrupted() {
             broker.clear();
             return false;
         }
@@ -891,20 +1794,23 @@ impl StarfallBrain {
         let start = Instant::now();
         status.state = RunState::NeedsConfirmation;
         progress.send_replace(status.clone());
-        self.status(status);
-        self.emit(SessionEvent::ConfirmationRequired {
-            confirmation_id: id.clone(),
-            command: cmd.clone(),
-            verdict: verdict.clone(),
-            timeout_ms,
-        });
+        self.status_for(owner, status);
+        self.emit_for(
+            Some(owner.clone()),
+            SessionEvent::ConfirmationRequired {
+                confirmation_id: id.clone(),
+                command: cmd.clone(),
+                verdict: verdict.clone(),
+                timeout_ms,
+            },
+        );
         let allowed = matches!(tokio::time::timeout(limit, reply).await, Ok(Ok(true)))
             && start.elapsed() < limit;
         broker.consume(&id);
         if allowed {
             status.state = RunState::Running;
             progress.send_replace(status.clone());
-            self.status(status);
+            self.status_for(owner, status);
         }
         allowed
     }

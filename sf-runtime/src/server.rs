@@ -1,5 +1,6 @@
 use crate::{
-    AuthError, ConfirmBroker, ConstellationAuthPolicy, HostAuthorizer, Principal, StarfallBrain,
+    ABSOLUTE_MAX_TURNS, AuthError, ConfirmBroker, ConstellationAuthPolicy, HostAuthorizer,
+    Principal, StarfallBrain, brain::CheckpointError, classify_task_complexity,
 };
 use anyhow::Result;
 use axum::{
@@ -15,7 +16,9 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sf_protocol::{DoctorReport, InputMode, TaskRunRequest, TaskRunStatus};
+use sf_protocol::{
+    DoctorReport, InputMode, RunCheckpoint, TaskRunRequest, TaskRunStatus,
+};
 use std::{
     collections::VecDeque,
     path::Path,
@@ -73,12 +76,20 @@ impl RuntimeState {
         self.brain.active_cli_processes()
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.runs.lock().unwrap().closed
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
+        self.shutdown_within(Duration::from_secs(2)).await
+    }
+
+    pub(crate) async fn shutdown_within(&self, wait: Duration) -> Result<()> {
         let mut active = self.active_task.lock().await;
         self.runs.lock().unwrap().closed = true;
         let stopped = self.brain.stop();
         let joined = if let Some(task) = active.as_mut() {
-            match tokio::time::timeout(Duration::from_secs(2), &mut *task).await {
+            match tokio::time::timeout(wait, &mut *task).await {
                 Ok(result) => result,
                 Err(_) => {
                     task.abort();
@@ -123,40 +134,95 @@ impl RuntimeState {
             .map(|entry| entry.status.borrow().clone())
     }
 
+    fn check_start_preflight(
+        history: &RunHistory,
+        owner: &Principal,
+        key: Option<&str>,
+    ) -> StartPreflight {
+        if history.closed {
+            return StartPreflight::Closed;
+        }
+        let runs = &history.entries;
+        let matches_key = |entry: &RunEntry| {
+            key.is_some() && entry.key.as_deref() == key && entry.owner.same_owner(owner)
+        };
+        if let Some(active) = runs.front().filter(|entry| entry.active()) {
+            if !matches_key(active) {
+                return StartPreflight::ActiveConflict;
+            }
+            return StartPreflight::IdempotentReplay(active.status.borrow().clone());
+        }
+        if let Some(entry) = runs.iter().find(|entry| matches_key(entry)) {
+            return StartPreflight::IdempotentReplay(entry.status.borrow().clone());
+        }
+        StartPreflight::Ready
+    }
+
+    pub fn preflight_start(&self, owner: &Principal, key: Option<&str>) -> StartPreflight {
+        let history = self.runs.lock().unwrap();
+        Self::check_start_preflight(&history, owner, key)
+    }
+
     pub async fn start_run(
         &self,
         owner: Principal,
         key: Option<&str>,
         input: RunInput,
     ) -> Result<TaskRunStatus, (StatusCode, Json<Value>)> {
+        self.start_run_with_parent_owner(owner, None, key, input)
+            .await
+    }
+
+    pub async fn start_run_with_parent_owner(
+        &self,
+        owner: Principal,
+        checkpoint_owner: Option<Principal>,
+        key: Option<&str>,
+        input: RunInput,
+    ) -> Result<TaskRunStatus, (StatusCode, Json<Value>)> {
         let mut active_task = self.active_task.lock().await;
         let mut history = self.runs.lock().unwrap();
-        if history.closed {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error":"Runtime is shutting down"})),
-            ));
-        }
-        let runs = &mut history.entries;
-        let matches_key = |entry: &RunEntry| {
-            key.is_some() && entry.key.as_deref() == key && entry.owner.same_owner(&owner)
-        };
-        if let Some(active) = runs.front().filter(|entry| entry.active()) {
-            if !matches_key(active) {
+        match Self::check_start_preflight(&history, &owner, key) {
+            StartPreflight::Closed => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error":"Runtime is shutting down"})),
+                ));
+            }
+            StartPreflight::ActiveConflict => {
                 return Err((
                     StatusCode::CONFLICT,
                     Json(json!({"error":"Another task is already running"})),
                 ));
             }
-            return Ok(active.status.borrow().clone());
+            StartPreflight::IdempotentReplay(status) => {
+                return Ok(status);
+            }
+            StartPreflight::Ready => {}
         }
-        if let Some(entry) = runs.iter().find(|entry| matches_key(entry)) {
-            return Ok(entry.status.borrow().clone());
-        }
+        let runs = &mut history.entries;
         let run = self
             .brain
-            .prepare(input.resolve(self), None, owner.clone())
+            .prepare_with_parent_owner(
+                input.resolve(self),
+                None,
+                owner.clone(),
+                checkpoint_owner,
+            )
             .map_err(|e| {
+                if let Some(err) = e.downcast_ref::<CheckpointError>() {
+                    return match err {
+                        CheckpointError::NotFound => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"error":"No matching checkpoint to resume"})),
+                        ),
+                        CheckpointError::Forbidden => denied(),
+                        CheckpointError::AlreadyCompleted => (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":"Completed run cannot be resumed"})),
+                        ),
+                    };
+                }
                 let code = if e.is::<tokio::sync::TryLockError>() {
                     StatusCode::CONFLICT
                 } else {
@@ -180,14 +246,33 @@ impl RuntimeState {
     }
 
     pub async fn stop_run(&self, caller: &Principal) -> Result<Value, (StatusCode, Json<Value>)> {
+        self.stop_run_controlled(caller, false).await
+    }
+
+    pub async fn stop_run_controlled(
+        &self,
+        caller: &Principal,
+        allow_supervisor: bool,
+    ) -> Result<Value, (StatusCode, Json<Value>)> {
         let pending = {
             let runs = self.runs.lock().unwrap();
+            let allowed = |entry: &RunEntry| {
+                entry.owner.same_owner(caller)
+                    || (allow_supervisor && entry.owner.workspace_id == caller.workspace_id)
+            };
             let active = runs.entries.front().filter(|entry| entry.active());
-            if active.is_some_and(|entry| !entry.owner.same_owner(caller)) {
-                return Err(denied());
+            if let Some(entry) = active {
+                if !allowed(entry) {
+                    return Err(denied());
+                }
+                self.brain.stop().map_err(error)?;
+                Some(entry.status.clone())
+            } else {
+                if runs.entries.front().is_some_and(|entry| !allowed(entry)) {
+                    return Err(denied());
+                }
+                None
             }
-            self.brain.stop().map_err(error)?;
-            active.map(|entry| entry.status.clone())
         };
         if let Some(mut progress) = pending {
             while progress.changed().await.is_ok() {}
@@ -195,13 +280,146 @@ impl RuntimeState {
         Ok(json!({"ok": true}))
     }
 
-    pub fn confirm_for(&self, caller: &Principal, id: &str, allow: bool) -> bool {
-        let runs = self.runs.lock().unwrap();
-        if !runs
-            .entries
-            .front()
-            .is_some_and(|entry| entry.active() && entry.owner.same_owner(caller))
+    pub async fn pause_run(&self, caller: &Principal) -> Result<Value, (StatusCode, Json<Value>)> {
+        self.pause_run_controlled(caller, false).await
+    }
+
+    pub async fn pause_run_controlled(
+        &self,
+        caller: &Principal,
+        allow_supervisor: bool,
+    ) -> Result<Value, (StatusCode, Json<Value>)> {
+        let (pending, active_owner) = {
+            let runs = self.runs.lock().unwrap();
+            if runs.closed {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error":"Runtime is shutting down"})),
+                ));
+            }
+            let Some(active) = runs.entries.front().filter(|entry| entry.active()) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"No active task to pause"})),
+                ));
+            };
+            let allowed = active.owner.same_owner(caller)
+                || (allow_supervisor && active.owner.workspace_id == caller.workspace_id);
+            if !allowed {
+                return Err(denied());
+            }
+            let watcher = active.status.clone();
+            let active_owner = active.owner.clone();
+            self.brain.pause().map_err(error)?;
+            (watcher, active_owner)
+        };
+        let mut progress = pending;
+        while progress.changed().await.is_ok() {}
+        let status = progress.borrow().clone();
+        let checkpoint = if status.resumable == Some(true) {
+            self.brain.checkpoint_for(&status.run_id, &active_owner)
+        } else {
+            None
+        };
+        Ok(json!({
+            "ok": true,
+            "status": status,
+            "checkpoint": checkpoint,
+        }))
+    }
+
+    pub async fn resume_run(
+        &self,
+        owner: Principal,
+        input: ResumeInput,
+    ) -> Result<TaskRunStatus, (StatusCode, Json<Value>)> {
         {
+            let runs = self.runs.lock().unwrap();
+            if runs.closed {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error":"Runtime is shutting down"})),
+                ));
+            }
+            if runs.entries.front().is_some_and(|entry| entry.active()) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"Another task is already running"})),
+                ));
+            }
+        }
+        let cp = self
+            .brain
+            .lookup_checkpoint(input.run_id.as_deref(), &owner)
+            .map_err(|err| match err {
+                CheckpointError::NotFound => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error":"No matching checkpoint to resume"})),
+                ),
+                CheckpointError::Forbidden => denied(),
+                CheckpointError::AlreadyCompleted => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"Completed run cannot be resumed"})),
+                ),
+            })?;
+        self.resume_run_from(owner.clone(), owner, cp, input).await
+    }
+
+    pub async fn resume_run_from(
+        &self,
+        owner: Principal,
+        checkpoint_owner: Principal,
+        cp: RunCheckpoint,
+        input: ResumeInput,
+    ) -> Result<TaskRunStatus, (StatusCode, Json<Value>)> {
+        let extra = input
+            .extra_turns
+            .unwrap_or(self.brain.config.extension_step)
+            .clamp(1, ABSOLUTE_MAX_TURNS);
+        let hard_cap = input
+            .max_turns_hard
+            .unwrap_or_else(|| extra.max(cp.hard_max_turns))
+            .clamp(extra, ABSOLUTE_MAX_TURNS);
+        let run_input = RunInput {
+            task: cp.task,
+            mode: Some(input.mode.unwrap_or(cp.mode)),
+            engine: Some(cp.engine),
+            model: cp.model,
+            target_app: cp.target_app,
+            max_turns: Some(extra),
+            max_turns_hard: Some(hard_cap),
+            max_context_tokens: Some(input.max_context_tokens.unwrap_or(cp.max_context_tokens)),
+            stagnation_limit: input.stagnation_limit,
+            resume_run_id: Some(cp.run_id),
+        };
+        self.start_run_with_parent_owner(owner, Some(checkpoint_owner), None, run_input)
+            .await
+    }
+
+    pub fn latest_checkpoint(&self, caller: &Principal) -> Option<RunCheckpoint> {
+        self.brain.latest_checkpoint(caller)
+    }
+
+    pub fn confirm_for(&self, caller: &Principal, id: &str, allow: bool) -> bool {
+        self.confirm_controlled(caller, false, id, allow)
+    }
+
+    pub fn confirm_controlled(
+        &self,
+        caller: &Principal,
+        allow_supervisor: bool,
+        id: &str,
+        allow: bool,
+    ) -> bool {
+        if !caller.can_approve {
+            return false;
+        }
+        let runs = self.runs.lock().unwrap();
+        if !runs.entries.front().is_some_and(|entry| {
+            entry.active()
+                && (entry.owner.same_owner(caller)
+                    || (allow_supervisor && entry.owner.workspace_id == caller.workspace_id))
+        }) {
             return false;
         }
         self.confirmations.confirm_checked(id, allow)
@@ -216,7 +434,7 @@ impl RuntimeState {
     where
         F: Fn(&Principal) -> bool + Send + Sync + 'static,
     {
-        let events = self.brain.subscribe();
+        let events = self.brain.subscribe_scoped();
         upgrade
             .max_message_size(4096)
             .on_upgrade(move |socket| stream(socket, events, self, caller, can_approve))
@@ -232,6 +450,14 @@ impl Drop for RuntimeState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum StartPreflight {
+    Closed,
+    ActiveConflict,
+    IdempotentReplay(TaskRunStatus),
+    Ready,
+}
+
 #[derive(Deserialize)]
 pub struct ObserveInput {
     pub target_app: Option<String>,
@@ -244,7 +470,7 @@ pub struct ModeInput {
     pub mode: InputMode,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct RunInput {
     pub task: String,
     pub mode: Option<InputMode>,
@@ -252,19 +478,64 @@ pub struct RunInput {
     pub model: Option<String>,
     pub target_app: Option<String>,
     pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub max_turns_hard: Option<u32>,
+    #[serde(default)]
+    pub max_context_tokens: Option<usize>,
+    #[serde(default)]
+    pub stagnation_limit: Option<u32>,
+    #[serde(default)]
+    pub resume_run_id: Option<String>,
 }
 
 impl RunInput {
     pub fn resolve(self, state: &RuntimeState) -> TaskRunRequest {
+        let (max_turns, max_turns_hard) = match (self.max_turns, self.max_turns_hard) {
+            (None, None) => {
+                let hard = state.brain.config.hard_max_turns;
+                let initial = classify_task_complexity(&self.task)
+                    .initial_turns()
+                    .min(hard);
+                (initial, Some(hard))
+            }
+            (Some(n), None) => (n, None),
+            (Some(n), Some(h)) => (n.min(h), Some(h)),
+            (None, Some(h)) => {
+                let initial = classify_task_complexity(&self.task)
+                    .initial_turns()
+                    .min(h);
+                (initial, Some(h))
+            }
+        };
         TaskRunRequest {
             task: self.task,
             mode: self.mode.unwrap_or_else(|| state.mode()),
             engine: self.engine,
             model: self.model,
             target_app: self.target_app,
-            max_turns: self.max_turns.unwrap_or(state.brain.config.max_turns),
+            max_turns,
+            max_turns_hard,
+            max_context_tokens: self.max_context_tokens,
+            stagnation_limit: self.stagnation_limit,
+            resume_run_id: self.resume_run_id,
         }
     }
+}
+
+#[derive(Default, Deserialize)]
+pub struct ResumeInput {
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub extra_turns: Option<u32>,
+    #[serde(default)]
+    pub max_turns_hard: Option<u32>,
+    #[serde(default)]
+    pub max_context_tokens: Option<usize>,
+    #[serde(default)]
+    pub stagnation_limit: Option<u32>,
+    #[serde(default)]
+    pub mode: Option<InputMode>,
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -330,6 +601,22 @@ async fn stop(
     state.stop_run(&caller).await.map(Json)
 }
 
+async fn pause(
+    State(state): State<Arc<RuntimeState>>,
+    Extension(caller): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    state.pause_run(&caller).await.map(Json)
+}
+
+async fn resume(
+    State(state): State<Arc<RuntimeState>>,
+    Extension(owner): Extension<Principal>,
+    body: Option<Json<ResumeInput>>,
+) -> Result<Json<TaskRunStatus>, ApiError> {
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    state.resume_run(owner, input).await.map(Json)
+}
+
 async fn mode(State(state): State<Arc<RuntimeState>>, Json(input): Json<ModeInput>) -> Json<Value> {
     Json(state.set_mode(input.mode))
 }
@@ -369,7 +656,7 @@ async fn ws(
 
 async fn stream<F>(
     mut socket: WebSocket,
-    mut events: broadcast::Receiver<sf_protocol::SessionEvent>,
+    mut events: broadcast::Receiver<(Option<Principal>, sf_protocol::SessionEvent)>,
     state: Arc<RuntimeState>,
     caller: Principal,
     can_approve: F,
@@ -379,11 +666,23 @@ async fn stream<F>(
     loop {
         tokio::select! {
             event = events.recv() => {
-                let event = match event {
-                    Ok(event) => event,
+                let (event_owner, event) = match event {
+                    Ok(item) => item,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => break,
                 };
+                if !caller.can_write || event_owner.as_ref().is_none_or(|o| !o.same_owner(&caller)) {
+                    let allow = match &event {
+                        sf_protocol::SessionEvent::Killed { .. } => true,
+                        sf_protocol::SessionEvent::ConfirmationRequired { .. } => event_owner
+                            .as_ref()
+                            .is_some_and(|o| o.workspace_id == caller.workspace_id),
+                        _ => false,
+                    };
+                    if !allow {
+                        continue;
+                    }
+                }
                 let Ok(text) = serde_json::to_string(&event) else { break };
                 if socket.send(Message::text(text)).await.is_err() { break; }
             }
@@ -420,7 +719,7 @@ fn authorize(request: &mut Request, authorizer: Arc<dyn HostAuthorizer>) -> Resu
     }
     let operation = match request.uri().path() {
         "/doctor" | "/observe" | "/ws" => "starfall.read",
-        "/run" | "/stop" | "/mode" => "starfall.write",
+        "/run" | "/stop" | "/pause" | "/resume" | "/mode" => "starfall.write",
         _ => return Ok(()),
     };
     let principal = authorizer.authorize(headers, host, operation)?;
@@ -464,6 +763,8 @@ pub fn mounted_routes(state: Arc<RuntimeState>, authorizer: Arc<dyn HostAuthoriz
         .route("/observe", get(observe))
         .route("/run", post(run))
         .route("/stop", post(stop))
+        .route("/pause", post(pause))
+        .route("/resume", post(resume))
         .route("/mode", post(mode))
         .route("/ws", get(ws))
         .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"Not found"}))) })

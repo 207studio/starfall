@@ -25,7 +25,12 @@ fn tools() -> Value {
     json!({"tools":[
         tool("starfall_observe", "Read the current desktop UI and semantic changes.", json!({"target_app":text,"force_vision":{"type":"boolean"}}), &[]),
         tool("starfall_run", "Run a desktop task with an engine. Use demo for offline planning.", json!({
-            "task":text,"mode":mode,"engine":text,"model":text,"target_app":text,"max_turns":{"type":"integer","minimum":1}
+            "task":text,"mode":mode,"engine":text,"model":text,"target_app":text,
+            "max_turns":{"type":"integer","minimum":1},
+            "max_turns_hard":{"type":"integer","minimum":1},
+            "max_context_tokens":{"type":"integer","minimum":256},
+            "stagnation_limit":{"type":"integer","minimum":1},
+            "resume_run_id":text
         }), &["task"]),
         tool("starfall_act", "Perform one safety-checked action, such as a click_ref with target_ref @e1.", json!({
             "command":{"type":"object","properties":{"op":{"type":"string"}},"required":["op"]},"mode":mode,"target_app":text

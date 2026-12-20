@@ -41,16 +41,19 @@ impl DisplayLockTable {
         Self::default()
     }
 
-    pub async fn acquire_gui(&self, computer_id: &str, display_id: u32) -> DisplayLockGuard {
-        let key = (computer_id.to_owned(), display_id);
-        let slot = self
-            .0
+    pub fn lock_for(&self, computer_id: &str, display_id: u32) -> Arc<tokio::sync::Mutex<()>> {
+        self.0
             .slots
             .lock()
             .unwrap()
-            .entry(key.clone())
+            .entry((computer_id.to_owned(), display_id))
             .or_default()
-            .clone();
+            .clone()
+    }
+
+    pub async fn acquire_gui(&self, computer_id: &str, display_id: u32) -> DisplayLockGuard {
+        let key = (computer_id.to_owned(), display_id);
+        let slot = self.lock_for(computer_id, display_id);
         let permit = slot.lock_owned().await;
         self.0.holders.lock().unwrap().push(key.clone());
         DisplayLockGuard {

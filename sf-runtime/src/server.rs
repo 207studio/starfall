@@ -17,7 +17,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sf_protocol::{
-    DoctorReport, InputMode, RunCheckpoint, TaskRunRequest, TaskRunStatus,
+    DoctorReport, InputMode, RunCheckpoint, StepProfile, TaskRunRequest, TaskRunStatus,
 };
 use std::{
     collections::VecDeque,
@@ -393,6 +393,8 @@ impl RuntimeState {
             max_context_tokens: Some(input.max_context_tokens.unwrap_or(cp.max_context_tokens)),
             stagnation_limit: input.stagnation_limit,
             resume_run_id: Some(cp.run_id),
+            computer_id: None,
+            step_profile: None,
         };
         self.start_run_with_parent_owner(owner, Some(checkpoint_owner), None, run_input)
             .await
@@ -506,6 +508,10 @@ pub struct RunInput {
     pub stagnation_limit: Option<u32>,
     #[serde(default)]
     pub resume_run_id: Option<String>,
+    #[serde(default)]
+    pub computer_id: Option<String>,
+    #[serde(default)]
+    pub step_profile: Option<StepProfile>,
 }
 
 impl RunInput {
@@ -538,8 +544,8 @@ impl RunInput {
             max_context_tokens: self.max_context_tokens,
             stagnation_limit: self.stagnation_limit,
             resume_run_id: self.resume_run_id,
-            computer_id: None,
-            step_profile: None,
+            computer_id: self.computer_id,
+            step_profile: self.step_profile,
         }
     }
 }

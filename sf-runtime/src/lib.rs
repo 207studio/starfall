@@ -11,7 +11,7 @@ pub use adaptive::{
     DEFAULT_STAGNATION_LIMIT, DEFAULT_TRANSIENT_RETRIES, TaskComplexity, classify_task_complexity,
 };
 pub use bench::{BenchmarkReport, run_benchmarks};
-pub use brain::{BrainConfig, ConfirmBroker, StarfallBrain};
+pub use brain::{BrainConfig, ConfirmBroker, PendingConfirmation, StarfallBrain};
 pub use constellation::{
     AccessMode, AuditPhase, AuditReceipt, AuthError, ConstellationAuthPolicy, HostAuthorizer,
     MemoryReceiptSink, Principal, ReceiptSink,

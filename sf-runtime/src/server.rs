@@ -34,6 +34,7 @@ struct RunEntry {
     owner: Principal,
     key: Option<String>,
     status: watch::Receiver<TaskRunStatus>,
+    steering: tokio::sync::mpsc::Sender<String>,
 }
 
 impl RunEntry {
@@ -235,6 +236,7 @@ impl RuntimeState {
             owner,
             key: key.map(str::to_owned),
             status: run.progress.subscribe(),
+            steering: run.steering.clone(),
         });
         runs.truncate(RUN_HISTORY_LIMIT);
         let brain = self.brain.clone();
@@ -398,6 +400,24 @@ impl RuntimeState {
 
     pub fn latest_checkpoint(&self, caller: &Principal) -> Option<RunCheckpoint> {
         self.brain.latest_checkpoint(caller)
+    }
+
+    pub fn pending_confirmation(&self) -> Option<crate::PendingConfirmation> {
+        self.confirmations.pending()
+    }
+
+    pub fn steer(&self, run_id: &str, note: &str) -> bool {
+        let history = self.runs.lock().unwrap();
+        let note = note.trim();
+        !history.closed
+            && !note.is_empty()
+            && !self.brain.is_interrupted()
+            && history.entries.front().is_some_and(|entry| {
+                let status = entry.status.borrow();
+                status.run_id == run_id
+                    && status.engine != "local"
+                    && entry.steering.try_send(note.to_owned()).is_ok()
+            })
     }
 
     pub fn confirm_for(&self, caller: &Principal, id: &str, allow: bool) -> bool {

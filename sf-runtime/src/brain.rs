@@ -30,7 +30,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Notify, OwnedMutexGuard, broadcast, oneshot, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, broadcast, mpsc, oneshot, watch};
 
 const CHECKPOINT_HISTORY_PER_OWNER: usize = 64;
 const COMPLETED_TOMBSTONE_LIMIT_PER_OWNER: usize = 64;
@@ -91,8 +91,15 @@ impl std::fmt::Display for CheckpointError {
 
 impl std::error::Error for CheckpointError {}
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingConfirmation {
+    pub confirmation_id: String,
+    pub command: String,
+    pub reason: String,
+}
+
 struct Pending {
-    id: String,
+    meta: PendingConfirmation,
     reply: oneshot::Sender<bool>,
 }
 
@@ -105,19 +112,36 @@ impl ConfirmBroker {
     }
 
     pub fn register(&self, id: impl Into<String>) -> oneshot::Receiver<bool> {
+        self.register_with(id, String::new(), String::new())
+    }
+
+    pub fn register_with(
+        &self,
+        id: impl Into<String>,
+        command: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> oneshot::Receiver<bool> {
         let (reply, receiver) = oneshot::channel();
         *self.0.lock().unwrap() = Some(Pending {
-            id: id.into(),
+            meta: PendingConfirmation {
+                confirmation_id: id.into(),
+                command: command.into(),
+                reason: reason.into(),
+            },
             reply,
         });
         receiver
+    }
+
+    pub fn pending(&self) -> Option<PendingConfirmation> {
+        self.0.lock().unwrap().as_ref().map(|p| p.meta.clone())
     }
 
     fn consume(&self, id: &str) -> Option<oneshot::Sender<bool>> {
         self.0
             .lock()
             .unwrap()
-            .take_if(|pending| pending.id == id)
+            .take_if(|pending| pending.meta.confirmation_id == id)
             .map(|pending| pending.reply)
     }
 
@@ -452,6 +476,8 @@ pub(crate) struct Run {
     _permit: OwnedMutexGuard<()>,
     _reserved_id: ReservedRunId,
     pub progress: watch::Sender<TaskRunStatus>,
+    pub steering: mpsc::Sender<String>,
+    guidance: mpsc::Receiver<String>,
     budget: AdaptiveBudget,
     confirmed_steps: Vec<String>,
     notes: Vec<String>,
@@ -512,6 +538,7 @@ struct TurnCost {
 
 #[derive(Default)]
 struct Recovery {
+    steered: bool,
     repaired: bool,
     respawned: bool,
     transient_retries: u32,
@@ -525,6 +552,7 @@ struct Recovery {
 impl Recovery {
     fn from_run(run: &Run, max_transient_retries: u32) -> Self {
         Self {
+            steered: false,
             repaired: false,
             respawned: false,
             transient_retries: 0,
@@ -594,6 +622,12 @@ impl Recovery {
             Some(banner) => format!("{banner}\n{}", req.task),
             None => req.task.clone(),
         };
+        if self.steered && !dry_run && !self.confirmed.is_empty()
+            && !matches!(manifest.transport, EngineTransport::BuiltinDemo)
+        {
+            prompt.push_str("\nDo not repeat already executed actions. Confirmed: ");
+            prompt.push_str(&self.confirmed.join("; "));
+        }
         loop {
             let error = match session
                 .plan_with_context(&prompt, tree, image, dry_run, &self.confirmed)
@@ -1233,11 +1267,14 @@ impl StarfallBrain {
             stop_reason: None,
             resumable: Some(false),
         };
+        let (steering, guidance) = mpsc::channel(16);
         let run = Run {
             owner,
             parent_checkpoint,
             confirmations: self.confirmations.clone(),
             progress: watch::channel(status.clone()).0,
+            steering,
+            guidance,
             status,
             action,
             cleanup: Some(self.backend.clone()),
@@ -1327,6 +1364,7 @@ impl StarfallBrain {
             _ = self.interrupted() => Ok(()),
             result = self.execute(&mut run, broker.as_ref(), &mut session, &mut retry_limit_hit) => result,
         };
+        run.guidance.close();
         if self.is_interrupted()
             && let Some(session) = session.as_mut()
         {
@@ -1421,7 +1459,7 @@ impl StarfallBrain {
         session: &mut Option<TrackedSession>,
         retry_limit_hit: &mut bool,
     ) -> Result<()> {
-        let req = run.request.clone();
+        let mut req = run.request.clone();
         let target = req.target_app.as_deref();
         let manifest = if run.action.is_none() {
             let manifest = self
@@ -1528,6 +1566,16 @@ impl StarfallBrain {
             }
 
             let mut tree = obs.tree;
+            while let Ok(note) = run.guidance.try_recv() {
+                push_bounded_note(&mut run.notes, &note);
+                recovery.steered = true;
+                if matches!(manifest.map(|m| &m.transport), Some(EngineTransport::BuiltinDemo)) {
+                    req.task = note;
+                } else {
+                    req.task.push_str("\n[Live Steering Instruction]\n");
+                    req.task.push_str(&note);
+                }
+            }
             let infer = Instant::now();
             let (commands, attempt) =
                 if let (Some(session), Some(manifest)) = (session.as_mut(), manifest) {
@@ -1564,7 +1612,12 @@ impl StarfallBrain {
                 if self.is_interrupted() {
                     return Ok(());
                 }
-                if (recovery.respawned || recovery.repaired) && recovery.mutations.contains(&cmd) {
+                if !run.guidance.is_empty() {
+                    break;
+                }
+                if (recovery.steered || recovery.respawned || recovery.repaired)
+                    && recovery.mutations.contains(&cmd)
+                {
                     continue;
                 }
                 let seq = u64::from(run.status.commands_executed) + 1;
@@ -1784,7 +1837,7 @@ impl StarfallBrain {
         verdict: &SafetyVerdict,
     ) -> bool {
         let id = new_id();
-        let reply = broker.register(&id);
+        let reply = broker.register_with(&id, format_step(cmd), verdict.reason.clone());
         if self.is_interrupted() {
             broker.clear();
             return false;

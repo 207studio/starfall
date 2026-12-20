@@ -538,6 +538,8 @@ impl RunInput {
             max_context_tokens: self.max_context_tokens,
             stagnation_limit: self.stagnation_limit,
             resume_run_id: self.resume_run_id,
+            computer_id: None,
+            step_profile: None,
         }
     }
 }

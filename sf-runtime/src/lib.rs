@@ -1,8 +1,11 @@
 pub mod adaptive;
+pub mod assessor;
 pub mod bench;
 pub mod brain;
 pub mod constellation;
+pub mod display_lock;
 pub mod mcp;
+pub mod profile;
 pub mod server;
 
 pub use adaptive::{
@@ -10,11 +13,22 @@ pub use adaptive::{
     DEFAULT_EXTENSION_STEP, DEFAULT_HARD_MAX_TURNS, DEFAULT_MAX_CONTEXT_TOKENS,
     DEFAULT_STAGNATION_LIMIT, DEFAULT_TRANSIENT_RETRIES, TaskComplexity, classify_task_complexity,
 };
+pub use assessor::{
+    CompletionGate, DEFAULT_MAX_REPLANS, EvidenceBundle, ModelAssessor, PartialReplanTracker,
+    PostCondition, SessionModelAssessor, assess_deterministic, assessor_prompt,
+    format_suffix_replan_prompt, parse_assessor_reply,
+};
 pub use bench::{BenchmarkReport, run_benchmarks};
 pub use brain::{BrainConfig, ConfirmBroker, PendingConfirmation, StarfallBrain};
 pub use constellation::{
     AccessMode, AuditPhase, AuditReceipt, AuthError, ConstellationAuthPolicy, HostAuthorizer,
     MemoryReceiptSink, Principal, ReceiptSink,
+};
+pub use display_lock::{DisplayLockGuard, DisplayLockTable};
+pub use profile::{
+    BrowserAction, BrowserExecutor, LocalShellExecutor, MockBrowserExecutor, MockShellExecutor,
+    ProfileStep, ShellExecutor, StepReceipt, classify_step_profile, fingerprint,
+    parse_profile_steps, profile_tool_prompt, requires_display_lock,
 };
 pub use server::{
     RuntimeState, build_app_router, mounted_router, mounted_routes, serve, starfall_router,

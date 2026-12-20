@@ -1,25 +1,29 @@
 use crate::{
-    ABSOLUTE_MAX_TURNS, AdaptiveBudget, AuditPhase, AuditReceipt, BudgetDecision,
-    DEFAULT_EXTENSION_STEP, DEFAULT_HARD_MAX_TURNS, DEFAULT_MAX_CONTEXT_TOKENS,
-    DEFAULT_STAGNATION_LIMIT, DEFAULT_TRANSIENT_RETRIES, Principal, ReceiptSink,
+    ABSOLUTE_MAX_TURNS, AdaptiveBudget, AuditPhase, AuditReceipt, BrowserExecutor, BudgetDecision,
+    CompletionGate, DEFAULT_EXTENSION_STEP, DEFAULT_HARD_MAX_TURNS, DEFAULT_MAX_CONTEXT_TOKENS,
+    DEFAULT_STAGNATION_LIMIT, DEFAULT_TRANSIENT_RETRIES, DisplayLockTable, EvidenceBundle,
+    PartialReplanTracker, Principal, ProfileStep, ReceiptSink, ShellExecutor, StepReceipt,
     adaptive::{
         COMPACT_KEEP_STEPS, command_signature, compact_steps, format_step, push_bounded_note,
         push_bounded_step,
     },
+    classify_step_profile, format_suffix_replan_prompt, parse_profile_steps, profile_tool_prompt,
+    requires_display_lock,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sf_engine::{
     EngineError, EngineErrorKind, EngineImage, EngineManifest, EngineProbe, EngineRegistry,
-    EngineSession, TokenLedger, estimate_text_tokens,
+    EngineSession, RoleResolver, TokenLedger, estimate_text_tokens,
 };
 use sf_os::{ExecOutcome, OsBackend, RawFrame};
 use sf_perception::{
     PerceptionEngine, PixelFormat, RawFrameInput, ax_coverage, normalize_and_hash,
 };
 use sf_protocol::{
-    ActionCommand, ActionTelemetry, DoctorReport, EngineTransport, InputMode, PerceptionPacket,
-    RunCheckpoint, RunState, SafetyAction, SafetyVerdict, SessionEvent, StopReason, TaskRunRequest,
-    TaskRunStatus, UiTreeSnapshot, new_id,
+    ActionCommand, ActionTelemetry, AssessmentTier, AssessmentVerdict, DoctorReport,
+    EngineTransport, InputMode, PerceptionPacket, RolePlan, RunCheckpoint, RunState, SafetyAction,
+    SafetyVerdict, SessionEvent, StepProfile, StopReason, TaskRunRequest, TaskRunStatus,
+    UiTreeSnapshot, new_id,
 };
 use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate};
 use std::{
@@ -36,6 +40,8 @@ const CHECKPOINT_HISTORY_PER_OWNER: usize = 64;
 const COMPLETED_TOMBSTONE_LIMIT_PER_OWNER: usize = 64;
 const MAX_CHECKPOINT_OWNERS_PER_WORKSPACE: usize = 64;
 const MAX_CHECKPOINT_WORKSPACES: usize = 64;
+const DEFAULT_COMPUTER_ID: &str = "local";
+const PROFILE_OUTPUT_LIMIT: usize = 1200;
 
 #[derive(Clone, Debug)]
 pub struct BrainConfig {
@@ -450,6 +456,13 @@ pub struct StarfallBrain {
     active: Arc<tokio::sync::Mutex<()>>,
     active_cli: Arc<AtomicUsize>,
     dispatch: Mutex<()>,
+    completion_gate: Option<CompletionGate>,
+    display_locks: DisplayLockTable,
+    computer_id: String,
+    display_id: u32,
+    shell: Option<Arc<dyn ShellExecutor>>,
+    browser: Option<Arc<dyn BrowserExecutor>>,
+    role_plan: Option<RolePlan>,
 }
 
 struct TrackedSession {
@@ -738,7 +751,7 @@ impl<'a> AuditLog<'a> {
         }
     }
 
-    fn intent(&self, cmd: &ActionCommand, context: Option<(u32, u32, &str)>) {
+    fn intent(&self, verb: &str, context: Option<(u32, u32, &str)>) {
         let mut receipt = self.receipt.lock().unwrap();
         if let Some((turn, attempt, hash)) = context {
             receipt.turn_id = format!("turn-{turn}");
@@ -747,7 +760,7 @@ impl<'a> AuditLog<'a> {
         }
         receipt.seq += 1;
         receipt.phase = AuditPhase::Intent;
-        receipt.command_verb = cmd.verb().into();
+        receipt.command_verb = verb.into();
         receipt.timestamp_ms = timestamp_ms();
         receipt.ok = false;
         receipt.via.clear();
@@ -833,6 +846,107 @@ impl StarfallBrain {
             active: Arc::default(),
             active_cli: Arc::default(),
             dispatch: Mutex::default(),
+            completion_gate: None,
+            display_locks: DisplayLockTable::default(),
+            computer_id: DEFAULT_COMPUTER_ID.into(),
+            display_id: 0,
+            shell: None,
+            browser: None,
+            role_plan: None,
+        }
+    }
+
+    pub fn with_completion_gate(mut self, gate: CompletionGate) -> Self {
+        self.completion_gate = Some(gate);
+        self
+    }
+
+    pub fn with_display_locks(mut self, locks: DisplayLockTable) -> Self {
+        self.display_locks = locks;
+        self
+    }
+
+    pub fn with_display(mut self, computer_id: impl Into<String>, display_id: u32) -> Self {
+        self.computer_id = computer_id.into();
+        self.display_id = display_id;
+        self
+    }
+
+    pub fn with_shell_executor(mut self, shell: Arc<dyn ShellExecutor>) -> Self {
+        self.shell = Some(shell);
+        self
+    }
+
+    pub fn with_browser_executor(mut self, browser: Arc<dyn BrowserExecutor>) -> Self {
+        self.browser = Some(browser);
+        self
+    }
+
+    pub fn with_role_plan(mut self, plan: RolePlan) -> Self {
+        self.role_plan = Some(plan);
+        self
+    }
+
+    pub fn display_locks(&self) -> &DisplayLockTable {
+        &self.display_locks
+    }
+
+    pub fn role_plan(&self) -> Option<RolePlan> {
+        self.role_plan.clone().or_else(|| {
+            RoleResolver::resolve_with(&self.registry.discover_all(), &self.registry)
+        })
+    }
+
+    pub fn step_profile(&self, req: &TaskRunRequest) -> Result<StepProfile> {
+        let profile = classify_step_profile(&req.task, req.step_profile);
+        let available = match profile {
+            StepProfile::Gui => true,
+            StepProfile::Browser => self.browser.is_some(),
+            StepProfile::Shell => self.shell.is_some(),
+        };
+        if available {
+            return Ok(profile);
+        }
+        ensure!(
+            req.step_profile.is_none(),
+            "No executor is configured for the requested step profile"
+        );
+        Ok(StepProfile::Gui)
+    }
+
+    async fn judge(
+        &self,
+        gate: &CompletionGate,
+        task: &str,
+        evidence: EvidenceBundle,
+    ) -> AssessmentVerdict {
+        let binding = gate
+            .has_assessor()
+            .then(|| self.role_plan())
+            .flatten()
+            .map(|plan| plan.assessor);
+        let (gate, task) = (gate.clone(), task.to_owned());
+        tokio::task::spawn_blocking(move || gate.assess(binding.as_ref(), &task, &evidence))
+            .await
+            .unwrap_or_else(|error| AssessmentVerdict {
+                passed: false,
+                tier: AssessmentTier::ModelAssessor,
+                reason: format!("Assessor unavailable: {error}"),
+                evidence: Vec::new(),
+            })
+    }
+
+    async fn dispatch_profile(&self, step: ProfileStep) -> Result<StepReceipt> {
+        match step {
+            ProfileStep::Shell { command } => {
+                let shell = self.shell.clone().context("No shell executor")?;
+                tokio::task::spawn_blocking(move || shell.run(&command)).await?
+            }
+            ProfileStep::Browser(action) => {
+                let browser = self.browser.clone().context("No browser executor")?;
+                tokio::task::spawn_blocking(move || browser.perform(&action)).await?
+            }
+            ProfileStep::Done { .. } => bail!("Completion is not dispatchable"),
         }
     }
 
@@ -1328,6 +1442,8 @@ impl StarfallBrain {
             max_context_tokens: Some(cp.max_context_tokens),
             stagnation_limit: None,
             resume_run_id: Some(cp.run_id),
+            computer_id: None,
+            step_profile: None,
         };
         self.run_task(req, broker).await
     }
@@ -1350,6 +1466,8 @@ impl StarfallBrain {
             max_context_tokens: None,
             stagnation_limit: None,
             resume_run_id: None,
+            computer_id: None,
+            step_profile: None,
         };
         let run = self.prepare(request, Some(command), Principal::local("local"))?;
         Ok(self.run(run, broker).await)
@@ -1485,11 +1603,29 @@ impl StarfallBrain {
             .sink
             .as_deref()
             .map(|sink| AuditLog::new(sink, &run.owner, &run.status.run_id));
+        let profile = match run.action {
+            Some(_) => StepProfile::Gui,
+            None => self.step_profile(&req)?,
+        };
+        if !requires_display_lock(profile) {
+            return self
+                .execute_profile(run, profile, broker, session, audit.as_ref())
+                .await;
+        }
+        let computer_id = req
+            .computer_id
+            .clone()
+            .unwrap_or_else(|| self.computer_id.clone());
+        let gate = self.completion_gate.as_ref().filter(|_| session.is_some());
+        let mut tracker = PartialReplanTracker::new(gate.map_or(0, |gate| gate.max_replans))
+            .with_prefix(run.confirmed_steps.clone());
+        let mut start_hash = None;
+        let mut dirty_seen = false;
         let dispatch_action =
             |cmd: &ActionCommand, context: Option<(u32, u32, &UiTreeSnapshot)>| {
                 if let Some(log) = &audit {
                     log.intent(
-                        cmd,
+                        cmd.verb(),
                         context.map(|(turn, attempt, tree)| (turn, attempt, tree.hash.as_str())),
                     );
                 }
@@ -1519,6 +1655,10 @@ impl StarfallBrain {
             if self.is_interrupted() {
                 return Ok(());
             }
+            let _display = self
+                .display_locks
+                .acquire_gui(&computer_id, self.display_id)
+                .await;
             run.status.turn = turn;
             let obs = self.capture(&mut perception, target, force_vision)?;
             force_vision = false;
@@ -1536,6 +1676,10 @@ impl StarfallBrain {
                 None => false,
             };
             run.last_tree_hash = Some(before_turn_hash.clone());
+            let start_hash = start_hash
+                .get_or_insert_with(|| before_turn_hash.clone())
+                .clone();
+            dirty_seen |= turn > 1 && !packet.dirty_rects.is_empty();
 
             let turn_ctx_tokens = used.max(estimate_text_tokens(&obs.text));
             let ctx_exceeded = run.budget.record_context_tokens(turn_ctx_tokens);
@@ -1666,6 +1810,31 @@ impl StarfallBrain {
                         "Target changed during confirmation"
                     );
                 }
+                if let (Some(gate), ActionCommand::Done { summary }) = (gate, &cmd) {
+                    let evidence = EvidenceBundle {
+                        before_hash: start_hash.clone(),
+                        after_hash: tree.hash.clone(),
+                        tree_text: obs.text.clone(),
+                        dirty_changed: dirty_seen,
+                        exit_code: None,
+                        receipt_summary: None,
+                        model_summary: summary.clone(),
+                    };
+                    let assessed = self.judge(gate, &run.request.task, evidence).await;
+                    if !assessed.passed {
+                        let reason = format!("Completion rejected: {}", assessed.reason);
+                        push_bounded_note(&mut run.notes, &reason);
+                        if !tracker.can_replan() {
+                            run.status.stop_reason = Some(StopReason::ActionFailed);
+                            bail!("{reason}");
+                        }
+                        let state = tracker.fail(reason);
+                        recovery.resume_banner =
+                            Some(format_suffix_replan_prompt(&state, &run.request.task));
+                        recovery.steered = true;
+                        break;
+                    }
+                }
                 let dispatch = Instant::now();
                 let outcome = {
                     let _lock = self.dispatch.lock().unwrap();
@@ -1685,6 +1854,7 @@ impl StarfallBrain {
                     guard.track(&cmd);
                     recovery.record(&cmd);
                     push_bounded_step(&mut run.confirmed_steps, format_step(&cmd));
+                    tracker.record_verified(format_step(&cmd));
                     match &cmd {
                         ActionCommand::Note { text } | ActionCommand::Say { text } => {
                             push_bounded_note(&mut run.notes, text);
@@ -1745,6 +1915,19 @@ impl StarfallBrain {
                         telemetry,
                     },
                 );
+                if !outcome.ok && gate.is_some() && tracker.can_replan() {
+                    let reason = format!(
+                        "{} failed: {}",
+                        format_step(&cmd),
+                        outcome.error.as_deref().unwrap_or("Action failed")
+                    );
+                    push_bounded_note(&mut run.notes, &reason);
+                    let state = tracker.fail(reason);
+                    recovery.resume_banner =
+                        Some(format_suffix_replan_prompt(&state, &run.request.task));
+                    recovery.steered = true;
+                    break;
+                }
                 if !outcome.ok {
                     run.status.stop_reason = Some(StopReason::ActionFailed);
                 }
@@ -1823,6 +2006,224 @@ impl StarfallBrain {
                         return Ok(());
                     }
                 }
+            }
+        }
+    }
+
+    async fn execute_profile(
+        &self,
+        run: &mut Run,
+        profile: StepProfile,
+        broker: Option<&ConfirmBroker>,
+        session: &mut Option<TrackedSession>,
+        audit: Option<&AuditLog<'_>>,
+    ) -> Result<()> {
+        let engine = &mut session.as_mut().context("Missing engine session")?.engine;
+        let gate = self.completion_gate.clone().unwrap_or_default();
+        let mode = run.request.mode;
+        let via = match (mode, profile) {
+            (InputMode::DryRun, _) => "dry_run",
+            (_, StepProfile::Browser) => "browser",
+            _ => "shell",
+        };
+        let mut task = run.request.task.clone();
+        let mut tracker = PartialReplanTracker::new(gate.max_replans);
+        let mut banner = run.resume_banner.take();
+        let mut evidence = EvidenceBundle::default();
+        let mut last_output = String::new();
+        let mut turn: u32 = 0;
+        loop {
+            turn = turn.saturating_add(1);
+            if self.is_interrupted() {
+                return Ok(());
+            }
+            if turn > run.budget.allocated_turns {
+                run.status.state = RunState::Stopped;
+                run.status.stop_reason = Some(StopReason::TurnBudgetExhausted);
+                run.status.summary = "Turn limit reached".into();
+                return Ok(());
+            }
+            run.status.turn = turn;
+            while let Ok(note) = run.guidance.try_recv() {
+                push_bounded_note(&mut run.notes, &note);
+                task.push_str("\n[Live Steering Instruction]\n");
+                task.push_str(&note);
+            }
+            let mut prompt = profile_tool_prompt(profile).to_owned();
+            if let Some(banner) = banner.take() {
+                prompt.push('\n');
+                prompt.push_str(&banner);
+            }
+            prompt.push_str("\nTask: ");
+            prompt.push_str(&task);
+            if !last_output.is_empty() {
+                prompt.push_str("\nLast output:\n");
+                prompt.extend(last_output.chars().take(PROFILE_OUTPUT_LIMIT));
+            }
+            let tokens = estimate_text_tokens(&prompt);
+            let ctx_exceeded = run.budget.record_context_tokens(tokens);
+            run.status.tokens_used = run.status.tokens_used.saturating_add(tokens);
+            run.status.context_tokens_used = Some(run.budget.context_tokens_used);
+            if ctx_exceeded {
+                run.status.state = RunState::Stopped;
+                run.status.stop_reason = Some(StopReason::ContextLimitReached);
+                run.status.summary = "Context limit reached".into();
+                return Ok(());
+            }
+            let infer = Instant::now();
+            let answer = engine.turn(&prompt, None).await?;
+            let mut infer_us = micros(infer);
+            let steps = parse_profile_steps(profile, &answer);
+            ensure!(!steps.is_empty(), "Engine reply had no valid tool lines");
+            for step in steps {
+                tokio::task::yield_now().await;
+                if self.is_interrupted() {
+                    return Ok(());
+                }
+                if !run.guidance.is_empty() {
+                    break;
+                }
+                let label = step.describe();
+                let done = matches!(step, ProfileStep::Done { .. });
+                if !done && tracker.replans > 0 && tracker.is_verified(&label) {
+                    continue;
+                }
+                let seq = u64::from(run.status.commands_executed) + 1;
+                let probe = match &step {
+                    ProfileStep::Done { summary } => ActionCommand::Done {
+                        summary: summary.clone(),
+                    },
+                    other => ActionCommand::Type {
+                        text: other.guarded_text().unwrap_or_default().to_owned(),
+                    },
+                };
+                let verdict = self.gate.assess(&probe, None);
+                self.emit_for(
+                    Some(run.owner.clone()),
+                    SessionEvent::SafetyChecked {
+                        seq,
+                        verdict: verdict.clone(),
+                    },
+                );
+                if verdict.action == SafetyAction::Deny {
+                    run.status.stop_reason = Some(StopReason::SafetyDenied);
+                    bail!("{}", verdict.reason);
+                }
+                if verdict.action == SafetyAction::Confirm && mode != InputMode::DryRun {
+                    let Some(broker) = broker else {
+                        run.status.state = RunState::Stopped;
+                        run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
+                        run.status.error = Some(
+                            "Approval required but no confirmation channel is available".into(),
+                        );
+                        return Ok(());
+                    };
+                    if !self
+                        .approve(&run.owner, &mut run.status, &run.progress, broker, &probe, &verdict)
+                        .await
+                    {
+                        run.status.state = RunState::Stopped;
+                        run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
+                        run.status.summary = "Confirmation declined or expired".into();
+                        return Ok(());
+                    }
+                }
+                let failure = if let ProfileStep::Done { summary } = &step {
+                    evidence.model_summary.clone_from(summary);
+                    let assessed = self.judge(&gate, &task, evidence.clone()).await;
+                    if assessed.passed {
+                        run.status.state = RunState::Done;
+                        run.status.stop_reason = Some(StopReason::Completed);
+                        run.status.resumable = Some(false);
+                        run.status.summary.clone_from(summary);
+                        return Ok(());
+                    }
+                    format!("Completion rejected: {}", assessed.reason)
+                } else {
+                    if let Some(log) = audit {
+                        log.intent(step.verb(), Some((turn, 1, evidence.after_hash.as_str())));
+                    }
+                    let dispatch = Instant::now();
+                    let receipt = if mode == InputMode::DryRun {
+                        StepReceipt {
+                            ok: true,
+                            state_hash: evidence.after_hash.clone(),
+                            ..Default::default()
+                        }
+                    } else {
+                        self.dispatch_profile(step.clone())
+                            .await
+                            .unwrap_or_else(|error| StepReceipt::failure(-1, error.to_string()))
+                    };
+                    let error = (!receipt.ok).then(|| {
+                        receipt
+                            .output
+                            .chars()
+                            .take(PROFILE_OUTPUT_LIMIT)
+                            .collect::<String>()
+                    });
+                    let outcome = ExecOutcome {
+                        ok: receipt.ok,
+                        via: via.into(),
+                        error: error.clone(),
+                        ..Default::default()
+                    };
+                    if let Some(log) = audit {
+                        log.result(&outcome);
+                    }
+                    self.emit_for(
+                        Some(run.owner.clone()),
+                        SessionEvent::CommandExecuted {
+                            seq,
+                            ok: outcome.ok,
+                            via: outcome.via,
+                            error: outcome.error,
+                            observed: outcome.observed,
+                            telemetry: ActionTelemetry {
+                                seq,
+                                command_verb: step.verb().into(),
+                                via: via.into(),
+                                observe_us: 0,
+                                diff_us: 0,
+                                infer_us: std::mem::take(&mut infer_us),
+                                safety_us: verdict.elapsed_us,
+                                dispatch_us: micros(dispatch),
+                                settle_us: 0,
+                                tokens_used: tokens,
+                                tokens_saved: 0,
+                            },
+                        },
+                    );
+                    evidence.exit_code = receipt.exit_code;
+                    match error {
+                        Some(error) => format!("{label} failed: {error}"),
+                        None => {
+                            if evidence.before_hash.is_empty() {
+                                evidence.before_hash.clone_from(&receipt.state_hash);
+                            }
+                            evidence.after_hash = receipt.state_hash;
+                            evidence.dirty_changed = evidence.before_hash != evidence.after_hash;
+                            evidence.tree_text.clone_from(&receipt.output);
+                            if receipt.receipt.is_some() {
+                                evidence.receipt_summary = receipt.receipt;
+                            }
+                            last_output = receipt.output;
+                            tracker.record_verified(label.clone());
+                            push_bounded_step(&mut run.confirmed_steps, label);
+                            run.status.commands_executed += 1;
+                            run.progress.send_replace(run.status.clone());
+                            continue;
+                        }
+                    }
+                };
+                push_bounded_note(&mut run.notes, &failure);
+                if !tracker.can_replan() {
+                    run.status.stop_reason = Some(StopReason::ActionFailed);
+                    bail!("{failure}");
+                }
+                let state = tracker.fail(failure);
+                banner = Some(format_suffix_replan_prompt(&state, &task));
+                break;
             }
         }
     }

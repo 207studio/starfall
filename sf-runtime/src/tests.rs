@@ -33,6 +33,8 @@ fn task(task: &str, mode: InputMode) -> TaskRunRequest {
         max_context_tokens: None,
         stagnation_limit: None,
         resume_run_id: None,
+        computer_id: None,
+        step_profile: None,
     }
 }
 
@@ -1831,6 +1833,8 @@ esac
             max_context_tokens: None,
             stagnation_limit: None,
             resume_run_id: None,
+            computer_id: None,
+            step_profile: None,
         };
         assert!(brain.prepare(bad_req, None, owner_a.clone()).is_err());
         assert_eq!(desktop.releases.load(Ordering::SeqCst), 0);
@@ -2914,5 +2918,640 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
             "retry-cp"
         );
         Ok(())
+    }
+}
+
+mod next_wave {
+    use super::*;
+    use crate::{
+        CompletionGate, DisplayLockTable, EvidenceBundle, ModelAssessor, PartialReplanTracker,
+        PostCondition, assess_deterministic, classify_step_profile, format_suffix_replan_prompt,
+        profile_tool_prompt, requires_display_lock,
+    };
+    use std::time::Instant;
+    use tokio::sync::Barrier;
+
+    struct CountingAssessor {
+        calls: AtomicUsize,
+        pass: bool,
+    }
+
+    impl ModelAssessor for CountingAssessor {
+        fn evaluate(
+            &self,
+            binding: &RoleBinding,
+            _task: &str,
+            _ev: &EvidenceBundle,
+        ) -> Result<AssessmentVerdict> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AssessmentVerdict {
+                passed: self.pass,
+                tier: AssessmentTier::ModelAssessor,
+                reason: format!("judged by {}", binding.engine_id),
+                evidence: Vec::new(),
+            })
+        }
+    }
+
+    fn assessor_binding() -> RoleBinding {
+        RoleBinding {
+            role: StarfallRole::Assessor,
+            engine_id: "codex".into(),
+            model_hint: None,
+            effort_hint: None,
+            tier: RoleTier::Fast,
+            session_isolated: true,
+        }
+    }
+
+    #[test]
+    fn step_profiles_classify_deterministically_and_scope_tools() {
+        for (text, expected) in [
+            ("Open https://example.com and read the title", StepProfile::Browser),
+            ("switch to the second tab", StepProfile::Browser),
+            ("브라우저에서 검색", StepProfile::Browser),
+            ("웹 페이지 확인", StepProfile::Browser),
+            ("cargo test the workspace", StepProfile::Shell),
+            ("git status then commit", StepProfile::Shell),
+            ("run it in the Terminal", StepProfile::Shell),
+            ("파일 정리", StepProfile::Shell),
+            ("빌드 후 테스트", StepProfile::Shell),
+            ("Find Jev in Directory", StepProfile::Gui),
+            ("Click the Save button", StepProfile::Gui),
+        ] {
+            assert_eq!(classify_step_profile(text, None), expected, "{text}");
+        }
+        assert_eq!(
+            classify_step_profile("cargo build", Some(StepProfile::Gui)),
+            StepProfile::Gui
+        );
+        assert_eq!(
+            classify_step_profile("Click Save", Some(StepProfile::Shell)),
+            StepProfile::Shell
+        );
+        assert!(requires_display_lock(StepProfile::Gui));
+        assert!(!requires_display_lock(StepProfile::Browser));
+        assert!(!requires_display_lock(StepProfile::Shell));
+        let (gui, browser, shell) = (
+            profile_tool_prompt(StepProfile::Gui),
+            profile_tool_prompt(StepProfile::Browser),
+            profile_tool_prompt(StepProfile::Shell),
+        );
+        assert!(gui.contains("@eN") && gui.contains("press"));
+        assert!(browser.contains("open") && browser.contains("fill"));
+        assert!(shell.contains("run \"command\""));
+        for narrow in [browser, shell] {
+            assert!(!narrow.contains("@eN") && !narrow.contains("press"), "{narrow}");
+        }
+        assert!(!shell.contains("open") && !browser.contains("run "));
+    }
+
+    #[test]
+    fn deterministic_tier_decides_without_model_and_gate_rejects_bare_done() {
+        let changed = EvidenceBundle {
+            before_hash: "a".into(),
+            after_hash: "b".into(),
+            tree_text: "Saved report.txt".into(),
+            exit_code: Some(0),
+            receipt_summary: Some("wrote report.txt".into()),
+            model_summary: "done".into(),
+            ..Default::default()
+        };
+        let strict = PostCondition {
+            expected_tree_hash_change: true,
+            expected_text_contains: Some("Saved".into()),
+            expected_exit_zero: Some(true),
+            expected_file_receipt: Some("report.txt".into()),
+        };
+        let pass = assess_deterministic(&strict, &changed).unwrap();
+        assert!(pass.passed);
+        assert_eq!(pass.tier, AssessmentTier::Deterministic);
+        assert_eq!(pass.evidence.len(), 4);
+
+        let failed_exit = EvidenceBundle {
+            exit_code: Some(2),
+            ..changed.clone()
+        };
+        let fail = assess_deterministic(&strict, &failed_exit).unwrap();
+        assert!(!fail.passed && fail.tier == AssessmentTier::Deterministic);
+        assert!(!assess_deterministic(&PostCondition::default(), &failed_exit).unwrap().passed);
+        assert!(assess_deterministic(&PostCondition::default(), &changed).unwrap().passed);
+
+        let hash_only = PostCondition {
+            expected_tree_hash_change: true,
+            ..Default::default()
+        };
+        let stale = EvidenceBundle {
+            before_hash: "a".into(),
+            after_hash: "a".into(),
+            model_summary: "I finished everything".into(),
+            ..Default::default()
+        };
+        assert!(!assess_deterministic(&hash_only, &stale).unwrap().passed);
+        let dirty = EvidenceBundle {
+            dirty_changed: true,
+            ..stale.clone()
+        };
+        assert!(assess_deterministic(&hash_only, &dirty).unwrap().passed);
+        let missing_receipt = PostCondition {
+            expected_file_receipt: Some("report.txt".into()),
+            ..Default::default()
+        };
+        assert!(!assess_deterministic(&missing_receipt, &stale).unwrap().passed);
+        assert!(assess_deterministic(&PostCondition::default(), &stale).is_none());
+
+        let bare = CompletionGate::default().assess(None, "task", &stale);
+        assert!(!bare.passed, "{bare:?}");
+
+        let binding = assessor_binding();
+        for pass in [true, false] {
+            let judge = Arc::new(CountingAssessor {
+                calls: AtomicUsize::new(0),
+                pass,
+            });
+            let gate = CompletionGate::default().with_assessor(judge.clone());
+            let decisive = gate.assess(Some(&binding), "task", &changed);
+            assert!(decisive.passed && decisive.tier == AssessmentTier::Deterministic);
+            assert_eq!(judge.calls.load(Ordering::SeqCst), 0);
+            let ambiguous = gate.assess(Some(&binding), "task", &stale);
+            assert_eq!(ambiguous.passed, pass);
+            assert_eq!(ambiguous.tier, AssessmentTier::ModelAssessor);
+            assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
+            assert!(!gate.assess(None, "task", &stale).passed);
+            assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
+        }
+        let strict_gate = CompletionGate::new(hash_only).with_assessor(Arc::new(CountingAssessor {
+            calls: AtomicUsize::new(0),
+            pass: true,
+        }));
+        assert!(!strict_gate.assess(Some(&binding), "task", &stale).passed);
+    }
+
+    #[test]
+    fn partial_replan_locks_verified_prefix_and_requests_suffix_only() {
+        let mut tracker = PartialReplanTracker::new(1);
+        tracker.record_verified("open settings");
+        tracker.record_verified("click network");
+        assert!(tracker.can_replan());
+        let state = tracker.fail("toggle not found");
+        assert_eq!(state.verified_prefix, ["open settings", "click network"]);
+        assert_eq!(state.failed_step_index, 3);
+        assert_eq!(state.failure_reason, "toggle not found");
+        assert!(!tracker.can_replan());
+        assert!(tracker.is_verified("open settings") && !tracker.is_verified("toggle wifi"));
+        let prompt = format_suffix_replan_prompt(&state, "Turn on wifi");
+        assert!(prompt.contains("Step 3 failed: toggle not found"));
+        assert!(prompt.contains("Steps 1..2 are verified and completed. Do not repeat them"));
+        assert!(prompt.contains("1. open settings\n2. click network\n"));
+        assert!(prompt.contains("Replan ONLY the remaining suffix starting at step 3"));
+        assert!(prompt.ends_with("Original task: Turn on wifi"));
+        let first = PartialReplanTracker::new(2).fail("nothing ran");
+        assert_eq!(first.failed_step_index, 1);
+        assert!(format_suffix_replan_prompt(&first, "t").contains("No steps are verified yet"));
+    }
+
+    async fn locked_step(
+        table: DisplayLockTable,
+        profile: StepProfile,
+        computer: &'static str,
+        display: u32,
+        barrier: Arc<Barrier>,
+    ) -> Vec<(String, u32)> {
+        let _guard = if requires_display_lock(profile) {
+            Some(table.acquire_gui(computer, display).await)
+        } else {
+            None
+        };
+        barrier.wait().await;
+        let holders = table.active_holders();
+        barrier.wait().await;
+        holders
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gui_steps_on_same_display_strictly_serialize() -> Result<()> {
+        let table = DisplayLockTable::new();
+        let inside = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let origin = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let (table, inside, peak) = (table.clone(), inside.clone(), peak.clone());
+            handles.push(tokio::spawn(async move {
+                let guard = table.acquire_gui("mac-a", 1).await;
+                let entered = origin.elapsed();
+                peak.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                assert_eq!(guard.key(), ("mac-a", 1));
+                assert_eq!(table.active_holders(), [("mac-a".to_owned(), 1)]);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                inside.fetch_sub(1, Ordering::SeqCst);
+                let left = origin.elapsed();
+                drop(guard);
+                (entered, left)
+            }));
+        }
+        let mut spans = Vec::new();
+        for handle in handles {
+            spans.push(handle.await?);
+        }
+        spans.sort();
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert!(spans.windows(2).all(|pair| pair[0].1 <= pair[1].0), "{spans:?}");
+        assert!(table.active_holders().is_empty());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let pair = async {
+            tokio::join!(
+                locked_step(table.clone(), StepProfile::Gui, "mac-a", 1, barrier.clone()),
+                locked_step(table.clone(), StepProfile::Gui, "mac-a", 1, barrier.clone()),
+            )
+        };
+        assert!(timeout(Duration::from_millis(200), pair).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn different_computers_and_non_gui_profiles_overlap() -> Result<()> {
+        let table = DisplayLockTable::new();
+        let spawn_pair = |a: (StepProfile, &'static str, u32), b: (StepProfile, &'static str, u32)| {
+            let barrier = Arc::new(Barrier::new(2));
+            let first = tokio::spawn(locked_step(table.clone(), a.0, a.1, a.2, barrier.clone()));
+            let second = tokio::spawn(locked_step(table.clone(), b.0, b.1, b.2, barrier));
+            async move {
+                timeout(Duration::from_secs(2), async {
+                    anyhow::Ok((first.await?, second.await?))
+                })
+                .await?
+            }
+        };
+        let both = vec![("mac-a".to_owned(), 0), ("mac-b".to_owned(), 0)];
+        let (a, b) = spawn_pair((StepProfile::Gui, "mac-a", 0), (StepProfile::Gui, "mac-b", 0)).await?;
+        assert_eq!((a, b), (both.clone(), both));
+        let displays = vec![("mac-a".to_owned(), 0), ("mac-a".to_owned(), 1)];
+        let (a, b) = spawn_pair((StepProfile::Gui, "mac-a", 0), (StepProfile::Gui, "mac-a", 1)).await?;
+        assert_eq!((a, b), (displays.clone(), displays));
+        let only_gui = vec![("mac-a".to_owned(), 0)];
+        for other in [StepProfile::Shell, StepProfile::Browser] {
+            let (a, b) = spawn_pair((StepProfile::Gui, "mac-a", 0), (other, "mac-a", 0)).await?;
+            assert_eq!((a, b), (only_gui.clone(), only_gui.clone()));
+        }
+        let (a, b) = spawn_pair((StepProfile::Shell, "mac-a", 0), (StepProfile::Browser, "mac-a", 0)).await?;
+        assert!(a.is_empty() && b.is_empty());
+        assert!(table.active_holders().is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    mod gated {
+        use super::*;
+        use crate::{
+            BrowserAction, BrowserExecutor, MockBrowserExecutor, MockShellExecutor,
+            SessionModelAssessor, ShellExecutor, StepReceipt,
+        };
+        use sf_engine::RoleResolver;
+        use std::{fs, path::PathBuf, sync::Mutex};
+
+        const ASSESSED: &str = r#"while :; do receive; case "$frame" in *"completion assessor"*) respond "$VERDICT";; *) respond 'done \"finished\"';; esac; done"#;
+
+        struct Cli {
+            log: PathBuf,
+            registry: EngineRegistry,
+            id: String,
+        }
+
+        impl Drop for Cli {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.log);
+            }
+        }
+
+        impl Cli {
+            fn new(id: &str, script: &str) -> Result<Self> {
+                let log = std::env::temp_dir().join(format!("sf-gated-{}", new_id()));
+                fs::File::create_new(&log)?;
+                let builtins = EngineRegistry::builtin();
+                let mut manifest = builtins.get("claude-code").unwrap().clone();
+                manifest.id = id.into();
+                manifest.auth_hints.clear();
+                manifest.supports_image = true;
+                manifest.binary = "/bin/sh".into();
+                let preamble = r#"
+set -eu
+log=$1
+printf '%s\n' "$$" >> "$log"
+receive() {
+    IFS= read -r frame || exit 0
+    printf 'turn\n' >> "$log"
+}
+respond() {
+    printf '{"type":"result","result":"%s"}\n' "$1"
+}
+"#;
+                manifest.args = vec![
+                    "-c".into(),
+                    format!("{preamble}\n{script}"),
+                    id.into(),
+                    log.to_string_lossy().into_owned(),
+                ];
+                let registry = EngineRegistry::from_manifests(vec![
+                    manifest,
+                    builtins.get("demo").unwrap().clone(),
+                ]);
+                Ok(Self {
+                    log,
+                    registry,
+                    id: id.into(),
+                })
+            }
+
+            fn brain(&self) -> StarfallBrain {
+                StarfallBrain::with_registry(
+                    Arc::new(MockOsBackend::new()),
+                    BrainConfig::default(),
+                    self.registry.clone(),
+                )
+            }
+
+            fn request(&self, text: &str) -> TaskRunRequest {
+                let mut req = task(text, InputMode::Background);
+                req.engine = Some(self.id.clone());
+                req
+            }
+
+            fn counts(&self) -> Result<(usize, usize)> {
+                let log = fs::read_to_string(&self.log)?;
+                let turns = log.lines().filter(|line| *line == "turn").count();
+                Ok((log.lines().count() - turns, turns))
+            }
+        }
+
+        async fn run(brain: &StarfallBrain, req: TaskRunRequest) -> Result<TaskRunStatus> {
+            timeout(Duration::from_secs(10), brain.run_task(req, None)).await?
+        }
+
+        fn assessed(verdict: &str) -> String {
+            ASSESSED.replace("$VERDICT", verdict)
+        }
+
+        #[tokio::test]
+        async fn single_oauth_engine_resolves_every_role_and_completes_gated_run() -> Result<()> {
+            for id in ["claude-code", "codex", "gemini", "aether"] {
+                let cli = Cli::new(id, &assessed("PASS evidence matches"))?;
+                let statuses = cli.registry.discover_all();
+                assert!(
+                    cli.registry
+                        .iter()
+                        .all(|m| m.transport != EngineTransport::DirectHttp),
+                    "{id}"
+                );
+                let ready: Vec<&str> = RoleResolver::ready_oauth(&statuses)
+                    .iter()
+                    .map(|status| status.id.as_str())
+                    .collect();
+                assert_eq!(ready, [id]);
+                let gate = CompletionGate::default()
+                    .with_assessor(Arc::new(SessionModelAssessor::new(cli.registry.clone())));
+                let brain = cli.brain().with_completion_gate(gate);
+                let plan = brain.role_plan().unwrap();
+                assert!(plan.single_oauth, "{id}");
+                assert_eq!(plan.ready_oauth_engines, [id]);
+                for role in [
+                    StarfallRole::ContextKeeper,
+                    StarfallRole::Executor,
+                    StarfallRole::VisionParser,
+                    StarfallRole::Assessor,
+                ] {
+                    let binding = plan.for_role(role);
+                    assert_eq!((binding.role, binding.engine_id.as_str()), (role, id));
+                }
+                assert!(plan.assessor.session_isolated && plan.vision_parser.session_isolated);
+                let status = run(&brain, cli.request("Search Directory")).await?;
+                assert_eq!(status.state, RunState::Done, "{id}: {status:?}");
+                assert_eq!(status.stop_reason, Some(StopReason::Completed));
+                assert_eq!(status.engine, id);
+                assert_eq!(cli.counts()?, (2, 2), "{id}");
+                assert!(brain.display_locks().active_holders().is_empty());
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn unilateral_done_is_rejected_without_evidence_or_assessor_approval() -> Result<()> {
+            let cli = Cli::new("codex", &assessed("FAIL screen is unchanged"))?;
+            let rejecting = CompletionGate::default()
+                .with_assessor(Arc::new(SessionModelAssessor::new(cli.registry.clone())))
+                .with_max_replans(0);
+            let status = run(
+                &cli.brain().with_completion_gate(rejecting),
+                cli.request("Search Directory"),
+            )
+            .await?;
+            assert_eq!(status.state, RunState::Failed, "{status:?}");
+            assert_eq!(status.stop_reason, Some(StopReason::ActionFailed));
+            let error = status.error.unwrap_or_default();
+            assert!(error.contains("Completion rejected"), "{error}");
+            assert!(error.contains("screen is unchanged"), "{error}");
+            assert_eq!(cli.counts()?, (2, 2));
+
+            let cli = Cli::new("codex", &assessed("PASS never consulted"))?;
+            let unassessed = CompletionGate::default().with_max_replans(0);
+            let status = run(
+                &cli.brain().with_completion_gate(unassessed),
+                cli.request("Search Directory"),
+            )
+            .await?;
+            assert_eq!(status.state, RunState::Failed, "{status:?}");
+            assert!(status.error.unwrap_or_default().contains("Completion rejected"));
+            assert_eq!(cli.counts()?, (1, 1));
+
+            let cli = Cli::new("codex", &assessed("PASS never consulted"))?;
+            let ungated = run(&cli.brain(), cli.request("Search Directory")).await?;
+            assert_eq!(ungated.state, RunState::Done, "{ungated:?}");
+
+            let cli = Cli::new("codex", r#"receive; respond 'done \"all tests pass\"'; receive; respond 'done \"really\"'"#)?;
+            let shell = Arc::new(MockShellExecutor::default());
+            let brain = cli
+                .brain()
+                .with_shell_executor(shell.clone())
+                .with_completion_gate(CompletionGate::default().with_max_replans(1));
+            let status = run(&brain, cli.request("cargo test the workspace")).await?;
+            assert_eq!(status.state, RunState::Failed, "{status:?}");
+            assert!(status.error.unwrap_or_default().contains("Completion rejected"));
+            assert!(shell.calls().is_empty());
+            assert_eq!(cli.counts()?, (1, 2));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn failed_step_replans_suffix_without_replaying_verified_prefix() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'run \"cargo build\"\nrun \"cargo test\"\ndone \"ok\"'
+receive
+case "$frame" in
+*"Partial Replan"*"Do not repeat"*"cargo build"*"Replan ONLY the remaining suffix starting at step 2"*)
+    respond 'run \"cargo build\"\nrun \"cargo test --fixed\"\ndone \"suffix ok\"';;
+*) respond 'done \"lost banner\"';;
+esac"#,
+            )?;
+            let shell = Arc::new(MockShellExecutor::new([
+                StepReceipt::success("built"),
+                StepReceipt::failure(101, "test failed"),
+                StepReceipt::success("tests pass").with_receipt("report.txt"),
+            ]));
+            let gate = CompletionGate::new(PostCondition {
+                expected_exit_zero: Some(true),
+                expected_file_receipt: Some("report.txt".into()),
+                expected_text_contains: Some("tests pass".into()),
+                ..Default::default()
+            });
+            let brain = cli
+                .brain()
+                .with_shell_executor(shell.clone())
+                .with_completion_gate(gate);
+            let status = run(&brain, cli.request("cargo test the workspace")).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "suffix ok");
+            assert_eq!(
+                shell.calls(),
+                ["cargo build", "cargo test", "cargo test --fixed"]
+            );
+            assert_eq!(status.commands_executed, 2);
+            assert_eq!(cli.counts()?, (1, 2));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn assessor_rejection_replans_suffix_then_passes() -> Result<()> {
+            let cli = Cli::new(
+                "gemini",
+                r#"receive
+respond 'open \"https://example.com\"\ndone \"submitted\"'
+receive
+case "$frame" in
+*"Partial Replan"*"Completion rejected"*"Do not repeat"*)
+    respond 'open \"https://example.com\"\nclick \".submit\"\ndone \"submitted\"';;
+*) respond 'done \"lost banner\"';;
+esac"#,
+            )?;
+            let browser = Arc::new(MockBrowserExecutor::new([
+                StepReceipt::success("form"),
+                StepReceipt::success("Thanks for submitting"),
+            ]));
+            let gate = CompletionGate::new(PostCondition {
+                expected_text_contains: Some("Thanks".into()),
+                ..Default::default()
+            });
+            let brain = cli
+                .brain()
+                .with_browser_executor(browser.clone())
+                .with_completion_gate(gate);
+            let status = run(&brain, cli.request("Open https://example.com and submit")).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(
+                browser.calls(),
+                [
+                    BrowserAction::Open {
+                        url: "https://example.com".into()
+                    },
+                    BrowserAction::Click {
+                        selector: ".submit".into()
+                    },
+                ]
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn shell_profile_keeps_destructive_command_deny() -> Result<()> {
+            let cli = Cli::new("codex", r#"receive; respond 'run \"csrutil disable\"\ndone \"off\"'"#)?;
+            let shell = Arc::new(MockShellExecutor::default());
+            let brain = cli.brain().with_shell_executor(shell.clone());
+            let status = run(&brain, cli.request("cargo clean the workspace")).await?;
+            assert_eq!(status.state, RunState::Failed, "{status:?}");
+            assert_eq!(status.stop_reason, Some(StopReason::SafetyDenied));
+            assert!(shell.calls().is_empty());
+            Ok(())
+        }
+
+        struct WatchingExecutor {
+            table: DisplayLockTable,
+            seen: Mutex<Vec<Vec<(String, u32)>>>,
+        }
+
+        impl WatchingExecutor {
+            fn observe(&self, output: &str) -> Result<StepReceipt> {
+                self.seen.lock().unwrap().push(self.table.active_holders());
+                Ok(StepReceipt::success(output))
+            }
+        }
+
+        impl ShellExecutor for WatchingExecutor {
+            fn run(&self, command: &str) -> Result<StepReceipt> {
+                self.observe(command)
+            }
+        }
+
+        impl BrowserExecutor for WatchingExecutor {
+            fn perform(&self, action: &BrowserAction) -> Result<StepReceipt> {
+                self.observe(&format!("{action:?}"))
+            }
+        }
+
+        #[tokio::test]
+        async fn web_and_file_tasks_skip_the_display_lock_while_gui_waits_for_it() -> Result<()> {
+            let table = DisplayLockTable::new();
+            let held = table.acquire_gui("mac-a", 3).await;
+            let holder = vec![("mac-a".to_owned(), 3)];
+            for (text, reply, profile) in [
+                ("git status of the repo", r#"run \"git status\"\ndone \"clean\""#, StepProfile::Shell),
+                ("Open https://example.com", r#"open \"https://example.com\"\ndone \"opened\""#, StepProfile::Browser),
+            ] {
+                let cli = Cli::new("claude-code", &format!("receive; respond '{reply}'"))?;
+                let watcher = Arc::new(WatchingExecutor {
+                    table: table.clone(),
+                    seen: Mutex::default(),
+                });
+                let brain = cli
+                    .brain()
+                    .with_display_locks(table.clone())
+                    .with_display("mac-a", 3)
+                    .with_shell_executor(watcher.clone())
+                    .with_browser_executor(watcher.clone());
+                let req = cli.request(text);
+                assert_eq!(brain.step_profile(&req)?, profile);
+                let status = run(&brain, req).await?;
+                assert_eq!(status.state, RunState::Done, "{status:?}");
+                assert_eq!(*watcher.seen.lock().unwrap(), [holder.clone()]);
+            }
+
+            let brain = Arc::new(
+                StarfallBrain::new(Arc::new(MockOsBackend::new()), BrainConfig::default())
+                    .with_display_locks(table.clone())
+                    .with_display("mac-a", 3),
+            );
+            let req = task("Find Jev in Directory", InputMode::DryRun);
+            assert_eq!(brain.step_profile(&req)?, StepProfile::Gui);
+            let gui = tokio::spawn({
+                let brain = brain.clone();
+                async move { brain.run_task(req, None).await }
+            });
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!gui.is_finished());
+            assert_eq!(table.active_holders(), holder);
+            drop(held);
+            let status = timeout(Duration::from_secs(10), gui).await???;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert!(table.active_holders().is_empty());
+
+            let mut other = task("Find Jev in Directory", InputMode::DryRun);
+            other.computer_id = Some("mac-b".into());
+            let held = table.acquire_gui("mac-a", 3).await;
+            let status = timeout(Duration::from_secs(10), brain.run_task(other, None)).await??;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            drop(held);
+            Ok(())
+        }
     }
 }

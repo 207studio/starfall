@@ -217,7 +217,11 @@ pub(crate) fn resolve_aether_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let bin_name = if cfg!(windows) { "aether.exe" } else { "aether" };
+    let bin_name = if cfg!(windows) {
+        "aether.exe"
+    } else {
+        "aether"
+    };
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(bin_name);
@@ -247,7 +251,40 @@ pub(crate) fn resolve_aether_binary() -> Option<PathBuf> {
         .filter(|p| executable(p))
 }
 
+const AETHER_VAULT_PATHS: [&str; 2] = [
+    "Library/Application Support/aether/vault/vault.enc.json",
+    ".local/share/aether/vault/vault.enc.json",
+];
+
+const AETHER_OAUTH_MARKERS: [&str; 3] = [
+    ".codex/auth.json",
+    ".claude/.credentials.json",
+    ".207-harness/accounts",
+];
+
+pub fn aether_oauth_ready(home: Option<&Path>) -> bool {
+    home.is_some_and(|base| {
+        let present = |relative: &&str| base.join(relative).exists();
+        AETHER_VAULT_PATHS.iter().any(present) && AETHER_OAUTH_MARKERS.iter().any(present)
+    })
+}
+
+fn aether_oauth_forced() -> bool {
+    env::var_os("AETHER_OAUTH_READY").is_some_and(|value| value == "1")
+}
+
 fn probe(manifest: &EngineManifest, paths: &[PathBuf], home: Option<&Path>) -> EngineStatus {
+    let oauth = manifest.transport == EngineTransport::AetherBridge
+        && (aether_oauth_forced() || aether_oauth_ready(home));
+    probe_with_oauth(manifest, paths, home, oauth)
+}
+
+pub(crate) fn probe_with_oauth(
+    manifest: &EngineManifest,
+    paths: &[PathBuf],
+    home: Option<&Path>,
+    oauth_ready: bool,
+) -> EngineStatus {
     let builtin = manifest.transport == EngineTransport::BuiltinDemo;
     let resolved_path = if builtin {
         None
@@ -270,8 +307,10 @@ fn probe(manifest: &EngineManifest, paths: &[PathBuf], home: Option<&Path>) -> E
             })
     };
     let installed = builtin || resolved_path.is_some();
+    let oauth_backed = oauth_ready && manifest.transport == EngineTransport::AetherBridge;
     let auth_ready = installed
-        && (manifest.auth_hints.is_empty()
+        && (oauth_backed
+            || manifest.auth_hints.is_empty()
             || manifest
                 .auth_hints
                 .iter()
@@ -286,7 +325,7 @@ fn probe(manifest: &EngineManifest, paths: &[PathBuf], home: Option<&Path>) -> E
         transport: manifest.transport,
         installed,
         auth_ready,
-        subscription_zero_token: manifest.subscription_zero_token,
+        subscription_zero_token: manifest.subscription_zero_token || (auth_ready && oauth_backed),
         resolved_path: resolved_path.map(|p| p.to_string_lossy().into_owned()),
         priority: manifest.priority,
     }
@@ -477,5 +516,108 @@ supports_multi_session = "yes""#;
             "codex"
         );
         assert!(EngineProbe::auto_select(&[]).is_none());
+    }
+
+    fn scratch_home(tag: &str, files: &[&str]) -> PathBuf {
+        let home = env::temp_dir().join(format!("sf-engine-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        for relative in files {
+            let path = home.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}").unwrap();
+        }
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn local_aether() -> (EngineManifest, Vec<PathBuf>) {
+        let mut manifest = EngineRegistry::builtin().get("aether").unwrap().clone();
+        let exe = env::current_exe().unwrap();
+        manifest.binary = exe.file_name().unwrap().to_string_lossy().into_owned();
+        (manifest, vec![exe.parent().unwrap().to_owned()])
+    }
+
+    #[test]
+    fn aether_manifest_lists_vault_and_oauth_session_hints() {
+        let registry = EngineRegistry::builtin();
+        let aether = registry.get("aether").unwrap();
+        assert!(!aether.subscription_zero_token);
+        for hint in [
+            "~/Library/Application Support/aether/vault/vault.enc.json",
+            "~/.local/share/aether/vault/vault.enc.json",
+            "~/.codex/auth.json",
+            "~/.claude/.credentials.json",
+        ] {
+            assert!(aether.auth_hints.iter().any(|h| h == hint), "{hint}");
+        }
+        assert!(registry.subscription_only().get("aether").is_none());
+    }
+
+    #[test]
+    fn aether_oauth_requires_vault_and_oauth_marker() {
+        let vault = AETHER_VAULT_PATHS[1];
+        assert!(!aether_oauth_ready(None));
+        let empty = scratch_home("oauth-empty", &[]);
+        assert!(!aether_oauth_ready(Some(&empty)));
+        let vault_only = scratch_home("oauth-vault", &[vault]);
+        assert!(!aether_oauth_ready(Some(&vault_only)));
+        let marker_only = scratch_home("oauth-marker", &[".codex/auth.json"]);
+        assert!(!aether_oauth_ready(Some(&marker_only)));
+        for marker in AETHER_OAUTH_MARKERS {
+            let home = scratch_home("oauth-both", &[vault, marker]);
+            assert!(aether_oauth_ready(Some(&home)), "{marker}");
+            let _ = fs::remove_dir_all(home);
+        }
+        let mac = scratch_home(
+            "oauth-mac",
+            &[AETHER_VAULT_PATHS[0], ".claude/.credentials.json"],
+        );
+        assert!(aether_oauth_ready(Some(&mac)));
+        for home in [empty, vault_only, marker_only, mac] {
+            let _ = fs::remove_dir_all(home);
+        }
+    }
+
+    #[test]
+    fn oauth_backed_aether_is_auto_selected_as_only_ready_engine() {
+        let (manifest, paths) = local_aether();
+        let home = scratch_home(
+            "aether-oauth-select",
+            &[AETHER_VAULT_PATHS[1], ".codex/auth.json"],
+        );
+        let oauth = aether_oauth_ready(Some(&home));
+        let status = probe_with_oauth(&manifest, &paths, Some(&home), oauth);
+        assert!(status.installed && status.auth_ready && status.subscription_zero_token);
+        assert!(!manifest.subscription_zero_token);
+        let demo = probe(EngineRegistry::builtin().get("demo").unwrap(), &[], None);
+        let statuses = [demo, status];
+        assert_eq!(EngineProbe::auto_select(&statuses).unwrap().id, "aether");
+        let forced = probe_with_oauth(&manifest, &paths, None, true);
+        assert!(forced.auth_ready && forced.subscription_zero_token);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn api_key_only_aether_is_not_a_subscription_engine() {
+        let (manifest, paths) = local_aether();
+        let home = scratch_home("aether-api-key", &[AETHER_VAULT_PATHS[1]]);
+        let oauth = aether_oauth_ready(Some(&home));
+        assert!(!oauth);
+        let status = probe_with_oauth(&manifest, &paths, Some(&home), oauth);
+        assert!(status.installed && status.auth_ready);
+        assert!(!status.subscription_zero_token);
+        assert!(EngineProbe::auto_select(std::slice::from_ref(&status)).is_none());
+        let mut codex = EngineRegistry::builtin().get("codex").unwrap().clone();
+        codex.binary = manifest.binary.clone();
+        let codex_status = probe_with_oauth(&codex, &paths, Some(&home), true);
+        assert!(!codex_status.auth_ready);
+        let missing = probe_with_oauth(
+            EngineRegistry::builtin().get("aether").unwrap(),
+            &[],
+            None,
+            false,
+        );
+        assert!(!missing.subscription_zero_token);
+        let _ = fs::remove_dir_all(home);
     }
 }

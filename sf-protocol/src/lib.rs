@@ -408,7 +408,12 @@ pub struct ActionTelemetry {
 
 impl ActionTelemetry {
     pub const fn total_us(&self) -> u64 {
-        self.observe_us + self.diff_us + self.infer_us + self.safety_us + self.dispatch_us + self.settle_us
+        self.observe_us
+            + self.diff_us
+            + self.infer_us
+            + self.safety_us
+            + self.dispatch_us
+            + self.settle_us
     }
 }
 
@@ -436,6 +441,89 @@ pub struct EngineStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_path: Option<String>,
     pub priority: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StarfallRole {
+    ContextKeeper,
+    Executor,
+    VisionParser,
+    Assessor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleTier {
+    Fast,
+    Balanced,
+    Reasoning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleBinding {
+    pub role: StarfallRole,
+    pub engine_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_hint: Option<String>,
+    pub tier: RoleTier,
+    pub session_isolated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePlan {
+    pub single_oauth: bool,
+    pub ready_oauth_engines: Vec<String>,
+    pub context_keeper: RoleBinding,
+    pub executor: RoleBinding,
+    pub vision_parser: RoleBinding,
+    pub assessor: RoleBinding,
+}
+
+impl RolePlan {
+    pub fn for_role(&self, role: StarfallRole) -> &RoleBinding {
+        match role {
+            StarfallRole::ContextKeeper => &self.context_keeper,
+            StarfallRole::Executor => &self.executor,
+            StarfallRole::VisionParser => &self.vision_parser,
+            StarfallRole::Assessor => &self.assessor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepProfile {
+    #[default]
+    Gui,
+    Browser,
+    Shell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssessmentTier {
+    Deterministic,
+    ModelAssessor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssessmentVerdict {
+    pub passed: bool,
+    pub tier: AssessmentTier,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialReplanState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_prefix: Vec<String>,
+    pub failed_step_index: usize,
+    pub failure_reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,6 +608,10 @@ pub struct TaskRunRequest {
     pub stagnation_limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_run_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_profile: Option<StepProfile>,
 }
 
 const fn default_max_turns() -> u32 {
@@ -667,13 +759,24 @@ mod tests {
 
     #[test]
     fn adaptive_protocol_types_round_trip_and_preserve_legacy_requests() {
-        let legacy: TaskRunRequest =
-            serde_json::from_str(r#"{"task":"open app"}"#).unwrap();
+        let legacy: TaskRunRequest = serde_json::from_str(r#"{"task":"open app"}"#).unwrap();
         assert_eq!(legacy.max_turns, 8);
         assert!(legacy.max_turns_hard.is_none());
         assert!(legacy.max_context_tokens.is_none());
         assert!(legacy.stagnation_limit.is_none());
         assert!(legacy.resume_run_id.is_none());
+        assert!(legacy.computer_id.is_none());
+        assert!(legacy.step_profile.is_none());
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("computer_id"));
+        assert!(!legacy_json.contains("step_profile"));
+        let routed: TaskRunRequest = serde_json::from_str(
+            r#"{"task":"open app","computer_id":"mac-1","step_profile":"browser"}"#,
+        )
+        .unwrap();
+        assert_eq!(routed.computer_id.as_deref(), Some("mac-1"));
+        assert_eq!(routed.step_profile, Some(StepProfile::Browser));
+        assert_eq!(StepProfile::default(), StepProfile::Gui);
 
         let checkpoint = RunCheckpoint {
             run_id: "run_1".into(),
@@ -711,5 +814,60 @@ mod tests {
             let decoded: SessionEvent = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, ev);
         }
+    }
+
+    #[test]
+    fn next_wave_role_and_assessment_types_round_trip() {
+        let binding = |role, tier, isolated| RoleBinding {
+            role,
+            engine_id: "codex".into(),
+            model_hint: None,
+            effort_hint: Some("low".into()),
+            tier,
+            session_isolated: isolated,
+        };
+        let plan = RolePlan {
+            single_oauth: true,
+            ready_oauth_engines: vec!["codex".into()],
+            context_keeper: binding(StarfallRole::ContextKeeper, RoleTier::Reasoning, false),
+            executor: binding(StarfallRole::Executor, RoleTier::Balanced, false),
+            vision_parser: binding(StarfallRole::VisionParser, RoleTier::Fast, true),
+            assessor: binding(StarfallRole::Assessor, RoleTier::Fast, true),
+        };
+        let encoded = serde_json::to_string(&plan).unwrap();
+        assert!(encoded.contains(r#""role":"context_keeper""#));
+        assert!(encoded.contains(r#""tier":"reasoning""#));
+        assert!(!encoded.contains("model_hint"));
+        assert_eq!(serde_json::from_str::<RolePlan>(&encoded).unwrap(), plan);
+        for role in [
+            StarfallRole::ContextKeeper,
+            StarfallRole::Executor,
+            StarfallRole::VisionParser,
+            StarfallRole::Assessor,
+        ] {
+            assert_eq!(plan.for_role(role).role, role);
+        }
+
+        let verdict: AssessmentVerdict = serde_json::from_str(
+            r#"{"passed":true,"tier":"model_assessor","reason":"window title matched"}"#,
+        )
+        .unwrap();
+        assert_eq!(verdict.tier, AssessmentTier::ModelAssessor);
+        assert!(verdict.evidence.is_empty());
+        assert!(
+            !serde_json::to_string(&verdict)
+                .unwrap()
+                .contains("evidence")
+        );
+
+        let replan: PartialReplanState =
+            serde_json::from_str(r#"{"failed_step_index":2,"failure_reason":"missing button"}"#)
+                .unwrap();
+        assert!(replan.verified_prefix.is_empty());
+        assert_eq!(replan.failed_step_index, 2);
+        assert_eq!(
+            serde_json::to_string(&StepProfile::Shell).unwrap(),
+            r#""shell""#
+        );
     }
 }

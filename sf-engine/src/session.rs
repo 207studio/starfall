@@ -1198,6 +1198,11 @@ impl BuiltinDemo {
                 raw = after.trim_start();
             }
         }
+        if raw.starts_with("[Bot Context Handoff:")
+            && let Some((_, after)) = raw.split_once("\n[Continuation Request]\n")
+        {
+            raw = after.trim();
+        }
         let task = raw;
         if self.task != task {
             self.task = task.to_owned();

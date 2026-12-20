@@ -1,12 +1,18 @@
 pub mod change_gate;
+pub mod grounding;
 pub mod pipeline;
 pub mod ring;
 pub mod semantic;
 pub mod tile;
 
 pub use change_gate::{ChangeGate, DirtyRegion, PixelFormat};
+pub use grounding::{
+    DEFAULT_VISION_AX_THRESHOLD, GroundedTarget, VisionGroundingRequest, build_grounding_request,
+    needs_vision_grounding, parse_grounded_targets, render_grounded_ir,
+};
 pub use pipeline::{
-    FREEFALL_TOKENS_PER_TURN, PerceptionEngine, RawFrameInput, SKYDIVE_TOKENS_PER_SECOND,
+    FREEFALL_TOKENS_PER_TURN, MIN_AX_COVERAGE, PerceptionEngine, RawFrameInput,
+    SKYDIVE_TOKENS_PER_SECOND,
 };
 pub use ring::{AdaptiveCadence, BoundedFrameRing, FrameEntry};
 pub use semantic::{ax_coverage, diff_trees, normalize_and_hash, render_delta, render_ir};

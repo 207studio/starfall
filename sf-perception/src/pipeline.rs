@@ -5,7 +5,7 @@ use sf_protocol::{PerceptionPacket, PerceptionTier, UiDelta, UiTreeSnapshot};
 
 pub const SKYDIVE_TOKENS_PER_SECOND: usize = 1200;
 pub const FREEFALL_TOKENS_PER_TURN: usize = 1400;
-const MIN_AX_COVERAGE: f32 = 0.35;
+pub const MIN_AX_COVERAGE: f32 = 0.35;
 const KEYFRAME_THRESHOLD: f32 = 0.45;
 const MAX_EDGE: u32 = 1280;
 const JPEG_QUALITY: u8 = 80;

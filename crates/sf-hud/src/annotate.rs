@@ -18,7 +18,7 @@ pub const CARD_ROW_GAP_PX: f32 = 6.0;
 pub const CARD_VISIBLE_ROWS: usize = 6;
 pub const CARD_SUMMARY_HEIGHT_PX: f32 = 36.0;
 pub const CARD_FOOTER_HEIGHT_PX: f32 = 36.0;
-pub const FOLDED_PILL_WIDTH_PX: f32 = 228.0;
+pub const FOLDED_PILL_WIDTH_PX: f32 = 244.0;
 pub const FOLDED_PILL_HEIGHT_PX: f32 = 48.0;
 const COVERAGE_TIE_AREA_PX: f32 = 0.5;
 

@@ -343,6 +343,14 @@ fn floating_bar_expands_bubbles_and_annotates_the_whole_display(platform: &Headl
     harness.settle();
     assert_eq!(harness.hud.get_display_width(), DISPLAY.w as f32);
     assert_eq!(harness.hud.get_display_height(), DISPLAY.h as f32);
+    let stage_map = harness.alpha_map();
+    for (ex, ey) in [(2, DISPLAY.h / 2), (DISPLAY.w / 2, 2)] {
+        let p = stage_map.pixels[(ey * stage_map.width + ex) as usize];
+        assert!(
+            !(p.red > 200 && p.green > 160 && p.blue < 130),
+            "annotation stage edge ({ex},{ey}) must not draw a yellow border: {p:?}"
+        );
+    }
 
     harness.click((3.0, 3.0));
     harness.drag((600.0, 300.0), (900.0, 500.0));
@@ -358,10 +366,47 @@ fn floating_bar_expands_bubbles_and_annotates_the_whole_display(platform: &Headl
 
     harness.key(slint::platform::Key::Escape);
     assert!(harness.hud.get_annotate_confirm_close());
-    harness.key(slint::platform::Key::Escape);
+    harness.settle();
+    let confirm_map = harness.alpha_map();
+    let card_right = (DISPLAY.w - 16 - 12) as f32;
+    let button_top = DISPLAY.h - 16 - 12 - 6 - 32;
+    let button_y = (button_top + 16) as f32;
+    let mut discard_min_x = u32::MAX;
+    let mut discard_max_x = 0u32;
+    let mut discard_pixels = 0usize;
+    for y in button_top..(button_top + 32) {
+        for x in (DISPLAY.w - 320)..DISPLAY.w {
+            let p = confirm_map.pixels[(y * confirm_map.width + x) as usize];
+            if p.red > p.green + 8 && p.red > p.blue + 12 {
+                discard_min_x = discard_min_x.min(x);
+                discard_max_x = discard_max_x.max(x);
+                discard_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        discard_pixels >= 80 && discard_max_x > discard_min_x + 40,
+        "discard button must render visibly: {discard_pixels} px in {discard_min_x}..{discard_max_x}"
+    );
+    let discard_x = (discard_min_x + discard_max_x) as f32 / 2.0;
+
+    harness.click((card_right - 24.0, button_y));
     assert!(!harness.hud.get_annotate_confirm_close());
     assert!(harness.hud.get_annotate_open());
 
+    harness.key(slint::platform::Key::Escape);
+    assert!(harness.hud.get_annotate_confirm_close());
+    harness.settle();
+    harness.click((discard_x, button_y));
+    assert!(!harness.hud.get_annotate_open());
+
+    harness.hud.invoke_open_annotate();
+    assert!(harness.hud.get_annotate_open());
+    harness.fit(DISPLAY.w, DISPLAY.h);
+    harness.settle();
+    harness.click((400.0, 300.0));
+    harness.hud.invoke_annotate_toggle_fold();
+    assert!(harness.hud.get_annotate_folded());
     harness.hud.invoke_annotate_send();
     assert!(!harness.hud.get_annotate_open());
     assert!(harness.hud.get_is_running());

@@ -267,7 +267,7 @@ pub fn parse_line(line: &str) -> Option<ActionCommand> {
             }
             FocusTarget { target }
         }
-        "type_at" => {
+        "type_at" | "paste_at" => {
             let (target, after) = take_quoted(rest)?;
             if target.trim().is_empty() || !after.starts_with(char::is_whitespace) {
                 return None;
@@ -276,19 +276,29 @@ pub fn parse_line(line: &str) -> Option<ActionCommand> {
             if !tail.is_empty() {
                 return None;
             }
-            TypeTarget { target, text }
+            if verb == "paste_at" {
+                PasteTarget { target, text }
+            } else {
+                TypeTarget { target, text }
+            }
         }
-        "type" if rest.starts_with('@') => {
+        "type" | "paste" if rest.starts_with('@') => {
             let (id, text) = rest.split_once(char::is_whitespace)?;
+            let text = quoted(text.trim())?;
+            let paste = verb == "paste";
             if valid_ref(id) {
-                TypeRef {
-                    target_ref: id.into(),
-                    text: quoted(text.trim())?,
+                let target_ref = id.into();
+                if paste {
+                    PasteRef { target_ref, text }
+                } else {
+                    TypeRef { target_ref, text }
                 }
             } else if valid_mark_ref(id) {
-                TypeTarget {
-                    target: id.into(),
-                    text: quoted(text.trim())?,
+                let target = id.into();
+                if paste {
+                    PasteTarget { target, text }
+                } else {
+                    TypeTarget { target, text }
                 }
             } else {
                 return None;
@@ -297,6 +307,16 @@ pub fn parse_line(line: &str) -> Option<ActionCommand> {
         "type" => Type {
             text: quoted(rest)?,
         },
+        "paste" => Paste {
+            text: quoted(rest)?,
+        },
+        "ask_user" => {
+            let prompt = quoted(rest)?;
+            if prompt.trim().is_empty() {
+                return None;
+            }
+            AskUser { prompt }
+        }
         "say" => Say {
             text: quoted(rest)?,
         },
@@ -666,6 +686,46 @@ mod tests {
             "type_at \"Search\"\"x\"",
             "type_at \"Search\"",
             "type_at \"Search\" \"x\" extra",
+        ] {
+            assert_eq!(parse_line(malformed), None, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn paste_grammar_mirrors_type_and_ask_user_needs_a_reason() {
+        for (typed, pasted) in [
+            ("type \"a\\nb 한글\"", "paste \"a\\nb 한글\""),
+            ("type @e3 “안녕”", "paste @e3 “안녕”"),
+            ("type @m2 \"x\"", "paste @m2 \"x\""),
+            ("type_at \"Label\" \"text\"", "paste_at \"Label\" \"text\""),
+        ] {
+            let typed = parse_line(typed).unwrap();
+            let pasted = parse_line(pasted).unwrap();
+            let expected = match typed {
+                Type { text } => Paste { text },
+                TypeRef { target_ref, text } => PasteRef { target_ref, text },
+                TypeTarget { target, text } => PasteTarget { target, text },
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(pasted, expected);
+        }
+        assert_eq!(
+            parse_line("- ask_user \"Gmail 로그인을 끝내 주세요\""),
+            Some(AskUser {
+                prompt: "Gmail 로그인을 끝내 주세요".into()
+            })
+        );
+        for malformed in [
+            "paste",
+            "paste bare",
+            "paste @e \"x\"",
+            "paste @x1 \"x\"",
+            "paste_at \"\" \"x\"",
+            "paste_at \"Search\"",
+            "paste_at Search \"x\"",
+            "ask_user",
+            "ask_user \"  \"",
+            "ask_user help me",
         ] {
             assert_eq!(parse_line(malformed), None, "{malformed}");
         }

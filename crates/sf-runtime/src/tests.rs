@@ -4312,5 +4312,150 @@ respond 'done \"all turns completed\"'"#,
             assert_eq!(cli.counts()?, (1, 4));
             Ok(())
         }
+
+        #[test]
+        fn confirmation_rebind_tolerates_unrelated_dom_drift_and_blocks_target_swap() {
+            use crate::brain::rebind_confirmed_target;
+
+            let display = DisplayInfo {
+                id: 1,
+                width_px: 1920,
+                height_px: 1080,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                scale_factor: 1.0,
+                origin_x: 0,
+                origin_y: 0,
+            };
+            let delete_btn = UiNode {
+                ref_id: "@e155".into(),
+                role: UiRole::Button,
+                name: "Delete".into(),
+                bounds: Rect::new(980, 560, 256, 44),
+                enabled: true,
+                focused: false,
+                secure: false,
+                value: None,
+                actions: vec!["AXPress".into()],
+                children_count: 0,
+            };
+            let before = UiTreeSnapshot {
+                app_name: "ego lite".into(),
+                app_pid: 42,
+                window_title: "207 Studio (@207_studio) / X".into(),
+                display: display.clone(),
+                nodes: vec![
+                    UiNode {
+                        ref_id: "@e1".into(),
+                        role: UiRole::StaticText,
+                        name: "12m".into(),
+                        bounds: Rect::new(800, 140, 30, 16),
+                        enabled: true,
+                        focused: false,
+                        secure: false,
+                        value: None,
+                        actions: Vec::new(),
+                        children_count: 0,
+                    },
+                    delete_btn.clone(),
+                ],
+                epoch: 1,
+                seq: 1,
+                hash: "before-hash".into(),
+                timestamp_ms: 1,
+            };
+
+            let mut shifted_btn = delete_btn.clone();
+            shifted_btn.ref_id = "@e156".into();
+            let after_drift = UiTreeSnapshot {
+                app_name: "ego lite".into(),
+                app_pid: 42,
+                window_title: "(1) 207 Studio (@207_studio) / X".into(),
+                display: display.clone(),
+                nodes: vec![
+                    UiNode {
+                        ref_id: "@e1".into(),
+                        role: UiRole::StaticText,
+                        name: "13m".into(),
+                        bounds: Rect::new(800, 140, 30, 16),
+                        enabled: true,
+                        focused: false,
+                        secure: false,
+                        value: None,
+                        actions: Vec::new(),
+                        children_count: 0,
+                    },
+                    shifted_btn,
+                ],
+                epoch: 1,
+                seq: 2,
+                hash: "after-hash".into(),
+                timestamp_ms: 2,
+            };
+
+            let click_ref = ActionCommand::ClickRef {
+                target_ref: "@e155".into(),
+                button: MouseButton::Left,
+                count: 1,
+            };
+            assert_eq!(
+                rebind_confirmed_target(&before, &after_drift, &click_ref),
+                Ok(ActionCommand::ClickRef {
+                    target_ref: "@e156".into(),
+                    button: MouseButton::Left,
+                    count: 1,
+                })
+            );
+
+            let mut flipped_btn = delete_btn.clone();
+            flipped_btn.ref_id = "@e624".into();
+            flipped_btn.bounds = Rect::new(1071, 316, 278, 40);
+            let after_popup_flip = UiTreeSnapshot {
+                nodes: vec![flipped_btn],
+                ..after_drift.clone()
+            };
+            assert_eq!(
+                rebind_confirmed_target(&before, &after_popup_flip, &click_ref),
+                Ok(ActionCommand::ClickRef {
+                    target_ref: "@e624".into(),
+                    button: MouseButton::Left,
+                    count: 1,
+                })
+            );
+
+            let click_xy = ActionCommand::Click {
+                x: 1020,
+                y: 580,
+                button: MouseButton::Left,
+                count: 1,
+            };
+            assert_eq!(
+                rebind_confirmed_target(&before, &after_drift, &click_xy),
+                Ok(click_xy.clone())
+            );
+
+            let mut swapped_btn = delete_btn.clone();
+            swapped_btn.name = "Purchase $999".into();
+            let after_swap = UiTreeSnapshot {
+                nodes: vec![swapped_btn],
+                ..after_drift.clone()
+            };
+            assert!(rebind_confirmed_target(&before, &after_swap, &click_ref).is_err());
+            assert!(rebind_confirmed_target(&before, &after_swap, &click_xy).is_err());
+
+            let after_pid_change = UiTreeSnapshot {
+                app_pid: 99,
+                ..after_drift
+            };
+            assert!(rebind_confirmed_target(&before, &after_pid_change, &click_ref).is_err());
+
+            let shell = ActionCommand::Shell {
+                command: "git status".into(),
+            };
+            assert_eq!(
+                rebind_confirmed_target(&before, &after_pid_change, &shell),
+                Ok(shell)
+            );
+        }
     }
 }

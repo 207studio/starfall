@@ -951,6 +951,149 @@ fn action_is_click(cmd: &ActionCommand) -> bool {
     )
 }
 
+fn near_rect(a: Rect, b: Rect, tol: i32) -> bool {
+    (a.x - b.x).abs() <= tol
+        && (a.y - b.y).abs() <= tol
+        && a.w.abs_diff(b.w) <= tol as u32
+        && a.h.abs_diff(b.h) <= tol as u32
+}
+
+fn same_confirmed_identity(live: &UiNode, expected: &UiNode) -> bool {
+    live.enabled
+        && live.secure == expected.secure
+        && live.role == expected.role
+        && live.name == expected.name
+}
+
+fn same_confirmed_node(live: &UiNode, expected: &UiNode) -> bool {
+    same_confirmed_identity(live, expected) && near_rect(live.bounds, expected.bounds, 24)
+}
+
+fn rebind_command_ref(cmd: &ActionCommand, new_ref: String) -> ActionCommand {
+    match cmd {
+        ActionCommand::ClickRef { button, count, .. } => ActionCommand::ClickRef {
+            target_ref: new_ref,
+            button: *button,
+            count: *count,
+        },
+        ActionCommand::TypeRef { text, .. } => ActionCommand::TypeRef {
+            target_ref: new_ref,
+            text: text.clone(),
+        },
+        ActionCommand::FocusRef { .. } => ActionCommand::FocusRef {
+            target_ref: new_ref,
+        },
+        other => other.clone(),
+    }
+}
+
+fn strip_unread_prefix(title: &str) -> &str {
+    let trimmed = title.trim();
+    if let Some(rest) = trimmed.strip_prefix('(')
+        && let Some((digits, tail)) = rest.split_once(')')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit() || b == b'+')
+    {
+        return tail.trim_start();
+    }
+    trimmed
+}
+
+fn point_in_rect(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x.abs_diff(r.x) < r.w && y.abs_diff(r.y) < r.h
+}
+
+fn deepest_enabled_node_at(tree: &UiTreeSnapshot, x: i32, y: i32) -> Option<&UiNode> {
+    tree.nodes
+        .iter()
+        .filter(|n| n.enabled && n.bounds.area() > 0 && point_in_rect(n.bounds, x, y))
+        .min_by_key(|n| n.bounds.area())
+}
+
+pub(crate) fn rebind_confirmed_target(
+    before: &UiTreeSnapshot,
+    after: &UiTreeSnapshot,
+    cmd: &ActionCommand,
+) -> std::result::Result<ActionCommand, String> {
+    if matches!(cmd, ActionCommand::Shell { .. }) {
+        return Ok(cmd.clone());
+    }
+    if after.app_pid != before.app_pid {
+        return Err(format!(
+            "app pid changed ({} -> {})",
+            before.app_pid, after.app_pid
+        ));
+    }
+    if after.hash == before.hash {
+        return Ok(cmd.clone());
+    }
+    if let Some(ref_id) = cmd.target_ref() {
+        let Some(expected) = before.nodes.iter().find(|n| n.ref_id == ref_id) else {
+            return Err(format!("missing confirmed ref {ref_id} in prior snapshot"));
+        };
+        if let Some(live) = after.nodes.iter().find(|n| n.ref_id == ref_id)
+            && same_confirmed_node(live, expected)
+        {
+            return Ok(cmd.clone());
+        }
+        let near: Vec<&UiNode> = after
+            .nodes
+            .iter()
+            .filter(|live| same_confirmed_node(live, expected))
+            .collect();
+        if near.len() == 1 {
+            return Ok(rebind_command_ref(cmd, near[0].ref_id.clone()));
+        }
+        if !expected.name.trim().is_empty() {
+            let unique_named: Vec<&UiNode> = after
+                .nodes
+                .iter()
+                .filter(|live| same_confirmed_identity(live, expected))
+                .collect();
+            if unique_named.len() == 1 {
+                return Ok(rebind_command_ref(cmd, unique_named[0].ref_id.clone()));
+            }
+            return Err(format!(
+                "ref {ref_id} ({:?} {:?}) matched {} near / {} named nodes after confirmation",
+                expected.role,
+                expected.name,
+                near.len(),
+                unique_named.len()
+            ));
+        }
+        return Err(format!(
+            "ref {ref_id} ({:?}) matched {} near nodes after confirmation",
+            expected.role,
+            near.len()
+        ));
+    }
+    if strip_unread_prefix(&after.window_title) != strip_unread_prefix(&before.window_title) {
+        return Err(format!(
+            "window title changed ({:?} -> {:?})",
+            before.window_title, after.window_title
+        ));
+    }
+    let coord = match cmd {
+        ActionCommand::Click { x, y, .. } | ActionCommand::DoubleClick { x, y } => Some((*x, *y)),
+        ActionCommand::Drag { x1, y1, .. } => Some((*x1, *y1)),
+        _ => None,
+    };
+    if let Some((x, y)) = coord
+        && let Some(prev) = deepest_enabled_node_at(before, x, y)
+    {
+        let Some(next) = deepest_enabled_node_at(after, x, y) else {
+            return Err(format!("node at ({x},{y}) vanished after confirmation"));
+        };
+        if next.role != prev.role || next.name != prev.name || next.secure != prev.secure {
+            return Err(format!(
+                "node at ({x},{y}) changed ({:?} {:?} -> {:?} {:?})",
+                prev.role, prev.name, next.role, next.name
+            ));
+        }
+    }
+    Ok(cmd.clone())
+}
+
 fn portable_target_label(
     target_ref: &str,
     tree: &UiTreeSnapshot,
@@ -3198,6 +3341,7 @@ impl StarfallBrain {
                             }
                         }
 
+                        let mut confirmed_tree: Option<UiTreeSnapshot> = None;
                         if resolve_failure.is_none()
                             && verdict.action == SafetyAction::Confirm
                             && req.mode != InputMode::DryRun
@@ -3248,10 +3392,15 @@ impl StarfallBrain {
                             let current = normalize_and_hash(
                                 self.backend.capture_tree(active_target.as_deref(), 1500)?,
                             );
-                            ensure!(
-                                current.hash == tree.hash,
-                                "Target changed during confirmation"
-                            );
+                            let rebound =
+                                match rebind_confirmed_target(&tree, &current, &resolved_cmd) {
+                                    Ok(cmd) => cmd,
+                                    Err(reason) => {
+                                        bail!("Target changed during confirmation ({reason})")
+                                    }
+                                };
+                            resolved_cmd = rebound;
+                            confirmed_tree = Some(current);
                         }
 
                         if let ActionCommand::Done { summary } = &cmd {
@@ -3308,6 +3457,7 @@ impl StarfallBrain {
                             }
                         }
 
+                        let exec_tree = confirmed_tree.as_ref().unwrap_or(&tree);
                         if resolve_failure.is_none()
                             && !matches!(
                                 cmd,
@@ -3316,13 +3466,13 @@ impl StarfallBrain {
                                     | ActionCommand::Note { .. }
                             )
                         {
-                            let tgt = action_target_rect(&resolved_cmd, &tree);
+                            let tgt = action_target_rect(&resolved_cmd, exec_tree);
                             let cursor =
                                 action_cursor_point(&resolved_cmd, tgt, window_rect).or(last_cursor);
                             last_cursor = cursor;
                             self.overlay_show(
                                 run,
-                                &tree,
+                                exec_tree,
                                 window_rect,
                                 tgt,
                                 cursor,
@@ -3414,7 +3564,7 @@ impl StarfallBrain {
                                 };
                                 let click_out = dispatch_action(
                                     &click_cmd,
-                                    Some((turn, attempt, &tree)),
+                                    Some((turn, attempt, exec_tree)),
                                     active_target.as_deref(),
                                 );
                                 if !click_out.ok {
@@ -3430,7 +3580,7 @@ impl StarfallBrain {
                                 };
                                 dispatch_action(
                                     send,
-                                    Some((turn, attempt, &tree)),
+                                    Some((turn, attempt, exec_tree)),
                                     active_target.as_deref(),
                                 )
                             }

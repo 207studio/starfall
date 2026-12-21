@@ -1,5 +1,7 @@
 use anyhow::Result;
 use sf_hud::annotate::format_annotation_prompt;
+use sf_hud::bubbles::{PinRequest, pin_request};
+use sf_hud::native;
 use sf_hud::state::{
     HudAction, HudChatMessage, HudConfirmation, HudController, HudFrame, HudLaunchConfig,
     HudMemoItem, HudMemoKind, HudRunPhase, HudState, HudUpdate,
@@ -7,7 +9,7 @@ use sf_hud::state::{
 use sf_hud::{HudEventSender, create_hud_window};
 use sf_os::{OsBackend, RawFrame};
 use sf_overlay::{OverlayHandle, OverlayPhase};
-use sf_protocol::{InputMode, Point, Rect, RunState, SessionEvent, StepProfile};
+use sf_protocol::{DisplayInfo, InputMode, Point, Rect, RunState, SessionEvent, StepProfile};
 use sf_runtime::server::RunInput;
 use sf_runtime::{
     BrainConfig, LocalShellExecutor, MemoEntry, MemoKind, MemoStore, Principal, RuntimeState,
@@ -15,6 +17,10 @@ use sf_runtime::{
 };
 use slint::ComponentHandle;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const FROZEN_FRAME_MAX_EDGE: u32 = 8192;
+const VEIL_BEFORE_CAPTURE: Duration = Duration::from_millis(120);
 
 fn local_principal() -> Principal {
     Principal {
@@ -59,40 +65,39 @@ fn to_runtime_memo_kind(kind: HudMemoKind) -> (MemoKind, bool) {
     }
 }
 
-fn primary_display_rect(backend: &dyn OsBackend) -> Rect {
-    backend
-        .displays()
-        .ok()
-        .and_then(|list| list.into_iter().next())
-        .map(|d| {
-            Rect::new(
-                d.origin_x,
-                d.origin_y,
-                d.width_pt.round().max(1.0) as u32,
-                d.height_pt.round().max(1.0) as u32,
-            )
-        })
-        .unwrap_or_else(|| Rect::new(0, 0, 1920, 1080))
+fn display_rect(display: &DisplayInfo) -> Rect {
+    Rect::new(
+        display.origin_x,
+        display.origin_y,
+        display.width_pt.round().max(1.0) as u32,
+        display.height_pt.round().max(1.0) as u32,
+    )
+}
+
+fn capture_display(backend: &dyn OsBackend, target: Rect) -> Result<HudFrame> {
+    let display_id = backend
+        .displays()?
+        .iter()
+        .find(|display| display_rect(display) == target)
+        .map(|display| display.id);
+    let raw = backend.capture_screen(display_id, &[])?;
+    Ok(bgra_frame_to_hud_frame(&raw, FROZEN_FRAME_MAX_EDGE))
+}
+
+fn live_backdrop_notice(err: &anyhow::Error) -> String {
+    if err.to_string().contains("permission") {
+        "화면 기록 권한이 없어 실시간 화면 위에서 주석을 열었어요. 시스템 설정 › 개인정보 보호 및 보안 › 화면 기록에서 Starfall을 켜면 화면이 고정돼요.".to_string()
+    } else {
+        format!("화면을 고정하지 못해 실시간 화면 위에서 주석을 열었어요: {err}")
+    }
 }
 
 fn bgra_frame_to_hud_frame(frame: &RawFrame, max_edge: u32) -> HudFrame {
-    let d = &frame.display;
-    let display = Rect::new(
-        d.origin_x,
-        d.origin_y,
-        d.width_pt.round().max(1.0) as u32,
-        d.height_pt.round().max(1.0) as u32,
-    );
+    let display = display_rect(&frame.display);
     let src_w = frame.width as usize;
     let src_h = frame.height as usize;
     if src_w == 0 || src_h == 0 || frame.bytes_per_row < src_w * 4 {
-        return HudFrame {
-            width: 0,
-            height: 0,
-            rgba: Vec::new(),
-            display,
-            pointer_x_norm: 0.25,
-        };
+        return HudFrame::live_backdrop(display);
     }
     let scale = (frame.width.max(frame.height) as f64 / f64::from(max_edge.max(1))).max(1.0);
     let dst_w = ((src_w as f64) / scale).round().max(1.0) as usize;
@@ -128,7 +133,6 @@ struct LiveHudController {
     runtime_state: Arc<RuntimeState>,
     memo: MemoStore,
     overlay: OverlayHandle,
-    display_rect: Rect,
     sender: Arc<Mutex<Option<HudEventSender>>>,
     active_run_id: Arc<Mutex<Option<String>>>,
 }
@@ -139,7 +143,16 @@ impl LiveHudController {
             .enable_all()
             .build()?;
         let backend = sf_os::default_backend();
-        let display_rect = primary_display_rect(backend.as_ref());
+        let displays: Vec<Rect> = backend
+            .displays()
+            .unwrap_or_default()
+            .iter()
+            .map(display_rect)
+            .collect();
+        let display_bounds = displays
+            .first()
+            .copied()
+            .unwrap_or_else(|| Rect::new(0, 0, 1920, 1080));
         let memo = match MemoStore::default_path() {
             Some(path) => MemoStore::with_path(path),
             None => MemoStore::new(),
@@ -161,7 +174,8 @@ impl LiveHudController {
         let runtime_state = Arc::new(RuntimeState::new(Arc::new(brain)));
         let initial_memos: Vec<HudMemoItem> = memo.list().into_iter().map(to_hud_memo).collect();
         let config = HudLaunchConfig {
-            display_bounds: display_rect,
+            display_bounds,
+            displays,
             initial_memos,
             initial_messages: vec![HudChatMessage::assistant(
                 "Starfall 준비 완료 — GUI·CLI·메모·주석까지 한 번에 시켜보세요.",
@@ -174,7 +188,6 @@ impl LiveHudController {
             runtime_state,
             memo,
             overlay,
-            display_rect,
             sender: Arc::new(Mutex::new(None)),
             active_run_id: Arc::new(Mutex::new(None)),
         });
@@ -278,6 +291,11 @@ impl LiveHudController {
         });
     }
 
+    fn reload_memos(&self, state: &mut HudState) {
+        state.memos = self.memo.list().into_iter().map(to_hud_memo).collect();
+        state.close_stack_if_empty();
+    }
+
     fn resolve_fast_engine(&self, fast: bool) -> (Option<String>, Option<String>) {
         if !fast {
             return (None, None);
@@ -358,7 +376,7 @@ impl HudController for LiveHudController {
                 }
                 self.memo
                     .add(MemoKind::Steer, &text, false, Some("Starfall HUD"));
-                state.memos = self.memo.list().into_iter().map(to_hud_memo).collect();
+                self.reload_memos(state);
             }
             HudAction::Stop => {
                 state.apply_local_action(&HudAction::Stop);
@@ -378,27 +396,64 @@ impl HudController for LiveHudController {
                 let _ = self
                     .memo
                     .add(memo_kind, &text, pinned, Some("Starfall HUD"));
-                state.memos = self.memo.list().into_iter().map(to_hud_memo).collect();
+                self.reload_memos(state);
             }
-            HudAction::TogglePinMemo { id } => {
-                let _ = self.memo.toggle_pin(&id);
-                state.memos = self.memo.list().into_iter().map(to_hud_memo).collect();
+            HudAction::ToggleBubbles
+            | HudAction::DismissAllBubbles
+            | HudAction::ToggleTheme => state.apply_local_action(&action),
+            HudAction::DismissBubble { id } => {
+                if let Some(PinRequest::Unpin { memo_id, .. }) = pin_request(state, &id) {
+                    self.memo.toggle_pin(&memo_id);
+                    self.reload_memos(state);
+                } else {
+                    state.apply_local_action(&HudAction::DismissBubble { id });
+                }
             }
-            HudAction::DeleteMemo { id } => {
-                let _ = self.memo.delete(&id);
-                state.memos = self.memo.list().into_iter().map(to_hud_memo).collect();
-            }
+            HudAction::TogglePinBubble { id } => match pin_request(state, &id) {
+                Some(PinRequest::Create { message_id, text }) => {
+                    let saved = self
+                        .memo
+                        .add(MemoKind::Note, &text, true, Some("Starfall HUD"));
+                    if saved.is_some() {
+                        state.messages.retain(|message| message.id != message_id);
+                        self.reload_memos(state);
+                    }
+                }
+                Some(PinRequest::Repin {
+                    message_id,
+                    memo_id,
+                }) => {
+                    self.memo.toggle_pin(&memo_id);
+                    state.messages.retain(|message| message.id != message_id);
+                    self.reload_memos(state);
+                }
+                Some(PinRequest::Unpin { memo_id, text }) => {
+                    self.memo.toggle_pin(&memo_id);
+                    state
+                        .messages
+                        .push(HudChatMessage::assistant(text).with_memo_id(memo_id));
+                    self.reload_memos(state);
+                }
+                None => {}
+            },
             HudAction::OpenAnnotate => {
                 state.apply_local_action(&HudAction::OpenAnnotate);
                 let backend = Arc::clone(&self.backend);
                 let sender = self.sender.lock().unwrap().clone();
+                let target = state.display_bounds;
                 std::thread::spawn(move || {
-                    if let Ok(raw) = backend.capture_screen(None, &[]) {
-                        let hud_frame = bgra_frame_to_hud_frame(&raw, 1600);
-                        if let Some(tx) = sender {
-                            let _ = tx.send(HudUpdate::EnterAnnotate(hud_frame));
-                        }
-                    }
+                    std::thread::sleep(VEIL_BEFORE_CAPTURE);
+                    let captured = capture_display(backend.as_ref(), target);
+                    let Some(tx) = sender else {
+                        return;
+                    };
+                    let frame = captured.unwrap_or_else(|err| {
+                        let _ = tx.send(HudUpdate::PushMessage(HudChatMessage::assistant(
+                            live_backdrop_notice(&err),
+                        )));
+                        HudFrame::live_backdrop(target)
+                    });
+                    let _ = tx.send(HudUpdate::EnterAnnotate(frame));
                 });
             }
             HudAction::SendAnnotation { marks, note } => {
@@ -408,7 +463,7 @@ impl HudController for LiveHudController {
                 state.apply_local_action(&HudAction::SendAnnotation { marks, note });
                 self.memo
                     .add(MemoKind::Annotation, &prompt, false, Some("Annotation"));
-                state.memos = self.memo.list().into_iter().map(to_hud_memo).collect();
+                self.reload_memos(state);
                 if was_running {
                     if let Some(id) = self.active_run_id.lock().unwrap().clone() {
                         self.runtime_state.steer(&id, &prompt);
@@ -421,11 +476,11 @@ impl HudController for LiveHudController {
                 if !state.phase.is_active() {
                     if let Some(gaze_pt) = target {
                         let bot_pt = Point {
-                            x: (gaze_pt.x - 160).max(self.display_rect.x + 60),
-                            y: (gaze_pt.y - 70).max(self.display_rect.y + 60),
+                            x: (gaze_pt.x - 160).max(state.display_bounds.x + 60),
+                            y: (gaze_pt.y - 70).max(state.display_bounds.y + 60),
                         };
                         self.overlay.show_bot(
-                            self.display_rect,
+                            state.display_bounds,
                             None,
                             None,
                             Some(bot_pt),
@@ -439,9 +494,6 @@ impl HudController for LiveHudController {
                         self.overlay.hide();
                     }
                 }
-            }
-            HudAction::ToggleTheme => {
-                state.apply_local_action(&HudAction::ToggleTheme);
             }
         }
     }
@@ -480,6 +532,7 @@ fn ensure_desktop_path() {}
 
 fn main() -> Result<()> {
     ensure_desktop_path();
+    native::install_backend()?;
     let (controller, config) = LiveHudController::new()?;
     let (window, sender) = create_hud_window(config, controller.clone())?;
     controller.attach_sender(sender);

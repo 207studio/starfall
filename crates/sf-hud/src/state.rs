@@ -1,13 +1,11 @@
 use crate::annotate::{AnnotationMark, AnnotationSession, format_annotation_prompt};
+use crate::bubbles::{PinRequest, pin_request, project_bubbles};
 use serde::{Deserialize, Serialize};
 use sf_protocol::{Point, Rect, RunState};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const DOCK_WIDTH_PX: f32 = 420.0;
-pub const MEMO_DRAWER_WIDTH_PX: f32 = 320.0;
-pub const DOCK_WITH_MEMO_WIDTH_PX: f32 = DOCK_WIDTH_PX + MEMO_DRAWER_WIDTH_PX;
-pub const ANNOTATE_STAGE_DEFAULT_WIDTH_PX: f32 = 1180.0;
 pub const ESC_DOUBLE_TAP_WINDOW_MS: i64 = 600;
+pub const MAX_RETAINED_MESSAGES: usize = 200;
 
 static NEXT_LOCAL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -82,14 +80,8 @@ pub enum HudChatRole {
 }
 
 impl HudChatRole {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Assistant => "assistant",
-            Self::Step => "step",
-            Self::Steer => "steer",
-            Self::System => "system",
-        }
+    pub const fn is_agent(self) -> bool {
+        matches!(self, Self::Assistant | Self::Step | Self::System)
     }
 }
 
@@ -102,6 +94,7 @@ pub struct HudChatMessage {
     pub status: String,
     pub ok: bool,
     pub failed: bool,
+    pub memo_id: Option<String>,
 }
 
 impl HudChatMessage {
@@ -114,6 +107,7 @@ impl HudChatMessage {
             status: String::new(),
             ok: false,
             failed: false,
+            memo_id: None,
         }
     }
 
@@ -126,6 +120,7 @@ impl HudChatMessage {
             status: String::new(),
             ok: false,
             failed: false,
+            memo_id: None,
         }
     }
 
@@ -138,6 +133,7 @@ impl HudChatMessage {
             status: String::new(),
             ok: false,
             failed: false,
+            memo_id: None,
         }
     }
 
@@ -156,7 +152,13 @@ impl HudChatMessage {
             status: status.into(),
             ok,
             failed,
+            memo_id: None,
         }
+    }
+
+    pub fn with_memo_id(mut self, memo_id: impl Into<String>) -> Self {
+        self.memo_id = Some(memo_id.into());
+        self
     }
 }
 
@@ -179,16 +181,6 @@ impl HudMemoKind {
             Self::Annotation => "주석",
             Self::Steer => "스티어",
             Self::Note => "메모",
-        }
-    }
-
-    pub fn parse_kind(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "pinned" | "고정" => Self::Pinned,
-            "discovery" | "발견" => Self::Discovery,
-            "annotation" | "주석" => Self::Annotation,
-            "steer" | "스티어" => Self::Steer,
-            _ => Self::Note,
         }
     }
 }
@@ -241,12 +233,14 @@ pub enum HudAction {
         text: String,
         kind: HudMemoKind,
     },
-    TogglePinMemo {
+    ToggleBubbles,
+    TogglePinBubble {
         id: String,
     },
-    DeleteMemo {
+    DismissBubble {
         id: String,
     },
+    DismissAllBubbles,
     OpenAnnotate,
     SendAnnotation {
         marks: Vec<AnnotationMark>,
@@ -263,6 +257,7 @@ pub enum HudAction {
 pub enum HudSurfaceMode {
     #[default]
     Dock,
+    Capturing,
     Annotate,
 }
 
@@ -273,6 +268,18 @@ pub struct HudFrame {
     pub rgba: Vec<u8>,
     pub display: Rect,
     pub pointer_x_norm: f32,
+}
+
+impl HudFrame {
+    pub fn live_backdrop(display: Rect) -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+            display,
+            pointer_x_norm: 0.25,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,6 +300,7 @@ pub struct HudLaunchConfig {
     pub title: String,
     pub dark: bool,
     pub display_bounds: Rect,
+    pub displays: Vec<Rect>,
     pub initial_memos: Vec<HudMemoItem>,
     pub initial_messages: Vec<HudChatMessage>,
 }
@@ -303,6 +311,7 @@ impl Default for HudLaunchConfig {
             title: "Starfall HUD".to_string(),
             dark: true,
             display_bounds: Rect::new(0, 0, 1920, 1080),
+            displays: Vec::new(),
             initial_memos: Vec::new(),
             initial_messages: Vec::new(),
         }
@@ -314,13 +323,17 @@ pub struct HudState {
     pub dark: bool,
     pub phase: HudRunPhase,
     pub fast_mode: bool,
-    pub memo_drawer_open: bool,
+    pub bubbles_open: bool,
+    pub bubbles_unread: bool,
     pub surface: HudSurfaceMode,
     pub messages: Vec<HudChatMessage>,
     pub memos: Vec<HudMemoItem>,
     pub confirmation: Option<HudConfirmation>,
     pub annotation: AnnotationSession,
     pub display_bounds: Rect,
+    pub displays: Vec<Rect>,
+    pub bar_anchor: Option<Point>,
+    pub bar_placed: Option<Point>,
     pub status_detail: String,
     last_esc_ms: Option<i64>,
 }
@@ -337,23 +350,19 @@ impl HudState {
             dark: config.dark,
             phase: HudRunPhase::Idle,
             fast_mode: true,
-            memo_drawer_open: false,
+            bubbles_open: false,
+            bubbles_unread: false,
             surface: HudSurfaceMode::Dock,
             messages: config.initial_messages.clone(),
             memos: config.initial_memos.clone(),
             confirmation: None,
             annotation: AnnotationSession::new(0.25),
             display_bounds: config.display_bounds,
+            displays: config.displays.clone(),
+            bar_anchor: None,
+            bar_placed: None,
             status_detail: String::new(),
             last_esc_ms: None,
-        }
-    }
-
-    pub fn target_window_width(&self) -> f32 {
-        match self.surface {
-            HudSurfaceMode::Annotate => ANNOTATE_STAGE_DEFAULT_WIDTH_PX,
-            HudSurfaceMode::Dock if self.memo_drawer_open => DOCK_WITH_MEMO_WIDTH_PX,
-            HudSurfaceMode::Dock => DOCK_WIDTH_PX,
         }
     }
 
@@ -374,18 +383,15 @@ impl HudState {
         }
     }
 
-    pub fn sorted_memos(&self) -> Vec<HudMemoItem> {
-        let mut pinned = Vec::new();
-        let mut regular = Vec::new();
-        for memo in &self.memos {
-            if memo.pinned {
-                pinned.push(memo.clone());
-            } else {
-                regular.push(memo.clone());
-            }
+    pub fn bubble_count(&self) -> usize {
+        project_bubbles(self).len()
+    }
+
+    pub fn close_stack_if_empty(&mut self) {
+        if self.bubble_count() == 0 {
+            self.bubbles_open = false;
+            self.bubbles_unread = false;
         }
-        pinned.extend(regular);
-        pinned
     }
 
     pub fn register_escape_tap(&mut self, now_ms: i64) -> bool {
@@ -407,7 +413,7 @@ impl HudState {
         match action {
             HudAction::RunTask { task, fast } => {
                 self.fast_mode = *fast;
-                self.messages.push(HudChatMessage::user(task.clone()));
+                self.push_message(HudChatMessage::user(task.clone()));
                 self.phase = HudRunPhase::Observing;
                 self.status_detail = if *fast {
                     "모드: Fast".to_string()
@@ -416,7 +422,7 @@ impl HudState {
                 };
             }
             HudAction::Steer { text } => {
-                self.messages.push(HudChatMessage::steer(text.clone()));
+                self.push_message(HudChatMessage::steer(text.clone()));
                 self.memos
                     .insert(0, HudMemoItem::new(HudMemoKind::Steer, text.clone()));
             }
@@ -424,7 +430,7 @@ impl HudState {
                 self.phase = HudRunPhase::Idle;
                 self.confirmation = None;
                 self.status_detail = "사용자 요청으로 중지됨".to_string();
-                self.messages.push(HudChatMessage::step(
+                self.push_message(HudChatMessage::step(
                     "중지",
                     "실행을 중단했어요.",
                     "Stopped",
@@ -445,7 +451,7 @@ impl HudState {
                 } else {
                     HudRunPhase::Idle
                 };
-                self.messages.push(HudChatMessage::step(
+                self.push_message(HudChatMessage::step(
                     "SafetyGate",
                     if *allow {
                         "위험 동작을 허용했어요."
@@ -463,27 +469,26 @@ impl HudState {
                     self.memos.insert(0, HudMemoItem::new(*kind, trimmed));
                 }
             }
-            HudAction::TogglePinMemo { id } => {
-                if let Some(memo) = self.memos.iter_mut().find(|m| m.id == *id) {
-                    memo.pinned = !memo.pinned;
-                    if memo.pinned && memo.kind == HudMemoKind::Note {
-                        memo.kind = HudMemoKind::Pinned;
-                    }
-                }
+            HudAction::ToggleBubbles => {
+                self.bubbles_open = !self.bubbles_open;
+                self.bubbles_unread = false;
             }
-            HudAction::DeleteMemo { id } => {
-                self.memos.retain(|m| m.id != *id);
-            }
+            HudAction::TogglePinBubble { id } => self.toggle_pin_bubble(id),
+            HudAction::DismissBubble { id } => self.dismiss_bubble(id),
+            HudAction::DismissAllBubbles => self.dismiss_all_bubbles(),
             HudAction::OpenAnnotate => {
-                self.annotation = AnnotationSession::new(self.annotation.pointer_x_norm);
-                self.surface = HudSurfaceMode::Annotate;
+                if self.surface == HudSurfaceMode::Dock {
+                    self.annotation = AnnotationSession::new(self.annotation.pointer_x_norm);
+                    self.surface = HudSurfaceMode::Capturing;
+                }
             }
             HudAction::SendAnnotation { marks, note } => {
                 let prompt = format_annotation_prompt(marks, note, self.display_bounds);
                 if self.phase.is_active() {
-                    self.messages.push(HudChatMessage::steer(prompt.clone()));
+                    self.push_message(HudChatMessage::steer(prompt.clone()));
                 } else {
-                    self.messages.push(HudChatMessage::user(prompt.clone()));
+                    self.push_message(HudChatMessage::user(prompt.clone()));
+                    self.phase = HudRunPhase::Observing;
                 }
                 self.memos
                     .insert(0, HudMemoItem::new(HudMemoKind::Annotation, prompt));
@@ -504,26 +509,105 @@ impl HudState {
                 self.status_detail = detail;
             }
             HudUpdate::PushMessage(message) => {
-                self.messages.push(message);
+                let id = message.id.clone();
+                self.push_message(message);
+                if !self.bubbles_open && self.has_agent_bubble(&id) {
+                    self.bubbles_unread = true;
+                }
             }
             HudUpdate::SetConfirmation(confirmation) => {
                 if confirmation.is_some() {
                     self.phase = HudRunPhase::Confirming;
+                } else if self.phase == HudRunPhase::Confirming {
+                    self.phase = HudRunPhase::Idle;
                 }
                 self.confirmation = confirmation;
             }
             HudUpdate::SetMemos(memos) => {
                 self.memos = memos;
+                self.close_stack_if_empty();
             }
             HudUpdate::EnterAnnotate(frame) => {
-                self.display_bounds = frame.display;
-                self.annotation = AnnotationSession::new(frame.pointer_x_norm);
-                self.surface = HudSurfaceMode::Annotate;
+                if self.surface == HudSurfaceMode::Capturing {
+                    self.display_bounds = frame.display;
+                    self.annotation = AnnotationSession::new(frame.pointer_x_norm);
+                    self.surface = HudSurfaceMode::Annotate;
+                }
             }
             HudUpdate::ExitAnnotate => {
                 self.surface = HudSurfaceMode::Dock;
             }
         }
+    }
+
+    fn push_message(&mut self, message: HudChatMessage) {
+        self.messages.push(message);
+        let excess = self.messages.len().saturating_sub(MAX_RETAINED_MESSAGES);
+        self.messages.drain(..excess);
+    }
+
+    fn has_agent_bubble(&self, message_id: &str) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.id == message_id && message.role.is_agent())
+            && project_bubbles(self)
+                .iter()
+                .any(|bubble| bubble.id == message_id)
+    }
+
+    fn toggle_pin_bubble(&mut self, bubble_id: &str) {
+        match pin_request(self, bubble_id) {
+            Some(PinRequest::Create { message_id, text }) => {
+                self.messages.retain(|message| message.id != message_id);
+                self.memos
+                    .insert(0, HudMemoItem::new(HudMemoKind::Pinned, text));
+            }
+            Some(PinRequest::Repin {
+                message_id,
+                memo_id,
+            }) => {
+                self.messages.retain(|message| message.id != message_id);
+                self.set_memo_pinned(&memo_id, true);
+            }
+            Some(PinRequest::Unpin { memo_id, text }) => {
+                self.set_memo_pinned(&memo_id, false);
+                self.messages
+                    .retain(|message| message.memo_id.as_deref() != Some(memo_id.as_str()));
+                self.push_message(HudChatMessage::assistant(text).with_memo_id(memo_id));
+            }
+            None => {}
+        }
+    }
+
+    fn set_memo_pinned(&mut self, memo_id: &str, pinned: bool) {
+        if let Some(memo) = self.memos.iter_mut().find(|memo| memo.id == memo_id) {
+            memo.pinned = pinned;
+            memo.kind = match (memo.kind, pinned) {
+                (HudMemoKind::Note, true) => HudMemoKind::Pinned,
+                (HudMemoKind::Pinned, false) => HudMemoKind::Note,
+                (kind, _) => kind,
+            };
+        }
+    }
+
+    fn dismiss_bubble(&mut self, bubble_id: &str) {
+        match pin_request(self, bubble_id) {
+            Some(PinRequest::Unpin { memo_id, .. }) => {
+                self.set_memo_pinned(&memo_id, false);
+                self.messages
+                    .retain(|message| message.memo_id.as_deref() != Some(memo_id.as_str()));
+            }
+            Some(PinRequest::Create { message_id, .. } | PinRequest::Repin { message_id, .. }) => {
+                self.messages.retain(|message| message.id != message_id);
+            }
+            None => {}
+        }
+        self.close_stack_if_empty();
+    }
+
+    fn dismiss_all_bubbles(&mut self) {
+        self.messages.retain(|message| !message.role.is_agent());
+        self.close_stack_if_empty();
     }
 }
 
@@ -538,15 +622,21 @@ impl HudController for StandaloneController {
     fn on_action(&self, action: HudAction, state: &mut HudState) {
         let is_run = matches!(action, HudAction::RunTask { .. });
         let is_send_annotation = matches!(action, HudAction::SendAnnotation { .. });
+        let is_open_annotate = matches!(action, HudAction::OpenAnnotate);
+        let was_running = state.phase.is_active();
         state.apply_local_action(&action);
-        if is_run {
-            state.messages.push(HudChatMessage::assistant(
-                "Standalone HUD 미리보기 모드예요. Wave 2에서 StarfallBrain이 연결되면 실시간 실행이 시작돼요.",
-            ));
-        } else if is_send_annotation && !state.phase.is_active() {
-            state.messages.push(HudChatMessage::assistant(
+        if is_open_annotate {
+            state.apply_update(HudUpdate::EnterAnnotate(HudFrame::live_backdrop(
+                state.display_bounds,
+            )));
+        } else if is_run {
+            state.apply_update(HudUpdate::PushMessage(HudChatMessage::assistant(
+                "지금은 미리보기 모드라 작업을 실제로 실행하지는 않아요.",
+            )));
+        } else if is_send_annotation && !was_running {
+            state.apply_update(HudUpdate::PushMessage(HudChatMessage::assistant(
                 "화면 주석 컨텍스트를 채팅과 에이전트 메모에 반영했어요.",
-            ));
+            )));
         }
     }
 }
@@ -555,6 +645,7 @@ impl HudController for StandaloneController {
 mod tests {
     use super::*;
     use crate::annotate::AnnotationMark;
+    use crate::bubbles::BubbleTone;
 
     #[test]
     fn composer_routes_idle_to_run_task_and_active_to_steer() {
@@ -579,44 +670,6 @@ mod tests {
                 text: "비밀번호 대신 패스키 써".to_string(),
             })
         );
-    }
-
-    #[test]
-    fn window_width_tracks_dock_memo_and_annotate_surfaces() {
-        let mut state = HudState::default();
-        assert_eq!(state.target_window_width(), 420.0);
-
-        state.memo_drawer_open = true;
-        assert_eq!(state.target_window_width(), 740.0);
-
-        state.surface = HudSurfaceMode::Annotate;
-        assert_eq!(state.target_window_width(), ANNOTATE_STAGE_DEFAULT_WIDTH_PX);
-    }
-
-    #[test]
-    fn memo_add_pin_sort_and_delete_round_trip() {
-        let mut state = HudState::default();
-        state.apply_local_action(&HudAction::AddMemo {
-            text: "첫 번째 메모".to_string(),
-            kind: HudMemoKind::Note,
-        });
-        state.apply_local_action(&HudAction::AddMemo {
-            text: "중요 규칙".to_string(),
-            kind: HudMemoKind::Discovery,
-        });
-        assert_eq!(state.memos.len(), 2);
-
-        let first_id = state.memos[1].id.clone();
-        state.apply_local_action(&HudAction::TogglePinMemo {
-            id: first_id.clone(),
-        });
-        let sorted = state.sorted_memos();
-        assert!(sorted[0].pinned);
-        assert_eq!(sorted[0].id, first_id);
-
-        state.apply_local_action(&HudAction::DeleteMemo { id: first_id });
-        assert_eq!(state.memos.len(), 1);
-        assert_eq!(state.memos[0].kind, HudMemoKind::Discovery);
     }
 
     #[test]
@@ -650,6 +703,7 @@ mod tests {
         });
 
         assert_eq!(state.surface, HudSurfaceMode::Dock);
+        assert_eq!(state.phase, HudRunPhase::Observing);
         assert_eq!(state.messages.len(), 1);
         assert!(state.messages[0].text.contains("[Annotated Screen Context]"));
         assert!(state.messages[0].text.contains("#1 [point @ (720,450)] 여기 클릭"));
@@ -676,5 +730,262 @@ mod tests {
         let json = serde_json::to_string(&action).unwrap();
         let back: HudAction = serde_json::from_str(&json).unwrap();
         assert_eq!(back, action);
+    }
+
+    fn state_with_messages(messages: Vec<HudChatMessage>) -> HudState {
+        HudState {
+            messages,
+            ..Default::default()
+        }
+    }
+
+    fn bubble_texts(state: &HudState) -> Vec<String> {
+        project_bubbles(state)
+            .into_iter()
+            .map(|bubble| bubble.text)
+            .collect()
+    }
+
+    fn push(state: &mut HudState, message: HudChatMessage) {
+        state.apply_update(HudUpdate::PushMessage(message));
+    }
+
+    #[test]
+    fn toggling_bubbles_opens_closes_and_clears_unread() {
+        let mut state = HudState::default();
+        push(&mut state, HudChatMessage::assistant("답변"));
+        assert!(state.bubbles_unread);
+
+        state.apply_local_action(&HudAction::ToggleBubbles);
+        assert!(state.bubbles_open);
+        assert!(!state.bubbles_unread);
+
+        state.apply_local_action(&HudAction::ToggleBubbles);
+        assert!(!state.bubbles_open);
+    }
+
+    #[test]
+    fn an_empty_stack_still_opens_to_reach_the_utility_capsule() {
+        let mut state = HudState::default();
+        state.apply_local_action(&HudAction::ToggleBubbles);
+        assert!(state.bubbles_open);
+    }
+
+    #[test]
+    fn unread_is_raised_only_by_visible_agent_messages_while_closed() {
+        let mut state = HudState::default();
+        push(&mut state, HudChatMessage::user("내 말"));
+        push(&mut state, HudChatMessage::steer("조정"));
+        push(&mut state, HudChatMessage::assistant("   "));
+        assert!(!state.bubbles_unread);
+
+        push(&mut state, HudChatMessage::step("#1 click", "완료", "ax", true, false));
+        assert!(state.bubbles_unread);
+
+        state.apply_local_action(&HudAction::ToggleBubbles);
+        push(&mut state, HudChatMessage::assistant("열려 있을 때"));
+        assert!(!state.bubbles_unread);
+    }
+
+    #[test]
+    fn setting_memos_never_marks_unread_and_closes_an_emptied_stack() {
+        let mut state = HudState::default();
+        let memo = HudMemoItem::new(HudMemoKind::Pinned, "고정");
+        state.apply_update(HudUpdate::SetMemos(vec![memo]));
+        assert!(!state.bubbles_unread);
+
+        state.apply_local_action(&HudAction::ToggleBubbles);
+        state.apply_update(HudUpdate::SetMemos(Vec::new()));
+        assert!(!state.bubbles_open);
+    }
+
+    #[test]
+    fn retained_messages_are_capped_by_dropping_the_oldest() {
+        let mut state = HudState::default();
+        for index in 0..MAX_RETAINED_MESSAGES + 5 {
+            push(&mut state, HudChatMessage::assistant(format!("{index}")));
+        }
+        assert_eq!(state.messages.len(), MAX_RETAINED_MESSAGES);
+        assert_eq!(state.messages[0].text, "5");
+        assert!(state.bubbles_unread);
+    }
+
+    #[test]
+    fn pinning_a_reply_keeps_its_text_and_unpinning_restores_it() {
+        let reply = HudChatMessage::assistant("기억해 둘 답변");
+        let reply_id = reply.id.clone();
+        let mut state = state_with_messages(vec![reply]);
+
+        state.apply_local_action(&HudAction::TogglePinBubble { id: reply_id });
+        let pinned = project_bubbles(&state);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].tone, BubbleTone::Pin);
+        assert_eq!(pinned[0].text, "기억해 둘 답변");
+
+        let memo_id = pinned[0].id.clone();
+        state.apply_local_action(&HudAction::TogglePinBubble {
+            id: memo_id.clone(),
+        });
+        let restored = project_bubbles(&state);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].tone, BubbleTone::Reply);
+        assert_eq!(state.messages[0].memo_id.as_deref(), Some(memo_id.as_str()));
+        assert_eq!(state.memos[0].kind, HudMemoKind::Note);
+
+        state.apply_local_action(&HudAction::TogglePinBubble {
+            id: restored[0].id.clone(),
+        });
+        assert_eq!(state.memos.len(), 1);
+        assert!(state.memos[0].pinned);
+        assert!(state.messages.is_empty());
+        assert_eq!(state.bubble_count(), 1);
+    }
+
+    #[test]
+    fn dismissing_a_pinned_bubble_unpins_and_keeps_the_memo() {
+        let memo = HudMemoItem::new(HudMemoKind::Pinned, "고정 메모");
+        let memo_id = memo.id.clone();
+        let mut state = HudState {
+            memos: vec![memo],
+            bubbles_open: true,
+            ..Default::default()
+        };
+
+        state.apply_local_action(&HudAction::DismissBubble { id: memo_id });
+        assert_eq!(state.memos.len(), 1);
+        assert!(!state.memos[0].pinned);
+        assert_eq!(state.bubble_count(), 0);
+        assert!(!state.bubbles_open);
+    }
+
+    #[test]
+    fn dismissing_one_reply_leaves_the_stack_open_for_the_rest() {
+        let first = HudChatMessage::assistant("하나");
+        let first_id = first.id.clone();
+        let mut state = state_with_messages(vec![first, HudChatMessage::assistant("둘")]);
+        state.bubbles_open = true;
+
+        state.apply_local_action(&HudAction::DismissBubble { id: first_id });
+        assert_eq!(bubble_texts(&state), ["둘"]);
+        assert!(state.bubbles_open);
+    }
+
+    #[test]
+    fn dismiss_and_pin_ignore_unknown_and_owner_message_ids() {
+        let own = HudChatMessage::user("내 말");
+        let own_id = own.id.clone();
+        let mut state = state_with_messages(vec![own]);
+
+        for id in [own_id, "missing".to_string()] {
+            state.apply_local_action(&HudAction::DismissBubble { id: id.clone() });
+            state.apply_local_action(&HudAction::TogglePinBubble { id });
+        }
+        assert_eq!(state.messages.len(), 1);
+        assert!(state.memos.is_empty());
+    }
+
+    #[test]
+    fn dismiss_all_keeps_pinned_memos_and_owner_messages() {
+        let mut state = state_with_messages(vec![
+            HudChatMessage::user("내 말"),
+            HudChatMessage::steer("조정"),
+            HudChatMessage::assistant("답"),
+            HudChatMessage::step("#1", "완료", "ax", true, false),
+        ]);
+        state.memos = vec![HudMemoItem::new(HudMemoKind::Pinned, "고정")];
+        state.bubbles_open = true;
+
+        state.apply_local_action(&HudAction::DismissAllBubbles);
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(bubble_texts(&state), ["고정"]);
+        assert!(state.bubbles_open);
+
+        state.memos.clear();
+        state.apply_local_action(&HudAction::DismissAllBubbles);
+        assert!(!state.bubbles_open);
+    }
+
+    #[test]
+    fn clearing_a_confirmation_only_leaves_the_confirming_phase() {
+        let mut state = HudState::default();
+        state.apply_update(HudUpdate::SetConfirmation(Some(HudConfirmation {
+            id: "cf".to_string(),
+            title: "t".to_string(),
+            detail: "d".to_string(),
+            risk_label: "r".to_string(),
+        })));
+        assert_eq!(state.phase, HudRunPhase::Confirming);
+
+        state.apply_update(HudUpdate::SetConfirmation(None));
+        assert_eq!(state.phase, HudRunPhase::Idle);
+        assert!(state.confirmation.is_none());
+
+        state.phase = HudRunPhase::Done;
+        state.apply_update(HudUpdate::SetConfirmation(None));
+        assert_eq!(state.phase, HudRunPhase::Done);
+    }
+
+    #[test]
+    fn annotate_surface_moves_from_dock_through_capturing_and_back() {
+        let mut state = HudState::default();
+        state.apply_local_action(&HudAction::OpenAnnotate);
+        assert_eq!(state.surface, HudSurfaceMode::Capturing);
+
+        state.apply_update(HudUpdate::EnterAnnotate(HudFrame::live_backdrop(
+            state.display_bounds,
+        )));
+        assert_eq!(state.surface, HudSurfaceMode::Annotate);
+
+        state.apply_update(HudUpdate::ExitAnnotate);
+        assert_eq!(state.surface, HudSurfaceMode::Dock);
+    }
+
+    #[test]
+    fn reopening_annotate_keeps_existing_marks() {
+        let mut state = HudState::default();
+        state.apply_local_action(&HudAction::OpenAnnotate);
+        state.apply_update(HudUpdate::EnterAnnotate(HudFrame::live_backdrop(
+            state.display_bounds,
+        )));
+        state
+            .annotation
+            .marks
+            .push(AnnotationMark::point(1, 0.5, 0.5, "표시"));
+
+        state.apply_local_action(&HudAction::OpenAnnotate);
+        state.apply_update(HudUpdate::EnterAnnotate(HudFrame::live_backdrop(
+            state.display_bounds,
+        )));
+        assert_eq!(state.surface, HudSurfaceMode::Annotate);
+        assert_eq!(state.annotation.marks.len(), 1);
+    }
+
+    #[test]
+    fn late_frame_is_ignored_when_not_capturing() {
+        let mut state = HudState::default();
+        let original = state.display_bounds;
+        state.apply_update(HudUpdate::EnterAnnotate(HudFrame::live_backdrop(Rect::new(
+            5, 5, 10, 10,
+        ))));
+        assert_eq!(state.surface, HudSurfaceMode::Dock);
+        assert_eq!(state.display_bounds, original);
+    }
+
+    #[test]
+    fn standalone_controller_opens_annotate_and_answers_in_preview_mode() {
+        let mut state = HudState::default();
+        StandaloneController.on_action(HudAction::OpenAnnotate, &mut state);
+        assert_eq!(state.surface, HudSurfaceMode::Annotate);
+
+        state.surface = HudSurfaceMode::Dock;
+        StandaloneController.on_action(
+            HudAction::RunTask {
+                task: "메일 열어줘".to_string(),
+                fast: true,
+            },
+            &mut state,
+        );
+        assert_eq!(state.bubble_count(), 1);
+        assert!(state.bubbles_unread);
     }
 }

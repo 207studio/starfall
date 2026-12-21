@@ -1,0 +1,26 @@
+export struct BubbleRow {
+    id: string,
+    tone: string,
+    label: string,
+    text: string,
+    status: string,
+    ok: bool,
+    failed: bool,
+    pinned: bool,
+}
+
+export struct MarkRow {
+    id: int,
+    is-region: bool,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    note: string,
+}
+
+export global HudMetrics {
+    out property <length> bar-width: 560px;
+    out property <length> bar-height: 56px;
+    out property <length> stack-gap: 8px;
+}

@@ -9,6 +9,40 @@ pub const COLLISION_MARGIN_PX: f32 = 12.0;
 pub const POINT_BADGE_RADIUS_PX: f32 = 13.0;
 pub const MAX_MARKS: usize = 200;
 pub const MAX_NOTE_CHARS: usize = 2000;
+pub const MAX_UNDO_DEPTH: usize = 100;
+pub const CARD_PADDING_PX: f32 = 12.0;
+pub const CARD_HEADER_HEIGHT_PX: f32 = 32.0;
+pub const CARD_SECTION_GAP_PX: f32 = 8.0;
+pub const CARD_ROW_HEIGHT_PX: f32 = 40.0;
+pub const CARD_ROW_GAP_PX: f32 = 6.0;
+pub const CARD_VISIBLE_ROWS: usize = 6;
+pub const CARD_SUMMARY_HEIGHT_PX: f32 = 36.0;
+pub const CARD_FOOTER_HEIGHT_PX: f32 = 36.0;
+pub const FOLDED_PILL_WIDTH_PX: f32 = 228.0;
+pub const FOLDED_PILL_HEIGHT_PX: f32 = 48.0;
+const COVERAGE_TIE_AREA_PX: f32 = 0.5;
+
+pub fn panel_height(mark_count: usize, folded: bool, confirm_close: bool) -> f32 {
+    if folded && !confirm_close {
+        return FOLDED_PILL_HEIGHT_PX;
+    }
+    let rows = mark_count.clamp(1, CARD_VISIBLE_ROWS) as f32;
+    let list = rows * CARD_ROW_HEIGHT_PX + (rows - 1.0) * CARD_ROW_GAP_PX;
+    CARD_PADDING_PX * 2.0
+        + CARD_HEADER_HEIGHT_PX
+        + CARD_SECTION_GAP_PX * 3.0
+        + list
+        + CARD_SUMMARY_HEIGHT_PX
+        + CARD_FOOTER_HEIGHT_PX
+}
+
+pub fn panel_width(folded: bool, confirm_close: bool) -> f32 {
+    if folded && !confirm_close {
+        FOLDED_PILL_WIDTH_PX
+    } else {
+        CORNER_PANEL_WIDTH_PX
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,6 +142,11 @@ impl AnnotationMark {
                 Rect::new(x0, y0, rw, rh)
             }
         }
+    }
+
+    fn same_place(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && [self.x, self.y, self.w, self.h] == [other.x, other.y, other.w, other.h]
     }
 
     fn stage_aabb(&self, stage_w: f32, stage_h: f32) -> Aabb {
@@ -251,6 +290,12 @@ impl Aabb {
         }
     }
 
+    fn overlap_area(self, other: Self) -> f32 {
+        let width = self.x1.min(other.x1) - self.x0.max(other.x0);
+        let height = self.y1.min(other.y1) - self.y0.max(other.y0);
+        width.max(0.0) * height.max(0.0)
+    }
+
     fn intersects(self, other: Self) -> bool {
         self.x0 < other.x1 && self.x1 > other.x0 && self.y0 < other.y1 && self.y1 > other.y0
     }
@@ -273,6 +318,45 @@ fn corner_collides(
     })
 }
 
+fn covered_mark_area(
+    corner: PanelCorner,
+    marks: &[AnnotationMark],
+    stage_w: f32,
+    stage_h: f32,
+    panel_w: f32,
+    panel_h: f32,
+) -> f32 {
+    let panel = corner.panel_aabb(stage_w, stage_h, panel_w, panel_h);
+    marks
+        .iter()
+        .map(|mark| panel.overlap_area(mark.stage_aabb(stage_w, stage_h)))
+        .sum()
+}
+
+fn least_covering_corner(
+    preferred: PanelCorner,
+    marks: &[AnnotationMark],
+    stage_w: f32,
+    stage_h: f32,
+    panel_w: f32,
+    panel_h: f32,
+) -> PanelCorner {
+    let area =
+        |corner| covered_mark_area(corner, marks, stage_w, stage_h, panel_w, panel_h);
+    preferred
+        .dodge_order()
+        .into_iter()
+        .fold((preferred, area(preferred)), |best, candidate| {
+            let covered = area(candidate);
+            if covered + COVERAGE_TIE_AREA_PX < best.1 {
+                (candidate, covered)
+            } else {
+                best
+            }
+        })
+        .0
+}
+
 pub fn choose_panel_corner(
     pointer_x_norm: f32,
     marks: &[AnnotationMark],
@@ -287,7 +371,7 @@ pub fn choose_panel_corner(
             return candidate;
         }
     }
-    initial
+    least_covering_corner(initial, marks, stage_w, stage_h, panel_w, panel_h)
 }
 
 pub fn choose_panel_corner_staying(
@@ -310,7 +394,7 @@ pub fn choose_panel_corner_staying(
             return candidate;
         }
     }
-    current
+    least_covering_corner(current, marks, stage_w, stage_h, panel_w, panel_h)
 }
 
 pub fn format_annotation_prompt(
@@ -392,6 +476,7 @@ pub struct AnnotationSession {
     pub confirm_close: bool,
     pub summary_note: String,
     pub selected_id: Option<u32>,
+    stage_size: Option<(f32, f32)>,
 }
 
 impl Default for AnnotationSession {
@@ -412,6 +497,7 @@ impl AnnotationSession {
             confirm_close: false,
             summary_note: String::new(),
             selected_id: None,
+            stage_size: None,
         }
     }
 
@@ -420,12 +506,31 @@ impl AnnotationSession {
     }
 
     pub fn estimated_panel_height(&self) -> f32 {
-        if self.folded {
-            44.0
-        } else {
-            let rows = self.marks.len().clamp(1, 7) as f32;
-            (40.0 + 16.0 + rows * 44.0 + 44.0 + 52.0).min(480.0)
+        panel_height(self.marks.len(), self.folded, self.confirm_close)
+    }
+
+    pub fn estimated_panel_width(&self) -> f32 {
+        panel_width(self.folded, self.confirm_close)
+    }
+
+    pub fn toggle_fold(&mut self) {
+        self.folded = !self.folded;
+        self.settle_corner();
+    }
+
+    fn settle_corner(&mut self) {
+        if let Some((stage_w, stage_h)) = self.stage_size {
+            let panel_w = self.estimated_panel_width();
+            let panel_h = self.estimated_panel_height();
+            self.relocate_corner(stage_w, stage_h, panel_w, panel_h);
         }
+    }
+
+    fn remember_for_undo(&mut self) {
+        if self.undo_stack.len() >= MAX_UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.marks.clone());
     }
 
     pub fn add_mark(
@@ -439,12 +544,13 @@ impl AnnotationSession {
         if self.marks.len() >= MAX_MARKS {
             return None;
         }
-        self.undo_stack.push(self.marks.clone());
+        self.remember_for_undo();
         let id = (self.marks.len() + 1) as u32;
         mark.id = id;
         self.marks.push(mark);
         self.confirm_close = false;
         self.selected_id = Some(id);
+        self.stage_size = Some((stage_w, stage_h));
         self.relocate_corner(stage_w, stage_h, panel_w, panel_h);
         Some(id)
     }
@@ -462,29 +568,39 @@ impl AnnotationSession {
         let mark = AnnotationMark::from_pointer_gesture(
             next_id, x0_px, y0_px, x1_px, y1_px, stage_w, stage_h,
         );
-        let panel_w = if self.folded {
-            228.0
-        } else {
-            CORNER_PANEL_WIDTH_PX
-        };
-        let panel_h = self.estimated_panel_height();
+        let panel_w = panel_width(self.folded, false);
+        let panel_h = panel_height(self.marks.len() + 1, self.folded, false);
         self.add_mark(mark, stage_w, stage_h, panel_w, panel_h)
     }
 
     pub fn update_note(&mut self, id: u32, note: impl Into<String>) -> bool {
-        if let Some(mark) = self.marks.iter_mut().find(|m| m.id == id) {
-            mark.note = truncate_note(note.into());
-            true
-        } else {
-            false
+        let Some(pos) = self.marks.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        let note = truncate_note(note.into());
+        let target = self.marks[pos].clone();
+        let twins_before = self.marks[..pos]
+            .iter()
+            .filter(|m| m.same_place(&target))
+            .count();
+        for snapshot in &mut self.undo_stack {
+            if let Some(earlier) = snapshot
+                .iter_mut()
+                .filter(|m| m.same_place(&target))
+                .nth(twins_before)
+            {
+                earlier.note.clone_from(&note);
+            }
         }
+        self.marks[pos].note = note;
+        true
     }
 
     pub fn remove_mark(&mut self, id: u32) -> bool {
         let Some(pos) = self.marks.iter().position(|m| m.id == id) else {
             return false;
         };
-        self.undo_stack.push(self.marks.clone());
+        self.remember_for_undo();
         self.marks.remove(pos);
         renumber_marks(&mut self.marks);
         if self.marks.is_empty() {
@@ -493,6 +609,7 @@ impl AnnotationSession {
         } else {
             self.selected_id = self.selected_id.map(|sel| sel.min(self.marks.len() as u32));
         }
+        self.settle_corner();
         true
     }
 
@@ -504,6 +621,7 @@ impl AnnotationSession {
         renumber_marks(&mut self.marks);
         self.confirm_close = false;
         self.selected_id = self.marks.last().map(|m| m.id);
+        self.settle_corner();
         true
     }
 
@@ -511,7 +629,7 @@ impl AnnotationSession {
         if from_idx >= self.marks.len() || to_idx >= self.marks.len() || from_idx == to_idx {
             return false;
         }
-        self.undo_stack.push(self.marks.clone());
+        self.remember_for_undo();
         let item = self.marks.remove(from_idx);
         self.marks.insert(to_idx, item);
         renumber_marks(&mut self.marks);
@@ -536,6 +654,8 @@ impl AnnotationSession {
             CloseOutcome::CloseNow
         } else {
             self.confirm_close = true;
+            self.folded = false;
+            self.settle_corner();
             CloseOutcome::AskConfirm
         }
     }
@@ -872,5 +992,131 @@ Summary: 빨간 배너부터 확인해줘";
             240.0,
         );
         assert_eq!(session.corner, PanelCorner::TopRight);
+    }
+
+    const DISPLAYS: [(f32, f32); 3] = [(1920.0, 1080.0), (1440.0, 900.0), (3440.0, 1440.0)];
+
+    fn click(session: &mut AnnotationSession, x: f32, y: f32, stage: (f32, f32)) {
+        session.add_pointer_gesture(x, y, x, y, stage.0, stage.1);
+    }
+
+    fn card_is_clear(session: &AnnotationSession, stage: (f32, f32)) -> bool {
+        !corner_collides(
+            session.corner,
+            &session.marks,
+            stage.0,
+            stage.1,
+            session.estimated_panel_width(),
+            session.estimated_panel_height(),
+        )
+    }
+
+    #[test]
+    fn card_height_follows_rows_folding_and_confirmation() {
+        let expected = [192.0, 192.0, 238.0, 284.0, 330.0, 376.0, 422.0, 422.0];
+        for (count, height) in expected.into_iter().enumerate() {
+            assert_eq!(panel_height(count, false, false), height);
+            assert_eq!(panel_height(count, false, true), height);
+            assert_eq!(panel_height(count, true, true), height);
+            assert_eq!(panel_height(count, true, false), FOLDED_PILL_HEIGHT_PX);
+        }
+        assert_eq!(panel_height(MAX_MARKS, false, false), 422.0);
+    }
+
+    #[test]
+    fn dodging_counts_the_row_the_new_mark_adds() {
+        for stage in DISPLAYS {
+            let mut session = AnnotationSession::new(0.2);
+            click(&mut session, 40.0, 40.0, stage);
+            let x = stage.0 - 100.0;
+            let top_with_one_row = stage.1 - 16.0 - panel_height(1, false, false);
+            click(&mut session, x, top_with_one_row - 60.0, stage);
+            assert_eq!(session.corner, PanelCorner::BottomLeft, "{stage:?}");
+            assert!(card_is_clear(&session, stage));
+        }
+    }
+
+    #[test]
+    fn removing_and_undoing_never_move_a_clear_card() {
+        for stage in DISPLAYS {
+            let mut session = AnnotationSession::new(0.2);
+            click(&mut session, stage.0 - 60.0, stage.1 - 60.0, stage);
+            assert_eq!(session.corner, PanelCorner::BottomLeft);
+            assert!(session.remove_mark(1));
+            assert_eq!(session.corner, PanelCorner::BottomLeft);
+            assert!(session.undo());
+            assert_eq!(session.corner, PanelCorner::BottomLeft);
+            assert!(card_is_clear(&session, stage));
+        }
+    }
+
+    #[test]
+    fn unfolding_over_a_mark_moves_the_card_away() {
+        for stage in DISPLAYS {
+            let mut session = AnnotationSession::new(0.2);
+            session.toggle_fold();
+            click(&mut session, stage.0 - 80.0, stage.1 - 150.0, stage);
+            assert_eq!(session.corner, PanelCorner::BottomRight);
+            session.toggle_fold();
+            assert_eq!(session.corner, PanelCorner::BottomLeft, "{stage:?}");
+            assert!(card_is_clear(&session, stage));
+        }
+    }
+
+    #[test]
+    fn asking_to_close_unfolds_the_card() {
+        let mut session = AnnotationSession::new(0.2);
+        click(&mut session, 500.0, 500.0, DISPLAYS[0]);
+        session.toggle_fold();
+        assert_eq!(session.handle_escape(), CloseOutcome::AskConfirm);
+        assert!(!session.folded);
+        assert_eq!(session.handle_escape(), CloseOutcome::DismissConfirm);
+    }
+
+    #[test]
+    fn full_collision_picks_the_least_covering_corner() {
+        for (stage_w, stage_h) in DISPLAYS {
+            let speck = |x: f32, y: f32| AnnotationMark::point(1, x / stage_w, y / stage_h, "");
+            let slab = |x: f32, y: f32| {
+                AnnotationMark::region(1, x / stage_w, y / stage_h, 200.0 / stage_w, 150.0 / stage_h, "")
+            };
+            let marks = [
+                slab(stage_w - 250.0, stage_h - 200.0),
+                slab(40.0, stage_h - 200.0),
+                slab(40.0, 40.0),
+                speck(stage_w - 80.0, 80.0),
+            ];
+            let chosen = choose_panel_corner_staying(
+                PanelCorner::BottomRight,
+                0.2,
+                &marks,
+                stage_w,
+                stage_h,
+                320.0,
+                300.0,
+            );
+            assert_eq!(chosen, PanelCorner::TopRight);
+        }
+    }
+
+    #[test]
+    fn undo_history_is_bounded() {
+        let mut session = AnnotationSession::new(0.2);
+        for step in 0..MAX_UNDO_DEPTH + 20 {
+            click(&mut session, step as f32, 500.0, DISPLAYS[0]);
+        }
+        assert_eq!(session.undo_stack.len(), MAX_UNDO_DEPTH);
+    }
+
+    #[test]
+    fn undo_keeps_notes_typed_after_the_snapshot() {
+        let mut session = AnnotationSession::new(0.2);
+        click(&mut session, 300.0, 300.0, DISPLAYS[0]);
+        click(&mut session, 300.0, 300.0, DISPLAYS[0]);
+        click(&mut session, 900.0, 300.0, DISPLAYS[0]);
+        session.update_note(2, "둘째");
+        session.undo();
+        let notes: Vec<&str> = session.marks.iter().map(|m| m.note.as_str()).collect();
+        assert_eq!(notes, ["", "둘째"]);
     }
 }

@@ -1,0 +1,510 @@
+import { SfTheme, SfPill, SfButton } from "@sf-ui-theme/theme.slint";
+import { SfIcon, SfIconButton } from "@sf-ui-theme/icons.slint";
+import { BubbleRow, HudMetrics } from "types.slint";
+
+component GlassShape inherits Rectangle {
+    in property <color> fill;
+    in property <color> stroke;
+    in property <bool> tailed;
+    in property <length> tail-height: 6px;
+
+    property <float> wide: self.width / 1px - 1;
+    property <float> high: self.height / 1px - 1;
+    property <float> top: self.tail-height / 1px;
+
+    if !root.tailed: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 18px;
+        background: root.fill;
+        border-width: 1px;
+        border-color: root.stroke;
+    }
+
+    if root.tailed: Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: root.wide;
+        viewbox-height: root.high;
+        fill: root.fill;
+        stroke: root.stroke;
+        stroke-width: 1px;
+
+        MoveTo { x: 18; y: root.top; }
+        LineTo { x: 20; y: root.top; }
+        LineTo { x: 26; y: 0; }
+        LineTo { x: 33; y: root.top; }
+        LineTo { x: root.wide - 18; y: root.top; }
+        ArcTo { x: root.wide; y: root.top + 18; radius-x: 18; radius-y: 18; sweep: true; }
+        LineTo { x: root.wide; y: root.high - 18; }
+        ArcTo { x: root.wide - 18; y: root.high; radius-x: 18; radius-y: 18; sweep: true; }
+        LineTo { x: 18; y: root.high; }
+        ArcTo { x: 0; y: root.high - 18; radius-x: 18; radius-y: 18; sweep: true; }
+        LineTo { x: 0; y: root.top + 18; }
+        ArcTo { x: 18; y: root.top; radius-x: 18; radius-y: 18; sweep: true; }
+        Close { }
+    }
+}
+
+component BubbleCard inherits Rectangle {
+    in property <BubbleRow> entry;
+    in property <bool> tailed;
+    in property <bool> unfolded;
+    in property <bool> glass-blur;
+    callback toggle-unfold();
+    callback toggle-pin();
+    callback dismiss();
+
+    property <bool> is-step: root.entry.tone == "step";
+    property <bool> is-pin: root.entry.tone == "pin";
+    property <length> tail: root.tailed ? 6px : 0px;
+    property <length> card-x: 14px;
+    property <length> pad-left: 15px;
+    property <length> pad-top: root.is-step ? 7px : 9px;
+    property <length> pad-bottom: root.is-step ? 9px : 12px;
+    property <length> actions-width: 62px;
+    property <length> widest-text: 480px - root.pad-left - root.actions-width - 4px;
+    property <string> heading: root.entry.label != "" ? root.entry.label : root.is-step ? "단계" : root.is-pin ? "고정" : "답변";
+    property <string> state-text: root.entry.status != "" ? root.entry.status : root.entry.failed ? "실패" : root.entry.ok ? "완료" : "";
+    property <length> pill-width: root.state-text == "" ? 0px : min(150px, pill-measure.preferred-width + 16px);
+    property <length> head-width: min(root.widest-text, heading-measure.preferred-width + (root.state-text == "" ? 0px : root.pill-width + 6px));
+    property <length> text-width: max(100px, min(root.widest-text, max(root.head-width, natural-measure.preferred-width + 4px)));
+    property <length> card-width: root.pad-left + root.text-width + 4px + root.actions-width;
+    property <length> line-height: line-measure.preferred-height;
+    property <bool> collapsible: body.preferred-height > root.line-height * (root.is-step ? 3.5 : 6.5);
+    property <length> body-height: root.collapsible && !root.unfolded ? root.line-height * (root.is-step ? 2 : 5) : body.preferred-height;
+    property <length> head-height: 20px;
+    property <length> toggle-height: root.collapsible ? 24px : 0px;
+    property <length> card-height: root.pad-top + root.head-height + 3px + root.body-height + root.toggle-height + root.pad-bottom;
+
+    width: HudMetrics.bar-width;
+    height: root.card-height + root.tail;
+
+    pill-measure := Text {
+        visible: false;
+        text: root.state-text;
+        font-size: 11px;
+        font-weight: 600;
+        accessible-role: none;
+    }
+    heading-measure := Text {
+        visible: false;
+        text: root.heading;
+        font-size: 11px;
+        font-weight: 700;
+        accessible-role: none;
+    }
+    natural-measure := Text {
+        visible: false;
+        text: root.entry.text;
+        font-size: body.font-size;
+        accessible-role: none;
+    }
+    line-measure := Text {
+        visible: false;
+        text: "가";
+        font-size: body.font-size;
+        accessible-role: none;
+    }
+
+    shape := GlassShape {
+        x: root.card-x;
+        y: 0px;
+        width: root.card-width;
+        height: root.height;
+        tailed: root.tailed;
+        fill: root.glass-blur ? SfTheme.glass-frosted : SfTheme.glass-solid;
+        stroke: root.entry.pinned ? SfTheme.gold.with-alpha(0.7) : SfTheme.glass-line;
+    }
+
+    Rectangle {
+        x: root.card-x;
+        y: root.tail;
+        width: root.card-width;
+        height: root.card-height;
+
+        TouchArea { }
+
+        heading-label := Text {
+            x: root.pad-left;
+            y: root.pad-top;
+            width: min(heading-measure.preferred-width + 1px, root.text-width - (root.state-text == "" ? 0px : root.pill-width + 6px));
+            height: root.head-height;
+            text: root.heading;
+            color: root.is-pin ? SfTheme.gold : SfTheme.muted;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.state-text != "": SfPill {
+            x: heading-label.x + heading-label.width + 6px;
+            y: root.pad-top + 1px;
+            width: root.pill-width;
+            height: 18px;
+            label: root.state-text;
+            fill: root.entry.failed ? SfTheme.danger-tint : root.entry.ok ? SfTheme.ok-tint : SfTheme.field;
+            ink: root.entry.failed ? SfTheme.danger : root.entry.ok ? SfTheme.ok : SfTheme.muted;
+            stroke: transparent;
+        }
+
+        Rectangle {
+            x: root.pad-left;
+            y: root.pad-top + root.head-height + 3px;
+            width: root.text-width;
+            height: root.body-height;
+            clip: true;
+
+            body := TextInput {
+                x: 0px;
+                y: 0px;
+                width: root.text-width;
+                height: self.preferred-height;
+                text: root.entry.text;
+                read-only: true;
+                single-line: false;
+                wrap: word-wrap;
+                color: SfTheme.ink;
+                selection-background-color: SfTheme.gold;
+                selection-foreground-color: SfTheme.on-gold;
+                font-size: root.is-step ? 12px : 13.5px;
+            }
+        }
+
+        if root.collapsible: fold := Rectangle {
+            x: root.pad-left - 6px;
+            y: root.pad-top + root.head-height + 3px + root.body-height + 4px;
+            width: fold-text.preferred-width + 12px;
+            height: 20px;
+            border-radius: 10px;
+            background: fold-touch.has-hover ? SfTheme.hover : transparent;
+            accessible-role: button;
+            accessible-label: fold-text.text;
+            accessible-action-default => {
+                root.toggle-unfold();
+            }
+
+            fold-text := Text {
+                x: 6px;
+                height: parent.height;
+                text: root.unfolded ? "접기" : "더 보기";
+                color: SfTheme.gold;
+                font-size: 11.5px;
+                font-weight: 700;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            fold-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.toggle-unfold();
+                }
+            }
+        }
+
+        SfIconButton {
+            x: parent.width - 62px;
+            y: 6px;
+            icon: SfIcon.pin;
+            label: root.entry.pinned ? "고정 해제" : "고정";
+            active: root.entry.pinned;
+            size: 26px;
+            icon-size: 13px;
+            clicked => {
+                root.toggle-pin();
+            }
+        }
+
+        SfIconButton {
+            x: parent.width - 34px;
+            y: 6px;
+            icon: SfIcon.close;
+            label: "말풍선 닫기";
+            size: 26px;
+            icon-size: 13px;
+            clicked => {
+                root.dismiss();
+            }
+        }
+    }
+}
+
+export component BubbleStack inherits Rectangle {
+    in property <[BubbleRow]> bubbles;
+    in property <length> height-limit: 520px;
+    in property <bool> fast-mode;
+    in property <bool> dark-theme;
+    in property <bool> glass-blur;
+    in property <bool> shown: true;
+    callback toggle-pin(string);
+    callback dismiss(string);
+    callback dismiss-all();
+    callback toggle-fast();
+    callback toggle-theme();
+    callback quit();
+
+    property <string> unfolded-id;
+    property <length> utility-height: 40px;
+    property <length> cards-height: max(0px, min(cards.preferred-height, root.height-limit - root.utility-height - HudMetrics.stack-gap));
+    property <float> reveal: root.shown ? 1 : 0;
+    animate reveal { duration: 150ms; easing: ease-out; }
+    changed reveal => { }
+
+    width: HudMetrics.bar-width;
+    height: root.cards-height + (root.cards-height > 0px ? HudMetrics.stack-gap : 0px) + root.utility-height;
+
+    Rectangle {
+        x: 0px;
+        y: (root.reveal - 1) * 6px;
+        width: parent.width;
+        height: parent.height;
+        opacity: root.reveal;
+
+        Flickable {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: root.cards-height;
+            content-width: self.width;
+            content-height: cards.preferred-height;
+
+            cards := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: HudMetrics.bar-width;
+                height: self.preferred-height;
+                spacing: HudMetrics.stack-gap;
+
+                for row[index] in root.bubbles: BubbleCard {
+                    entry: row;
+                    tailed: index == 0;
+                    unfolded: row.id == root.unfolded-id;
+                    glass-blur: root.glass-blur;
+                    toggle-unfold => {
+                        root.unfolded-id = root.unfolded-id == row.id ? "" : row.id;
+                    }
+                    toggle-pin => {
+                        root.toggle-pin(row.id);
+                    }
+                    dismiss => {
+                        root.dismiss(row.id);
+                    }
+                }
+            }
+        }
+
+        utility := Rectangle {
+            x: 14px;
+            y: parent.height - root.utility-height;
+            width: tools.preferred-width;
+            height: root.utility-height;
+            border-radius: self.height / 2;
+            background: root.glass-blur ? SfTheme.glass-frosted : SfTheme.glass-solid;
+            border-width: 1px;
+            border-color: SfTheme.glass-line;
+
+            TouchArea { }
+
+            tools := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 6px;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    SfIconButton {
+                        icon: SfIcon.bolt;
+                        label: root.fast-mode ? "빠른 모드 끄기" : "빠른 모드 켜기";
+                        active: root.fast-mode;
+                        size: 28px;
+                        icon-size: 15px;
+                        clicked => {
+                            root.toggle-fast();
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    SfIconButton {
+                        icon: root.dark-theme ? SfIcon.sun : SfIcon.moon;
+                        label: root.dark-theme ? "밝은 테마로 전환" : "어두운 테마로 전환";
+                        size: 28px;
+                        icon-size: 15px;
+                        clicked => {
+                            root.toggle-theme();
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    SfButton {
+                        height: 28px;
+                        label: "모두 지우기";
+                        font-size: 12px;
+                        clicked => {
+                            root.dismiss-all();
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    SfIconButton {
+                        icon: SfIcon.power;
+                        label: "Starfall 종료";
+                        size: 28px;
+                        icon-size: 15px;
+                        clicked => {
+                            root.quit();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ConfirmCard inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> risk;
+    in property <bool> glass-blur;
+    in property <bool> shown: true;
+    callback decision(bool);
+
+    property <length> inner-width: root.width - 36px;
+    property <float> reveal: root.shown ? 1 : 0;
+    animate reveal { duration: 150ms; easing: ease-out; }
+    changed reveal => { }
+
+    width: HudMetrics.bar-width;
+    height: content.preferred-height;
+
+    Rectangle {
+        x: 0px;
+        y: (root.reveal - 1) * 6px;
+        width: parent.width;
+        height: parent.height;
+        opacity: root.reveal;
+        border-radius: 22px;
+        background: root.glass-blur ? SfTheme.glass-frosted : SfTheme.glass-solid;
+        border-width: 1px;
+        border-color: SfTheme.glass-line;
+
+        TouchArea { }
+
+        content := VerticalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        width: 18px;
+                        height: 3px;
+                        border-radius: 1.5px;
+                        background: SfTheme.danger;
+                    }
+                }
+
+                Text {
+                    text: "확인이 필요한 작업";
+                    color: SfTheme.danger;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                if root.risk != "": SfPill {
+                    width: min(240px, risk-measure.preferred-width + 16px);
+                    label: root.risk;
+                    fill: SfTheme.danger-tint;
+                    ink: SfTheme.danger;
+                    stroke: transparent;
+
+                    risk-measure := Text {
+                        visible: false;
+                        text: root.risk;
+                        font-size: 11px;
+                        font-weight: 600;
+                        accessible-role: none;
+                    }
+                }
+            }
+
+            Text {
+                width: root.inner-width;
+                height: min(self.preferred-height, 44px);
+                text: root.title;
+                color: SfTheme.ink;
+                font-size: 15px;
+                font-weight: 700;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+
+            if root.detail != "": Flickable {
+                height: min(detail-text.preferred-height, 96px);
+                content-width: self.width;
+                content-height: detail-text.preferred-height;
+
+                detail-text := TextInput {
+                    x: 0px;
+                    y: 0px;
+                    width: root.inner-width;
+                    height: self.preferred-height;
+                    text: root.detail;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    color: SfTheme.muted;
+                    selection-background-color: SfTheme.gold;
+                    selection-foreground-color: SfTheme.on-gold;
+                    font-size: 12.5px;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+
+                SfButton {
+                    width: 96px;
+                    label: "거절";
+                    primary: true;
+                    clicked => {
+                        root.decision(false);
+                    }
+                }
+
+                SfButton {
+                    width: 96px;
+                    label: "허용";
+                    danger: true;
+                    clicked => {
+                        root.decision(true);
+                    }
+                }
+            }
+        }
+    }
+}

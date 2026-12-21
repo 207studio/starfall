@@ -21,8 +21,12 @@ sf-overlay = { path = "../sf-overlay" }
 sf-protocol = { path = "../sf-protocol" }
 sf-runtime = { path = "../sf-runtime" }
 sf-ui-theme = { path = "../sf-ui-theme" }
-slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2", "unstable-winit-030"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSColor", "NSEvent", "NSGraphics", "NSResponder", "NSView", "NSWindow"] }
 
 [build-dependencies]
 slint-build = "1.19"

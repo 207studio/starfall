@@ -1,18 +1,23 @@
 pub mod annotate;
+pub mod bubbles;
+pub mod native;
+pub mod placement;
 pub mod state;
 
 use crate::annotate::{AnnotationKind, CloseOutcome};
 use crate::state::{
-    HudAction, HudController, HudFrame, HudLaunchConfig, HudMemoKind, HudState, HudSurfaceMode,
-    HudUpdate,
+    HudAction, HudController, HudFrame, HudLaunchConfig, HudState, HudSurfaceMode, HudUpdate,
 };
 use anyhow::Context as _;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use sf_protocol::{Point, Rect};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 slint::include_modules!();
+
+const SURFACE_SETTLE: Duration = Duration::from_millis(70);
 
 #[derive(Clone)]
 pub struct HudEventSender {
@@ -28,16 +33,18 @@ impl HudEventSender {
             let Some(window) = weak.upgrade() else {
                 return;
             };
-            let maybe_frame = match &update {
-                HudUpdate::EnterAnnotate(frame) => Some(frame.clone()),
-                _ => None,
-            };
             let mut guard = state.lock().expect("hud state poisoned");
-            guard.apply_update(update);
-            if let Some(frame) = maybe_frame {
-                apply_frame_image(&window, &frame);
+            if let HudUpdate::EnterAnnotate(frame) = &update
+                && guard.surface == HudSurfaceMode::Capturing
+            {
+                apply_frame_image(&window, frame);
             }
-            sync_window(&window, &guard, true);
+            let replaces_marks = matches!(
+                update,
+                HudUpdate::EnterAnnotate(_) | HudUpdate::ExitAnnotate
+            );
+            guard.apply_update(update);
+            sync_window(&window, &mut guard, replaces_marks);
         })
         .map_err(|err| anyhow::anyhow!("failed to schedule HUD event loop update: {err}"))
     }
@@ -51,11 +58,12 @@ pub fn create_hud_window(
     let state = Arc::new(Mutex::new(HudState::from_config(&config)));
 
     {
-        let guard = state.lock().expect("hud state poisoned");
-        sync_window(&window, &guard, true);
+        let mut guard = state.lock().expect("hud state poisoned");
+        sync_window(&window, &mut guard, true);
     }
 
     wire_callbacks(&window, Arc::clone(&state), controller);
+    place_when_mapped(&window, Arc::clone(&state));
 
     let sender = HudEventSender {
         weak: window.as_weak(),
@@ -97,7 +105,7 @@ fn wire_callbacks(
             let mut guard = state.lock().expect("hud state poisoned");
             controller.on_action(action, &mut guard);
             if let Some(win) = weak.upgrade() {
-                sync_window(&win, &guard, true);
+                sync_window(&win, &mut guard, true);
             }
         }
     };
@@ -111,7 +119,7 @@ fn wire_callbacks(
             if let Some(action) = guard.compose_submit_action(raw.as_str()) {
                 controller.on_action(action, &mut guard);
                 if let Some(win) = weak.upgrade() {
-                    sync_window(&win, &guard, true);
+                    sync_window(&win, &mut guard, true);
                 }
             }
         });
@@ -125,12 +133,10 @@ fn wire_callbacks(
             let target = if raw.trim().is_empty() {
                 None
             } else if let Some(win) = weak.upgrade() {
-                let sf = f64::from(win.window().scale_factor()).max(1.0);
-                let pos = win.window().position();
-                let size = win.window().size();
-                let x = (f64::from(pos.x) / sf + (f64::from(size.width) / sf) * 0.42).round() as i32;
-                let y = (f64::from(pos.y) / sf + (f64::from(size.height) / sf) - 32.0).round() as i32;
-                Some(sf_protocol::Point { x, y })
+                native::frame(win.window()).map(|bar| Point {
+                    x: bar.x + (placement::BAR_WIDTH_PT * 2 / 5) as i32,
+                    y: bar.y + placement::BAR_HEIGHT_PT as i32 / 2,
+                })
             } else {
                 None
             };
@@ -151,22 +157,28 @@ fn wire_callbacks(
             let mut guard = state.lock().expect("hud state poisoned");
             guard.fast_mode = !guard.fast_mode;
             if let Some(win) = weak.upgrade() {
-                sync_window(&win, &guard, false);
+                sync_window(&win, &mut guard, false);
             }
         });
     }
 
     {
+        let dispatch = dispatch.clone();
+        window.on_toggle_bubbles(move || dispatch(HudAction::ToggleBubbles));
+    }
+
+    {
         let weak = window.as_weak();
-        let state = Arc::clone(&state);
-        window.on_toggle_memo_drawer(move || {
-            let mut guard = state.lock().expect("hud state poisoned");
-            guard.memo_drawer_open = !guard.memo_drawer_open;
+        window.on_drag_started(move || {
             if let Some(win) = weak.upgrade() {
-                sync_window(&win, &guard, false);
+                native::begin_drag(win.window());
             }
         });
     }
+
+    window.on_quit_requested(|| {
+        let _ = slint::quit_event_loop();
+    });
 
     {
         let dispatch = dispatch.clone();
@@ -185,31 +197,34 @@ fn wire_callbacks(
 
     {
         let dispatch = dispatch.clone();
-        window.on_add_memo(move |text, kind| {
-            dispatch(HudAction::AddMemo {
-                text: text.into(),
-                kind: HudMemoKind::parse_kind(kind.as_str()),
-            });
+        window.on_toggle_pin_bubble(move |id| {
+            dispatch(HudAction::TogglePinBubble { id: id.into() });
         });
     }
 
     {
         let dispatch = dispatch.clone();
-        window.on_toggle_pin_memo(move |id| {
-            dispatch(HudAction::TogglePinMemo { id: id.into() });
+        window.on_dismiss_bubble(move |id| {
+            dispatch(HudAction::DismissBubble { id: id.into() });
         });
     }
 
     {
         let dispatch = dispatch.clone();
-        window.on_delete_memo(move |id| {
-            dispatch(HudAction::DeleteMemo { id: id.into() });
-        });
+        window.on_dismiss_all_bubbles(move || dispatch(HudAction::DismissAllBubbles));
     }
 
     {
+        let weak = window.as_weak();
+        let state = Arc::clone(&state);
         let dispatch = dispatch.clone();
-        window.on_open_annotate(move || dispatch(HudAction::OpenAnnotate));
+        window.on_open_annotate(move || {
+            if let Some(win) = weak.upgrade() {
+                let mut guard = state.lock().expect("hud state poisoned");
+                place_bar(&win, &mut guard);
+            }
+            dispatch(HudAction::OpenAnnotate);
+        });
     }
 
     {
@@ -221,7 +236,7 @@ fn wire_callbacks(
             if guard.register_escape_tap(now_ms()) {
                 controller.on_action(HudAction::Stop, &mut guard);
                 if let Some(win) = weak.upgrade() {
-                    sync_window(&win, &guard, true);
+                    sync_window(&win, &mut guard, true);
                 }
             }
         });
@@ -234,7 +249,7 @@ fn wire_callbacks(
             let mut guard = state.lock().expect("hud state poisoned");
             guard.annotation.add_pointer_gesture(x0, y0, x1, y1, sw, sh);
             if let Some(win) = weak.upgrade() {
-                sync_window(&win, &guard, true);
+                sync_window(&win, &mut guard, true);
             }
         });
     }
@@ -257,7 +272,7 @@ fn wire_callbacks(
                 let mut guard = state.lock().expect("hud state poisoned");
                 guard.annotation.remove_mark(mark_id);
                 if let Some(win) = weak.upgrade() {
-                    sync_window(&win, &guard, true);
+                    sync_window(&win, &mut guard, true);
                 }
             }
         });
@@ -270,7 +285,7 @@ fn wire_callbacks(
             let mut guard = state.lock().expect("hud state poisoned");
             guard.annotation.undo();
             if let Some(win) = weak.upgrade() {
-                sync_window(&win, &guard, true);
+                sync_window(&win, &mut guard, true);
             }
         });
     }
@@ -280,9 +295,9 @@ fn wire_callbacks(
         let state = Arc::clone(&state);
         window.on_annotate_toggle_fold(move || {
             let mut guard = state.lock().expect("hud state poisoned");
-            guard.annotation.folded = !guard.annotation.folded;
+            guard.annotation.toggle_fold();
             if let Some(win) = weak.upgrade() {
-                sync_window(&win, &guard, false);
+                sync_window(&win, &mut guard, false);
             }
         });
     }
@@ -296,7 +311,7 @@ fn wire_callbacks(
                 guard.surface = HudSurfaceMode::Dock;
             }
             if let Some(win) = weak.upgrade() {
-                sync_window(&win, &guard, false);
+                sync_window(&win, &mut guard, false);
             }
         });
     }
@@ -310,7 +325,7 @@ fn wire_callbacks(
             guard.surface = HudSurfaceMode::Dock;
             if let Some(win) = weak.upgrade() {
                 win.set_annotate_summary_note(SharedString::default());
-                sync_window(&win, &guard, true);
+                sync_window(&win, &mut guard, true);
             }
         });
     }
@@ -322,7 +337,7 @@ fn wire_callbacks(
             let mut guard = state.lock().expect("hud state poisoned");
             guard.annotation.confirm_close = false;
             if let Some(win) = weak.upgrade() {
-                sync_window(&win, &guard, false);
+                sync_window(&win, &mut guard, false);
             }
         });
     }
@@ -336,7 +351,7 @@ fn wire_callbacks(
                 guard.surface = HudSurfaceMode::Dock;
             }
             if let Some(win) = weak.upgrade() {
-                sync_window(&win, &guard, false);
+                sync_window(&win, &mut guard, false);
             }
         });
     }
@@ -361,49 +376,38 @@ fn wire_callbacks(
             );
             if let Some(win) = weak.upgrade() {
                 win.set_annotate_summary_note(SharedString::default());
-                sync_window(&win, &guard, true);
+                sync_window(&win, &mut guard, true);
             }
         });
     }
 }
 
-fn sync_window(window: &HudWindow, state: &HudState, sync_marks_model: bool) {
+fn sync_window(window: &HudWindow, state: &mut HudState, sync_marks_model: bool) {
     window.set_dark_theme(state.dark);
+    window.set_glass_blur(native::supports_blur());
     window.set_phase_label(SharedString::from(state.phase.label()));
     window.set_phase_tone(state.phase.badge_tone());
     window.set_is_running(state.phase.is_active());
     window.set_status_detail(SharedString::from(state.status_detail.as_str()));
     window.set_fast_mode(state.fast_mode);
-    window.set_memo_open(state.memo_drawer_open);
-    window.set_annotate_open(state.surface == HudSurfaceMode::Annotate);
 
-    let chat_rows: Vec<ChatRow> = state
-        .messages
-        .iter()
-        .map(|msg| ChatRow {
-            id: SharedString::from(msg.id.as_str()),
-            role: SharedString::from(msg.role.as_str()),
-            text: SharedString::from(msg.text.as_str()),
-            badge: SharedString::from(msg.badge.as_str()),
-            status: SharedString::from(msg.status.as_str()),
-            ok: msg.ok,
-            failed: msg.failed,
-        })
-        .collect();
-    window.set_messages(ModelRc::from(Rc::new(VecModel::from(chat_rows))));
-
-    let memo_rows: Vec<MemoRow> = state
-        .sorted_memos()
+    let bubble_rows: Vec<BubbleRow> = bubbles::project_bubbles(state)
         .into_iter()
-        .map(|memo| MemoRow {
-            id: SharedString::from(memo.id),
-            kind: SharedString::from(memo.kind.label_ko()),
-            text: SharedString::from(memo.text),
-            pinned: memo.pinned,
-            timestamp: SharedString::from(memo.timestamp),
+        .map(|bubble| BubbleRow {
+            id: SharedString::from(bubble.id),
+            tone: SharedString::from(bubble.tone.as_str()),
+            label: SharedString::from(bubble.label),
+            text: SharedString::from(bubble.text),
+            status: SharedString::from(bubble.status),
+            ok: bubble.ok,
+            failed: bubble.failed,
+            pinned: bubble.pinned,
         })
         .collect();
-    window.set_memos(ModelRc::from(Rc::new(VecModel::from(memo_rows))));
+    window.set_bubble_count(i32::try_from(bubble_rows.len()).unwrap_or(i32::MAX));
+    window.set_bubbles(ModelRc::from(Rc::new(VecModel::from(bubble_rows))));
+    window.set_bubbles_open(state.bubbles_open);
+    window.set_bubbles_unread(state.bubbles_unread);
 
     match &state.confirmation {
         Some(confirm) => {
@@ -444,6 +448,111 @@ fn sync_window(window: &HudWindow, state: &HudState, sync_marks_model: bool) {
             .collect();
         window.set_annotate_marks(ModelRc::from(Rc::new(VecModel::from(mark_rows))));
     }
+
+    sync_surface(window, state);
+}
+
+fn place_when_mapped(window: &HudWindow, state: Arc<Mutex<HudState>>) {
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        if let Some(win) = weak.upgrade() {
+            let mut guard = state.lock().expect("hud state poisoned");
+            guard.bar_placed = None;
+            place_bar(&win, &mut guard);
+        }
+    });
+}
+
+fn sync_surface(window: &HudWindow, state: &mut HudState) {
+    let was_annotating = window.get_annotate_open();
+    match state.surface {
+        HudSurfaceMode::Capturing => native::set_veiled(window.window(), true),
+        HudSurfaceMode::Annotate => {
+            if !was_annotating {
+                let display = state.display_bounds;
+                native::set_veiled(window.window(), true);
+                window.set_display_width(display.w as f32);
+                window.set_display_height(display.h as f32);
+                window.set_annotate_open(true);
+                native::cover_display(window.window(), display);
+                reveal_after_settle(window);
+            }
+        }
+        HudSurfaceMode::Dock => {
+            if was_annotating {
+                native::set_veiled(window.window(), true);
+                window.set_annotate_open(false);
+                window.set_annotate_frame(Image::default());
+                state.bar_placed = None;
+                reveal_after_settle(window);
+            }
+            place_bar(window, state);
+        }
+    }
+}
+
+fn reveal_after_settle(window: &HudWindow) {
+    let weak = window.as_weak();
+    slint::Timer::single_shot(SURFACE_SETTLE, move || {
+        if let Some(win) = weak.upgrade() {
+            native::set_veiled(win.window(), false);
+            native::refresh_shadow(win.window());
+        }
+    });
+}
+
+fn track_dragged_bar(window: &HudWindow, state: &mut HudState) {
+    if state.surface != HudSurfaceMode::Dock {
+        return;
+    }
+    let Some(placed) = state.bar_placed else {
+        return;
+    };
+    let Some(frame) = native::frame(window.window()) else {
+        return;
+    };
+    if (frame.x - placed.x).abs() > 1 || (frame.y - placed.y).abs() > 1 {
+        let moved = Point {
+            x: frame.x,
+            y: frame.y,
+        };
+        state.bar_anchor = Some(moved);
+        state.bar_placed = Some(moved);
+    }
+}
+
+fn place_bar(window: &HudWindow, state: &mut HudState) {
+    track_dragged_bar(window, state);
+    let anchor = state
+        .bar_anchor
+        .unwrap_or_else(|| placement::default_bar_origin(state.display_bounds));
+    let bar = Rect::new(
+        anchor.x,
+        anchor.y,
+        placement::BAR_WIDTH_PT,
+        placement::BAR_HEIGHT_PT,
+    );
+    if let Some(index) = placement::display_for_bar(&state.displays, bar) {
+        state.display_bounds = state.displays[index];
+    }
+    let confirm_height = window.get_confirm_extent().ceil().max(0.0) as u32;
+    let stack_height = placement::stack_max_height(state.display_bounds, confirm_height);
+    window.set_stack_max_height(stack_height as f32);
+    let height = window.get_floating_height().ceil().max(1.0) as u32;
+    let origin = placement::lifted_origin(state.display_bounds, anchor, height);
+    if state.bar_placed.is_none() {
+        native::show_floating(window.window(), origin);
+    } else if state.bar_placed != Some(origin) {
+        native::move_floating(window.window(), origin);
+    }
+    state.bar_anchor = Some(anchor);
+    state.bar_placed = Some(origin);
+    let weak = window.as_weak();
+    slint::Timer::single_shot(SURFACE_SETTLE, move || {
+        if let Some(win) = weak.upgrade() {
+            native::refresh_shadow(win.window());
+        }
+    });
 }
 
 fn now_ms() -> i64 {

@@ -1,0 +1,32 @@
+name: Feature Request / Architecture RFC
+description: Propose a new capability, OS backend improvement, HUD workflow, or engine driver
+labels: ["enhancement", "rfc"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem & Motivation
+      description: What real desktop workflow bottleneck, UX gap, or OS limitation does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design & 3-OS Impact
+      description: Describe crate boundaries, data shapes, and behavior on macOS, Linux, and Windows.
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety & Privacy Considerations
+      description: Any impact on SafetyGate, secure-field masking, shell execution, or screenshot capture?
+    validations:
+      required: false
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification & Benchmark Plan
+      description: How will behavior and latency/token impact be tested and measured?
+    validations:
+      required: true

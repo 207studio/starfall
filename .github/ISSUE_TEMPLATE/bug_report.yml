@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a crash, perception/targeting miss, safety bug, HUD issue, or OS parity failure
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of what happened vs what you expected.
+    validations:
+      required: true
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Affected Crate / Surface
+      options:
+        - sf-os (AX / Capture / Input)
+        - sf-perception (Diff / SoM / KO-EN Resolver)
+        - sf-overlay (Gold Border / Bot Cursor HUD)
+        - sf-hud (Slint 1.19 Chat / Memo / Annotation)
+        - sf-engine (Aether / Codex / Claude / Gemini / ACP / HTTP)
+        - sf-runtime (Brain / SkillCache / MemoStore / MCP / Server)
+        - sf-safety (SafetyGate / KillSwitch / HeldGuard)
+        - sf-cli (CLI commands)
+        - Other / Unsure
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: OS, Architecture & Target App
+      placeholder: "e.g. macOS 15 aarch64 (Retina 2560x1600), target app: ego lite / Calculator"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`starfall doctor` Output"
+      description: Paste output of `starfall doctor` (redact any personal host details).
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducer & Logs
+      description: Exact command, engine/model flags, and stderr/stdout trace.
+    validations:
+      required: true

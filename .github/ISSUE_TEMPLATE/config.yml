@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/207studio/starfall/security/advisories/new
+    about: Please report security or safety-gate vulnerabilities privately instead of opening a public issue.
+  - name: Architecture & Benchmarks Docs
+    url: https://github.com/207studio/starfall/blob/main/ARCHITECTURE.md
+    about: Read the 10-crate design and reproduction guide before filing an RFC.

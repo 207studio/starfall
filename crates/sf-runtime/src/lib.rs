@@ -6,6 +6,7 @@ pub mod constellation;
 pub mod decider;
 pub mod display_lock;
 pub mod mcp;
+pub mod memo;
 pub mod profile;
 pub mod readiness;
 pub mod server;
@@ -29,6 +30,7 @@ pub use constellation::{
 };
 pub use decider::{DoneCheck, LocalDecider};
 pub use display_lock::{DisplayLockGuard, DisplayLockTable};
+pub use memo::{MemoEntry, MemoKind, MemoStore};
 pub use profile::{
     BrowserAction, BrowserExecutor, LocalShellExecutor, MockBrowserExecutor, MockShellExecutor,
     ProfileStep, ShellExecutor, StepReceipt, classify_step_profile, fingerprint,

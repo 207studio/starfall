@@ -82,6 +82,7 @@ pub struct AdaptiveBudget {
     pub extension_step: u32,
     pub extensions_used: u32,
     pub max_context_tokens: usize,
+    pub enforce_context_limit: bool,
     pub context_tokens_used: usize,
     pub stagnation_limit: u32,
     pub consecutive_no_progress: u32,
@@ -104,6 +105,7 @@ impl AdaptiveBudget {
             extension_step: extension_step.clamp(1, 16),
             extensions_used: 0,
             max_context_tokens: max_context_tokens.clamp(256, ABSOLUTE_MAX_CONTEXT_TOKENS),
+            enforce_context_limit: true,
             context_tokens_used: 0,
             stagnation_limit: stagnation_limit.clamp(1, 16),
             consecutive_no_progress: 0,
@@ -111,9 +113,14 @@ impl AdaptiveBudget {
         }
     }
 
+    pub fn with_context_limit_enforced(mut self, enforce: bool) -> Self {
+        self.enforce_context_limit = enforce;
+        self
+    }
+
     pub fn record_context_tokens(&mut self, tokens: usize) -> bool {
         self.context_tokens_used = self.context_tokens_used.saturating_add(tokens);
-        self.context_tokens_used >= self.max_context_tokens
+        self.enforce_context_limit && self.context_tokens_used >= self.max_context_tokens
     }
 
     pub fn should_compact_history(&self) -> bool {
@@ -145,7 +152,7 @@ impl AdaptiveBudget {
             self.consecutive_no_progress = self.consecutive_no_progress.saturating_add(1);
         }
 
-        if self.context_tokens_used >= self.max_context_tokens {
+        if self.enforce_context_limit && self.context_tokens_used >= self.max_context_tokens {
             return BudgetDecision::Stop(StopReason::ContextLimitReached);
         }
         if self.consecutive_no_progress >= self.stagnation_limit {
@@ -427,6 +434,14 @@ mod tests {
         assert_eq!(
             ctx.evaluate_turn_end(1, InputMode::Background, true, false, true, vec!["a".into()]),
             BudgetDecision::Stop(StopReason::ContextLimitReached)
+        );
+
+        let mut unbounded = AdaptiveBudget::new(4, 12, 2, 500, 3).with_context_limit_enforced(false);
+        assert!(!unbounded.record_context_tokens(50_000));
+        assert!(unbounded.should_compact_history());
+        assert_eq!(
+            unbounded.evaluate_turn_end(1, InputMode::Drive, true, false, true, vec!["a".into()]),
+            BudgetDecision::Continue
         );
     }
 

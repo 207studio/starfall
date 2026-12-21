@@ -2,8 +2,8 @@ use crate::{
     ABSOLUTE_MAX_TURNS, AdaptiveBudget, AuditPhase, AuditReceipt, BrowserExecutor, BudgetDecision,
     CompletionGate, DEFAULT_EXTENSION_STEP, DEFAULT_HARD_MAX_TURNS, DEFAULT_MAX_CONTEXT_TOKENS,
     DEFAULT_STAGNATION_LIMIT, DEFAULT_TRANSIENT_RETRIES, DisplayLockTable, EvidenceBundle,
-    PartialReplanTracker, Principal, ProfileStep, ReceiptSink, ShellExecutor, SkillCache,
-    StepReceipt,
+    MemoKind, MemoStore, PartialReplanTracker, Principal, ProfileStep, ReceiptSink, ShellExecutor,
+    SkillCache, StepReceipt,
     adaptive::{
         COMPACT_KEEP_STEPS, command_signature, compact_steps, format_step, format_step_detail,
         push_bounded_note, push_bounded_step,
@@ -490,6 +490,7 @@ pub struct StarfallBrain {
     browser: Option<Arc<dyn BrowserExecutor>>,
     role_plan: Option<RolePlan>,
     skills: SkillCache,
+    memo: MemoStore,
     overlay: OverlayHandle,
 }
 
@@ -924,6 +925,32 @@ fn action_target_rect(cmd: &ActionCommand, tree: &UiTreeSnapshot) -> Option<Rect
     }
 }
 
+fn action_cursor_point(
+    cmd: &ActionCommand,
+    target: Option<Rect>,
+    window: Option<Rect>,
+) -> Option<Point> {
+    match cmd {
+        ActionCommand::Click { x, y, .. }
+        | ActionCommand::DoubleClick { x, y }
+        | ActionCommand::Scroll { x, y, .. } => Some(Point { x: *x, y: *y }),
+        ActionCommand::Drag { x2, y2, .. } => Some(Point { x: *x2, y: *y2 }),
+        _ => target
+            .map(Rect::center)
+            .or_else(|| window.map(Rect::center)),
+    }
+}
+
+fn action_is_click(cmd: &ActionCommand) -> bool {
+    matches!(
+        cmd,
+        ActionCommand::Click { .. }
+            | ActionCommand::DoubleClick { .. }
+            | ActionCommand::ClickRef { .. }
+            | ActionCommand::ClickTarget { .. }
+    )
+}
+
 fn portable_target_label(
     target_ref: &str,
     tree: &UiTreeSnapshot,
@@ -1142,8 +1169,18 @@ impl StarfallBrain {
             browser: None,
             role_plan: None,
             skills: SkillCache::new(),
+            memo: MemoStore::new(),
             overlay: OverlayHandle::noop(),
         }
+    }
+
+    pub fn with_memo_store(mut self, memo: MemoStore) -> Self {
+        self.memo = memo;
+        self
+    }
+
+    pub fn memo_store(&self) -> &MemoStore {
+        &self.memo
     }
 
     pub fn with_overlay(mut self, overlay: OverlayHandle) -> Self {
@@ -1155,12 +1192,15 @@ impl StarfallBrain {
         &self.overlay
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn overlay_show(
         &self,
         run: &Run,
         tree: &UiTreeSnapshot,
         window: Option<Rect>,
         target: Option<Rect>,
+        cursor: Option<Point>,
+        click_ripple: bool,
         phase: OverlayPhase,
         label: impl Into<String>,
     ) {
@@ -1170,10 +1210,12 @@ impl StarfallBrain {
         let elapsed_ms = run.started_at.elapsed().as_millis() as u64;
         let secs = elapsed_ms as f64 / 1000.0;
         let text = format!("✦ STARFALL · {} · {:.1}s · Esc×2", label.into(), secs);
-        self.overlay.show(
+        self.overlay.show_with_cursor(
             display_rect_for(tree),
             window,
             target,
+            cursor,
+            click_ripple,
             phase,
             text,
             elapsed_ms,
@@ -1890,6 +1932,8 @@ impl StarfallBrain {
         let max_context_tokens = request
             .max_context_tokens
             .unwrap_or(self.config.max_context_tokens);
+        let enforce_context_limit = request.max_context_tokens.is_some()
+            || self.config.max_context_tokens != DEFAULT_MAX_CONTEXT_TOKENS;
         let stagnation_limit = request
             .stagnation_limit
             .unwrap_or(self.config.stagnation_limit);
@@ -1899,7 +1943,8 @@ impl StarfallBrain {
             self.config.extension_step,
             max_context_tokens,
             stagnation_limit,
-        );
+        )
+        .with_context_limit_enforced(enforce_context_limit);
 
         self.killswitch.reset();
         self.pause_requested.store(false, Ordering::SeqCst);
@@ -2342,11 +2387,15 @@ impl StarfallBrain {
                         },
                     );
                     if let Some(tree_ref) = cached_tree.as_ref() {
+                        let tgt = action_target_rect(&resolved_cmd, tree_ref);
+                        let cursor = action_cursor_point(&resolved_cmd, tgt, None);
                         self.overlay_show(
                             run,
                             tree_ref,
                             None,
-                            action_target_rect(&resolved_cmd, tree_ref),
+                            tgt,
+                            cursor,
+                            action_is_click(&resolved_cmd),
                             OverlayPhase::SkillReplay,
                             format!("SKILL #{seq} · {}", format_step_detail(step)),
                         );
@@ -2533,7 +2582,7 @@ impl StarfallBrain {
                 .clone();
             dirty_seen |= turn > 1 && !packet.dirty_rects.is_empty();
 
-            let turn_ctx_tokens = used.max(estimate_text_tokens(&obs.text));
+            let turn_ctx_tokens = used.max(estimate_text_tokens(&obs.text).min(2_400));
             let ctx_exceeded = run.budget.record_context_tokens(turn_ctx_tokens);
             run.status.context_tokens_used = Some(run.budget.context_tokens_used);
             if run.budget.should_compact_history() {
@@ -2572,16 +2621,27 @@ impl StarfallBrain {
                 }
                 last_app_name = tree.app_name.clone();
             }
+            let mut last_cursor: Option<Point> = window_rect.map(Rect::center);
             self.overlay_show(
                 run,
                 &tree,
                 window_rect,
                 None,
+                last_cursor,
+                false,
                 OverlayPhase::Thinking,
                 format!("Turn {turn} · {} · Thinking", tree.app_name),
             );
             while let Ok(note) = run.guidance.try_recv() {
                 push_bounded_note(&mut run.notes, &note);
+                if req.mode != InputMode::DryRun {
+                    self.memo.add(
+                        MemoKind::Steer,
+                        &note,
+                        false,
+                        (!tree.app_name.is_empty()).then_some(tree.app_name.as_str()),
+                    );
+                }
                 recovery.steered = true;
                 if is_demo {
                     req.task = note;
@@ -2661,10 +2721,14 @@ impl StarfallBrain {
                     None
                 };
 
+                let memo_snap = allow_desktop_fallback
+                    .then(|| self.memo.format_prompt_context())
+                    .flatten();
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let (consume_result, plan_res, drain_timed_out) = {
                     let plan_fut = async {
                     if let Some(tracked) = session.as_mut() {
+                        tracked.engine.set_memo_context(memo_snap);
                         let ctx = PlanContext {
                             task: &prompt_text,
                             tree: &plan_tree,
@@ -3147,11 +3211,21 @@ impl StarfallBrain {
                                 );
                                 return Ok(StepDisposition::ReturnOk);
                             };
+                            let confirm_tgt = action_target_rect(&resolved_cmd, &tree);
+                            let confirm_cursor = action_cursor_point(
+                                &resolved_cmd,
+                                confirm_tgt,
+                                window_rect,
+                            )
+                            .or(last_cursor);
+                            last_cursor = confirm_cursor;
                             self.overlay_show(
                                 run,
                                 &tree,
                                 window_rect,
-                                action_target_rect(&resolved_cmd, &tree),
+                                confirm_tgt,
+                                confirm_cursor,
+                                false,
                                 OverlayPhase::Confirming,
                                 format!("Confirm · {}", verdict.reason),
                             );
@@ -3242,11 +3316,17 @@ impl StarfallBrain {
                                     | ActionCommand::Note { .. }
                             )
                         {
+                            let tgt = action_target_rect(&resolved_cmd, &tree);
+                            let cursor =
+                                action_cursor_point(&resolved_cmd, tgt, window_rect).or(last_cursor);
+                            last_cursor = cursor;
                             self.overlay_show(
                                 run,
                                 &tree,
                                 window_rect,
-                                action_target_rect(&resolved_cmd, &tree),
+                                tgt,
+                                cursor,
+                                action_is_click(&resolved_cmd),
                                 OverlayPhase::Acting,
                                 format!("#{seq} {}", format_step_detail(&cmd)),
                             );
@@ -3395,7 +3475,19 @@ impl StarfallBrain {
                             };
                             recovery.push_log(log_entry);
                             match &cmd {
-                                ActionCommand::Note { text } | ActionCommand::Say { text } => {
+                                ActionCommand::Note { text } => {
+                                    push_bounded_note(&mut run.notes, text);
+                                    if req.mode != InputMode::DryRun {
+                                        self.memo.add(
+                                            MemoKind::Note,
+                                            text,
+                                            false,
+                                            (!tree.app_name.is_empty())
+                                                .then_some(tree.app_name.as_str()),
+                                        );
+                                    }
+                                }
+                                ActionCommand::Say { text } => {
                                     push_bounded_note(&mut run.notes, text);
                                 }
                                 _ => {}
@@ -3552,6 +3644,8 @@ impl StarfallBrain {
                                 &tree,
                                 window_rect,
                                 None,
+                                last_cursor,
+                                false,
                                 OverlayPhase::Done,
                                 format!("Done · {summary}"),
                             );
@@ -3574,6 +3668,8 @@ impl StarfallBrain {
                                 &tree,
                                 window_rect,
                                 None,
+                                last_cursor,
+                                false,
                                 OverlayPhase::Done,
                                 "Done",
                             );

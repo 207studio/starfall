@@ -4189,5 +4189,128 @@ respond 'type @e1 \"Ada\"\nclick @e2\ndone \"ref run ok\"'"#,
             assert_eq!(cli.counts()?, (1, 1));
             Ok(())
         }
+
+        #[tokio::test]
+        async fn persistent_memo_is_injected_into_prompt_and_records_agent_notes() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+case "$frame" in
+*"AgentMemo:"*"Use hstn for cargo"*)
+    respond 'note \"Verified build passes\"\ndone \"memo ok\"';;
+*) respond 'fail \"missing agent memo in prompt\"';;
+esac"#,
+            )?;
+            let memo = crate::MemoStore::new();
+            memo.add(
+                crate::MemoKind::Finding,
+                "Use hstn for cargo",
+                true,
+                Some("Antigravity"),
+            );
+            let brain = StarfallBrain::with_registry(
+                Arc::new(MockOsBackend::new()),
+                BrainConfig::default(),
+                cli.registry.clone(),
+            )
+            .with_memo_store(memo.clone());
+            let mut req = cli.request("Check memo integration");
+            req.mode = InputMode::Drive;
+            let status = run(&brain, req).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "memo ok");
+            assert!(
+                memo.list()
+                    .iter()
+                    .any(|e| e.kind == crate::MemoKind::Note && e.text == "Verified build passes")
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn default_run_never_stops_on_artificial_context_token_ceiling() -> Result<()> {
+            struct HugeTreeBackend(Arc<MockOsBackend>);
+            impl OsBackend for HugeTreeBackend {
+                fn os_name(&self) -> &'static str {
+                    self.0.os_name()
+                }
+                fn check_permissions(&self, prompt: bool) -> sf_protocol::PermissionState {
+                    self.0.check_permissions(prompt)
+                }
+                fn displays(&self) -> Result<Vec<sf_protocol::DisplayInfo>> {
+                    self.0.displays()
+                }
+                fn windows(&self, target_app: Option<&str>) -> Result<Vec<sf_os::WindowInfo>> {
+                    self.0.windows(target_app)
+                }
+                fn capture_tree(
+                    &self,
+                    target_app: Option<&str>,
+                    max_nodes: usize,
+                ) -> Result<UiTreeSnapshot> {
+                    let mut tree = self.0.capture_tree(target_app, max_nodes)?;
+                    for i in 0..400 {
+                        tree.nodes.push(sf_protocol::UiNode {
+                            ref_id: format!("@e{}", i + 10),
+                            role: sf_protocol::UiRole::StaticText,
+                            name: format!("DOM element payload {i} {}", "abcdefghij".repeat(6)),
+                            bounds: Rect::new(10, 10, 100, 20),
+                            enabled: true,
+                            focused: false,
+                            secure: false,
+                            value: None,
+                            actions: Vec::new(),
+                            children_count: 0,
+                        });
+                    }
+                    Ok(tree)
+                }
+                fn capture_screen(
+                    &self,
+                    display_id: Option<u32>,
+                    exclude_bundle_ids: &[String],
+                ) -> Result<sf_os::RawFrame> {
+                    self.0.capture_screen(display_id, exclude_bundle_ids)
+                }
+                fn execute(
+                    &self,
+                    cmd: &ActionCommand,
+                    mode: InputMode,
+                    tree: Option<&UiTreeSnapshot>,
+                    target_app: Option<&str>,
+                ) -> Result<sf_os::ExecOutcome> {
+                    self.0.execute(cmd, mode, tree, target_app)
+                }
+                fn release_all(&self) -> Result<()> {
+                    self.0.release_all()
+                }
+            }
+
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'type @e1 \"step1\"'
+receive
+respond 'type @e1 \"step2\"'
+receive
+respond 'type @e1 \"step3\"'
+receive
+respond 'done \"all turns completed\"'"#,
+            )?;
+            let brain = StarfallBrain::with_registry(
+                Arc::new(HugeTreeBackend(Arc::new(MockOsBackend::new()))),
+                BrainConfig::default(),
+                cli.registry.clone(),
+            );
+            let mut req = cli.request("Multi-turn heavy DOM task");
+            req.mode = InputMode::Drive;
+            req.max_turns = 8;
+            req.max_context_tokens = None;
+            let status = run(&brain, req).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "all turns completed");
+            assert_eq!(cli.counts()?, (1, 4));
+            Ok(())
+        }
     }
 }

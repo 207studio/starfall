@@ -121,6 +121,14 @@ pub(crate) fn valid_ref(s: &str) -> bool {
         .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
+pub(crate) fn valid_mark_ref(s: &str) -> bool {
+    s.strip_prefix("@m").is_some_and(|id| {
+        !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && id.parse::<u32>().is_ok_and(|n| n > 0)
+    })
+}
+
 fn click_args(args: &[&str]) -> Option<(MouseButton, u8)> {
     let (button, rest) = match args {
         ["left", rest @ ..] => (MouseButton::Left, rest),
@@ -272,12 +280,18 @@ pub fn parse_line(line: &str) -> Option<ActionCommand> {
         }
         "type" if rest.starts_with('@') => {
             let (id, text) = rest.split_once(char::is_whitespace)?;
-            if !valid_ref(id) {
+            if valid_ref(id) {
+                TypeRef {
+                    target_ref: id.into(),
+                    text: quoted(text.trim())?,
+                }
+            } else if valid_mark_ref(id) {
+                TypeTarget {
+                    target: id.into(),
+                    text: quoted(text.trim())?,
+                }
+            } else {
                 return None;
-            }
-            TypeRef {
-                target_ref: id.into(),
-                text: quoted(text.trim())?,
             }
         }
         "type" => Type {
@@ -327,8 +341,19 @@ pub fn parse_line(line: &str) -> Option<ActionCommand> {
                         count,
                     }
                 }
+                ("click", [id, args @ ..]) if valid_mark_ref(id) => {
+                    let (button, count) = click_args(args)?;
+                    ClickTarget {
+                        target: (*id).into(),
+                        button,
+                        count,
+                    }
+                }
                 ("focus", [id]) if valid_ref(id) => FocusRef {
                     target_ref: (*id).into(),
+                },
+                ("focus", [id]) if valid_mark_ref(id) => FocusTarget {
+                    target: (*id).into(),
                 },
                 ("click", [x, y, args @ ..]) => {
                     let (button, count) = click_args(args)?;
@@ -643,6 +668,84 @@ mod tests {
             "type_at \"Search\" \"x\" extra",
         ] {
             assert_eq!(parse_line(malformed), None, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn som_mark_refs_parse_into_semantic_targets_and_reject_invalid() {
+        assert!(valid_mark_ref("@m1"));
+        assert!(valid_mark_ref("@m12"));
+        assert!(!valid_ref("@m1"));
+        assert!(!valid_mark_ref("@e1"));
+        for bad in ["@m", "@m0", "@m00", "@mabc", "@m+1", "@m-1", "@m99999999999"] {
+            assert!(!valid_mark_ref(bad), "{bad}");
+        }
+
+        let mut p = LineCommandParser::new();
+        let commands = p.push(
+            "click @m1\n\
+             click @m12 right x2\n\
+             click @m2 x2\n\
+             click @m5 middle\n\
+             focus @m4\n\
+             type @m3 \"한글\"\n\
+             type @m7 “안녕”\n",
+        );
+        assert_eq!(
+            commands,
+            [
+                ClickTarget {
+                    target: "@m1".into(),
+                    button: MouseButton::Left,
+                    count: 1,
+                },
+                ClickTarget {
+                    target: "@m12".into(),
+                    button: MouseButton::Right,
+                    count: 2,
+                },
+                ClickTarget {
+                    target: "@m2".into(),
+                    button: MouseButton::Left,
+                    count: 2,
+                },
+                ClickTarget {
+                    target: "@m5".into(),
+                    button: MouseButton::Middle,
+                    count: 1,
+                },
+                FocusTarget {
+                    target: "@m4".into(),
+                },
+                TypeTarget {
+                    target: "@m3".into(),
+                    text: "한글".into(),
+                },
+                TypeTarget {
+                    target: "@m7".into(),
+                    text: "안녕".into(),
+                },
+            ]
+        );
+
+        for invalid in [
+            "click @m0",
+            "click @m",
+            "click @mabc",
+            "click @m1 bogus",
+            "click @m1 x0",
+            "focus @m0",
+            "focus @m",
+            "focus @mabc",
+            "focus @m4 extra",
+            "type @m0 \"hi\"",
+            "type @m \"hi\"",
+            "type @mabc \"hi\"",
+            "type @m3 bare",
+            "type @m3 \"hi\" extra",
+            "type @m3",
+        ] {
+            assert_eq!(parse_line(invalid), None, "{invalid}");
         }
     }
 }

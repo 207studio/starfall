@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 450" width="1200" height="450" role="img" aria-label="Starfall v0.3.1 Measured Speedup and Token Efficiency Benchmarks (Light)">
+  <defs>
+    <linearGradient id="panelBgL" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FCF9F2"/>
+      <stop offset="100%" stop-color="#F3ECDC"/>
+    </linearGradient>
+    <linearGradient id="barGoldL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D4A024"/>
+      <stop offset="100%" stop-color="#B47B09"/>
+    </linearGradient>
+    <linearGradient id="barGreenL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="barSkyL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="450" rx="20" fill="url(#panelBgL)"/>
+  <rect x="1.5" y="1.5" width="1197" height="447" rx="18.5" fill="none" stroke="#D8CEB8" stroke-width="2"/>
+
+  <text x="40" y="44" fill="#12213A" font-family="system-ui,-apple-system,sans-serif" font-size="20" font-weight="800">Measured Performance Progression (macOS arm64, Release · v0.3.1)</text>
+  <text x="40" y="66" fill="#475569" font-family="system-ui,-apple-system,sans-serif" font-size="13">Real live desktop E2E runs (Calculator + X Browser Workflows) &amp; host microbenchmarks (lower is better)</text>
+
+  <g transform="translate(40, 92)">
+    <rect x="0" y="0" width="546" height="324" rx="14" fill="#FFFFFF" stroke="#E2D9C5"/>
+    <text x="22" y="32" fill="#9A6B0A" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12.5" font-weight="700">1. LIVE MACOS E2E WALL CLOCK (LOWER IS FASTER)</text>
+
+    <text x="22" y="68" fill="#334155" font-family="system-ui,sans-serif" font-size="12.5" font-weight="600">Calculator Cold — v0.1.0 (Codex default)</text>
+    <rect x="22" y="76" width="420" height="20" rx="5" fill="#CBD5E1"/>
+    <text x="452" y="91" fill="#334155" font-family="ui-monospace,monospace" font-size="12.5" font-weight="700">22.26 s</text>
+
+    <text x="22" y="118" fill="#334155" font-family="system-ui,sans-serif" font-size="12.5" font-weight="600">Calculator Cold — v0.2.0 (Codex Warp)</text>
+    <rect x="22" y="126" width="151" height="20" rx="5" fill="url(#barSkyL)"/>
+    <text x="183" y="141" fill="#0369A1" font-family="ui-monospace,monospace" font-size="12.5" font-weight="700">7.99 s (2.79×)</text>
+
+    <text x="22" y="168" fill="#12213A" font-family="system-ui,sans-serif" font-size="12.5" font-weight="700">Calculator Cold — v0.3.1 (Aether Warp + Cursor)</text>
+    <rect x="22" y="176" width="64" height="20" rx="5" fill="url(#barGoldL)"/>
+    <text x="96" y="191" fill="#9A6B0A" font-family="ui-monospace,monospace" font-size="12.5" font-weight="800">3.39 s (6.57× · 1 turn)</text>
+
+    <text x="22" y="218" fill="#047857" font-family="system-ui,sans-serif" font-size="12.5" font-weight="700">Hot Verified SkillCache Replay (0 LLM Tokens)</text>
+    <rect x="22" y="226" width="16" height="20" rx="5" fill="url(#barGreenL)"/>
+    <text x="48" y="241" fill="#047857" font-family="ui-monospace,monospace" font-size="12.5" font-weight="800">0.84 s (26.5× vs v0.1.0)</text>
+
+    <line x1="22" y1="262" x2="524" y2="262" stroke="#E2D9C5" stroke-width="1"/>
+    <text x="22" y="286" fill="#475569" font-family="ui-monospace,monospace" font-size="12">Live X Delete + Repost:</text>
+    <text x="210" y="286" fill="#9A6B0A" font-family="ui-monospace,monospace" font-size="12.5" font-weight="800">91.67 s (post) → 26.24 s (3.49×, 2× work)</text>
+    <text x="22" y="308" fill="#475569" font-family="ui-monospace,monospace" font-size="12">Live X Video Attach E2E:</text>
+    <text x="210" y="308" fill="#047857" font-family="ui-monospace,monospace" font-size="12.5" font-weight="800">22.89 s attach · 35.64 s full upload+post</text>
+  </g>
+
+  <g transform="translate(614, 92)">
+    <rect x="0" y="0" width="546" height="324" rx="14" fill="#FFFFFF" stroke="#E2D9C5"/>
+    <text x="22" y="32" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,monospace" font-size="12.5" font-weight="700">2. PERCEPTION TOKENS &amp; RETINA PIPELINE</text>
+
+    <text x="22" y="72" fill="#334155" font-family="system-ui,sans-serif" font-size="13" font-weight="600">Full-Screen Vision Baseline (per turn)</text>
+    <rect x="22" y="82" width="420" height="22" rx="6" fill="#CBD5E1"/>
+    <text x="452" y="98" fill="#334155" font-family="ui-monospace,monospace" font-size="12.5" font-weight="700">14,000 tok</text>
+
+    <text x="22" y="126" fill="#334155" font-family="system-ui,sans-serif" font-size="13" font-weight="600">1fps Video Stream Baseline</text>
+    <rect x="22" y="136" width="360" height="22" rx="6" fill="#94A3B8"/>
+    <text x="392" y="152" fill="#334155" font-family="ui-monospace,monospace" font-size="12.5" font-weight="700">12,000 tok</text>
+
+    <text x="22" y="180" fill="#047857" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Starfall AX Delta + Dirty Tile JPEG</text>
+    <rect x="22" y="190" width="14" height="22" rx="5" fill="url(#barGreenL)"/>
+    <text x="46" y="206" fill="#047857" font-family="ui-monospace,monospace" font-size="13" font-weight="800">340 tok (41.2× fewer)</text>
+
+    <line x1="22" y1="230" x2="524" y2="230" stroke="#E2D9C5" stroke-width="1"/>
+
+    <text x="22" y="256" fill="#475569" font-family="ui-monospace,monospace" font-size="12">SoM 2560×1600→1280×800 + JPEG:</text>
+    <text x="302" y="256" fill="#9A6B0A" font-family="ui-monospace,monospace" font-size="12.5" font-weight="800">201 ms → 8.54 ms (23.5×↑)</text>
+
+    <text x="22" y="282" fill="#475569" font-family="ui-monospace,monospace" font-size="12">Pixel ChangeGate (2560×1600):</text>
+    <text x="302" y="282" fill="#0369A1" font-family="ui-monospace,monospace" font-size="12.5" font-weight="800">0.105 ms (105.38 µs)</text>
+
+    <text x="22" y="308" fill="#475569" font-family="ui-monospace,monospace" font-size="12">Chromium Web DOM AX Unlock:</text>
+    <text x="302" y="308" fill="#047857" font-family="ui-monospace,monospace" font-size="12.5" font-weight="800">~25 → 695 nodes (1.00 cov)</text>
+  </g>
+</svg>

@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to **Starfall** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Living Eye-Tracking Bot Cursor (`sf-overlay`)**: Constellation-inspired `byeol` gold star bot cursor with live 30Hz eye tracking toward the owner's cursor or HUD chat composer (`gaze`), natural 4.2s blink cadence, click ripple bursts, and phase expressions.
+- **3-OS Rust + Slint 1.19 HUD (`sf-ui-theme`, `sf-hud`)**: Standalone `starfall-hud` app across macOS, Linux, and Windows featuring floating chat + live mid-run steering, docked persistent Agent Memo drawer, and Constellation Layout A 320px auto-dodging corner screen annotation mode.
+- **Persistent Agent Memo (`sf-runtime::memo`, `starfall memo`)**: Atomic `~/.cache/starfall/memo.json` working memory with pin preservation, secret filtering, automatic `note`/`steer`/`annotation` capture, and delta-hashed prompt injection (`EngineSession::set_memo_context`).
+- **Aether Warp Engine Integration (`sf-engine`, `sf-cli`)**: OAuth-first provider selection in `AetherBridge`, `service_tier="priority"`, `billing_mode="subscription"`, compact 120-node ranked prompts, and `starfall run --fast` auto-routing to Aether (`4.38 s` cold E2E on macOS).
+- **Unified GUI + CLI Default**: Local shell execution enabled out-of-the-box under `SafetyGate` protection (`--no-shell` opt-out) alongside `starfall hud` and `starfall memo` commands.
+- **Open-Source Infrastructure**: Bespoke SVG hero/benchmark/architecture graphics, `LICENSE` (Apache-2.0), `ARCHITECTURE.md`, `SECURITY.md`, `docs/BENCHMARKS.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, GitHub issue/PR templates, 3-OS release workflow, and `scripts/install.{sh,ps1}`.
+
+## [0.2.0] - 2026-12-22
+
+### Added
+- **Detached macOS Border HUD (`sf-overlay`, `starfall-overlay`)**: 469 KB CoreAnimation overlay daemon with Constellation Gold (`#E9C46A`) breathing border, active window outline, target action box, top status pill, `NSWindowSharingNone` capture exclusion, `ignoresMouseEvents=YES`, and clean Linux/Windows 3-OS stubs.
+- **CLI Warp Flags (`sf-cli`)**: Live overlay enabled by default in `drive` mode plus `--fast` and `--no-overlay` flags.
+- **Automatic Skill Promotion (`sf-runtime`)**: Promotes uniquely-resolvable `@eN`/`@mN` clicks/inputs (including role-qualified labels) into portable semantic `SkillCache` steps for 0-LLM replay (`0.84 s`).
+
+### Changed
+- **Chromium/Electron Web DOM AX Unlock (`sf-os`)**: Automatic `AXEnhancedUserInterface` + `AXManualAccessibility` activation (128-PID cache), expanding `ego lite` perception from ~25 nodes to 695 live Web DOM nodes (`1.00` AX coverage).
+- **Chunked UTF-16 Typing & Instant Un-Minimize (`sf-os`)**: Up to 16 UTF-16 code units per `CGEventKeyboardSetUnicodeString` (preserving surrogate pairs like emoji) plus instant `AXHidden`/`AXMinimized` restore.
+- **Retina 2×2 Fast Path (`sf-perception`)**: Slice-based integer downscaler and direct SoM drawing, cutting `2560×1600` SoM + JPEG encoding from `~201 ms` to **`8.54 ms`** release (**23.5× faster**).
+- **Warp Runtime & Planner (`sf-engine`, `sf-runtime`)**: Codex `-c notify=[]`, `effort="low"` default, inline `open_app`/`focus_app` batch continuation with stale-ref guard, adaptive early-exit `wait`, and skipped redundant mid-batch AX walks (cold Calculator `22.26 s → 7.99 s`).
+
+## [0.1.0] - 2026-12-21
+
+### Added
+- Initial standalone 7-crate Rust workspace extracted from Constellation (`sf-protocol`, `sf-perception`, `sf-os`, `sf-safety`, `sf-engine`, `sf-runtime`, `sf-cli`).
+- Set-of-Mark (`@mN`) visual overlays with Zero-AX 4×3 grid fallback and 42-group KO↔EN + spatial semantic target resolver.
+- Bilingual EN/KO `SafetyGate` confirmation rules, secure-field zero-pixel masking, `HeldGuard`, and `Esc×2` `KillSwitch`.
+- Bounded LRU `SkillCache` (0-LLM verified replay + `AppHints`), `LocalDecider`, cancellable `<600 ms` streaming dispatch, MCP stdio server, HTTP/WS server, and 3-OS GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`).

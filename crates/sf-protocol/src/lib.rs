@@ -317,6 +317,17 @@ pub enum ActionCommand {
     Type {
         text: String,
     },
+    Paste {
+        text: String,
+    },
+    PasteRef {
+        target_ref: String,
+        text: String,
+    },
+    PasteTarget {
+        target: String,
+        text: String,
+    },
     Press {
         keys: Vec<String>,
     },
@@ -356,6 +367,9 @@ pub enum ActionCommand {
         command: String,
     },
     Screenshot,
+    AskUser {
+        prompt: String,
+    },
     Fail {
         reason: String,
     },
@@ -383,6 +397,9 @@ impl ActionCommand {
                 | Self::Drag { .. }
                 | Self::Scroll { .. }
                 | Self::Type { .. }
+                | Self::Paste { .. }
+                | Self::PasteRef { .. }
+                | Self::PasteTarget { .. }
                 | Self::Press { .. }
                 | Self::Hold { .. }
                 | Self::HoldMouse { .. }
@@ -393,10 +410,25 @@ impl ActionCommand {
         )
     }
 
+    pub fn redacted(&self) -> Self {
+        let mut command = self.clone();
+        if let Self::Type { text }
+        | Self::TypeRef { text, .. }
+        | Self::TypeTarget { text, .. }
+        | Self::Paste { text }
+        | Self::PasteRef { text, .. }
+        | Self::PasteTarget { text, .. } = &mut command
+        {
+            *text = format!("‹{}자›", text.chars().count());
+        }
+        command
+    }
+
     pub const fn verb(&self) -> &'static str {
         match self {
             Self::ClickRef { .. } | Self::ClickTarget { .. } | Self::Click { .. } => "click",
             Self::TypeRef { .. } | Self::TypeTarget { .. } | Self::Type { .. } => "type",
+            Self::PasteRef { .. } | Self::PasteTarget { .. } | Self::Paste { .. } => "paste",
             Self::FocusRef { .. } | Self::FocusTarget { .. } => "focus",
             Self::DoubleClick { .. } => "double",
             Self::Move { .. } => "move",
@@ -414,6 +446,7 @@ impl ActionCommand {
             Self::OpenUrl { .. } => "open_url",
             Self::Shell { .. } => "shell",
             Self::Screenshot => "screenshot",
+            Self::AskUser { .. } => "ask_user",
             Self::Fail { .. } => "fail",
             Self::Done { .. } => "done",
         }
@@ -423,6 +456,7 @@ impl ActionCommand {
         match self {
             Self::ClickRef { target_ref, .. }
             | Self::TypeRef { target_ref, .. }
+            | Self::PasteRef { target_ref, .. }
             | Self::FocusRef { target_ref } => Some(target_ref.as_str()),
             _ => None,
         }
@@ -432,6 +466,7 @@ impl ActionCommand {
         match self {
             Self::ClickTarget { target, .. }
             | Self::TypeTarget { target, .. }
+            | Self::PasteTarget { target, .. }
             | Self::FocusTarget { target } => Some(target.as_str()),
             _ => None,
         }
@@ -688,6 +723,7 @@ pub enum RunState {
     Idle,
     Running,
     NeedsConfirmation,
+    NeedsHumanInput,
     Paused,
     Stopped,
     Done,
@@ -769,6 +805,11 @@ pub enum SessionEvent {
     Say {
         text: String,
     },
+    HumanInputRequired {
+        request_id: Id,
+        run_id: Id,
+        prompt: String,
+    },
     ConfirmationRequired {
         confirmation_id: Id,
         command: ActionCommand,
@@ -783,6 +824,29 @@ pub enum SessionEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_keeps_only_the_character_count_of_entered_text() {
+        let secret = "비밀 hunter2";
+        let commands = [
+            ActionCommand::Type { text: secret.into() },
+            ActionCommand::TypeRef { target_ref: "@e1".into(), text: secret.into() },
+            ActionCommand::TypeTarget { target: "Field".into(), text: secret.into() },
+            ActionCommand::Paste { text: secret.into() },
+            ActionCommand::PasteRef { target_ref: "@e1".into(), text: secret.into() },
+            ActionCommand::PasteTarget { target: "Field".into(), text: secret.into() },
+        ];
+        for command in commands {
+            let shown = command.redacted();
+            assert!(!format!("{shown:?}").contains("hunter2"), "{shown:?}");
+            assert!(format!("{shown:?}").contains("‹10자›"), "{shown:?}");
+            assert_eq!(shown.verb(), command.verb());
+            assert_eq!(shown.target_ref(), command.target_ref());
+            assert_eq!(shown.target_name(), command.target_name());
+        }
+        let shell = ActionCommand::Shell { command: "ls".into() };
+        assert_eq!(shell.redacted(), shell);
+    }
 
     #[test]
     fn rect_geometry_and_command_serialization_round_trip() {

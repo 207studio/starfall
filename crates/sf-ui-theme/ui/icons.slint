@@ -1,0 +1,237 @@
+import { SfTheme } from "theme.slint";
+
+export enum SfIcon { pencil, send, stop, pin, unpin, close, undo, trash, chevron-up, chevron-down, bolt, sun, moon, grip, check, power }
+
+component LineArt inherits Path {
+    in property <length> box;
+    in property <color> tone;
+    in property <float> weight: 1.9;
+    property <length> pen: max(1.25px, root.box * root.weight / 24);
+
+    x: -root.pen / 2;
+    y: -root.pen / 2;
+    width: root.box + root.pen;
+    height: root.box + root.pen;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: root.tone;
+    stroke-width: root.pen;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+component SolidArt inherits Path {
+    in property <length> box;
+    in property <color> tone;
+
+    x: 0;
+    y: 0;
+    width: root.box;
+    height: root.box;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: root.tone;
+    stroke-width: 0px;
+}
+
+export component SfGlyph {
+    in property <SfIcon> icon;
+    in property <color> color: SfTheme.ink;
+    in property <length> size: 16px;
+
+    width: root.size;
+    height: root.size;
+
+    if root.icon == SfIcon.pencil : SolidArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 3.25 11.27 Q 1.25 9.26 3.25 7.26 L 7.26 3.25 Q 9.26 1.25 11.27 3.25 L 17.83 9.81 L 9.81 17.83 Z M 17.56 19.74 L 19.74 17.56 L 21.62 20.23 Q 22.2 22.2 20.23 21.62 Z";
+    }
+    if root.icon == SfIcon.pencil : SolidArt {
+        box: root.size;
+        tone: root.color.with-alpha(root.color.alpha * 0.6);
+        commands: "M 11.27 19.28 L 19.28 11.27 L 19.56 16.1 L 16.1 19.56 Z";
+    }
+    if root.icon == SfIcon.send : LineArt {
+        box: root.size;
+        tone: root.color;
+        weight: 2.2;
+        commands: "M 12 19 L 12 5 M 6 11 L 12 5 L 18 11";
+    }
+    if root.icon == SfIcon.stop : SolidArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 9 6 L 15 6 Q 18 6 18 9 L 18 15 Q 18 18 15 18 L 9 18 Q 6 18 6 15 L 6 9 Q 6 6 9 6 Z";
+    }
+    if root.icon == SfIcon.pin : LineArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 8 4 L 16 4 M 9.5 4 L 9.5 10 L 6.5 14.5 L 17.5 14.5 L 14.5 10 L 14.5 4 M 12 14.5 L 12 20";
+    }
+    if root.icon == SfIcon.unpin : LineArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 10 4 L 16 4 M 14.5 4 L 14.5 10 L 17.5 14.5 M 9.5 10 L 6.5 14.5 L 14.5 14.5 M 12 14.5 L 12 20 M 4 4 L 20 20";
+    }
+    if root.icon == SfIcon.close : LineArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 6.5 6.5 L 17.5 17.5 M 17.5 6.5 L 6.5 17.5";
+    }
+    if root.icon == SfIcon.undo : LineArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 9 5 L 4.5 9.5 L 9 14 M 4.5 9.5 L 14.5 9.5 Q 19.5 9.5 19.5 14.25 Q 19.5 19 14.5 19 L 11 19";
+    }
+    if root.icon == SfIcon.trash : LineArt {
+        box: root.size;
+        tone: root.color;
+        weight: 1.8;
+        commands: "M 4.5 7 L 19.5 7 M 9.5 7 L 9.5 4.5 L 14.5 4.5 L 14.5 7 M 6.5 7 L 7.3 18 Q 7.45 19.5 9 19.5 L 15 19.5 Q 16.55 19.5 16.7 18 L 17.5 7 M 10 11 L 10 15.5 M 14 11 L 14 15.5";
+    }
+    if root.icon == SfIcon.chevron-up : LineArt {
+        box: root.size;
+        tone: root.color;
+        weight: 2;
+        commands: "M 6 15 L 12 9 L 18 15";
+    }
+    if root.icon == SfIcon.chevron-down : LineArt {
+        box: root.size;
+        tone: root.color;
+        weight: 2;
+        commands: "M 6 9 L 12 15 L 18 9";
+    }
+    if root.icon == SfIcon.bolt : SolidArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 13.75 2.5 L 5 13.75 L 11 13.75 L 10.25 21.5 L 19 10.25 L 13 10.25 Z";
+    }
+    if root.icon == SfIcon.sun : LineArt {
+        box: root.size;
+        tone: root.color;
+        weight: 1.8;
+        commands: "M 16 12 A 4 4 0 1 1 8 12 A 4 4 0 1 1 16 12 Z M 12 3 L 12 5 M 12 19 L 12 21 M 3 12 L 5 12 M 19 12 L 21 12 M 5.6 5.6 L 7 7 M 17 17 L 18.4 18.4 M 5.6 18.4 L 7 17 M 17 7 L 18.4 5.6";
+    }
+    if root.icon == SfIcon.moon : LineArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 20.34 14.16 A 8.5 8.5 0 1 1 9.84 3.66 A 7 7 0 0 0 20.34 14.16 Z";
+    }
+    if root.icon == SfIcon.grip : SolidArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 10.7 6 A 1.7 1.7 0 1 1 7.3 6 A 1.7 1.7 0 1 1 10.7 6 Z M 16.7 6 A 1.7 1.7 0 1 1 13.3 6 A 1.7 1.7 0 1 1 16.7 6 Z M 10.7 12 A 1.7 1.7 0 1 1 7.3 12 A 1.7 1.7 0 1 1 10.7 12 Z M 16.7 12 A 1.7 1.7 0 1 1 13.3 12 A 1.7 1.7 0 1 1 16.7 12 Z M 10.7 18 A 1.7 1.7 0 1 1 7.3 18 A 1.7 1.7 0 1 1 10.7 18 Z M 16.7 18 A 1.7 1.7 0 1 1 13.3 18 A 1.7 1.7 0 1 1 16.7 18 Z";
+    }
+    if root.icon == SfIcon.check : LineArt {
+        box: root.size;
+        tone: root.color;
+        weight: 2.1;
+        commands: "M 5 12.25 L 10 17.25 L 19 6.75";
+    }
+    if root.icon == SfIcon.power : LineArt {
+        box: root.size;
+        tone: root.color;
+        commands: "M 12 3.75 L 12 11.5 M 7.5 6.19 A 7.75 7.75 0 1 0 16.5 6.19";
+    }
+}
+
+export component SfIconButton inherits Rectangle {
+    in property <SfIcon> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <bool> active: false;
+    in property <bool> primary: false;
+    in property <length> size: 32px;
+    in property <length> icon-size: 16px;
+    callback clicked();
+
+    property <bool> is-hovered: touch.has-hover && root.enabled;
+    property <bool> is-pressed: touch.pressed && root.enabled;
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    opacity: root.enabled ? 1.0 : 0.4;
+    background: root.primary ? (root.is-pressed ? SfTheme.gold.darker(12%) : root.is-hovered ? SfTheme.gold.brighter(7%) : SfTheme.gold)
+        : root.danger && (root.is-hovered || root.is-pressed) ? SfTheme.danger-tint
+        : root.is-pressed ? SfTheme.selected
+        : root.active ? SfTheme.tint
+        : root.is-hovered ? SfTheme.hover
+        : transparent;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    SfGlyph {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        icon: root.icon;
+        size: root.icon-size;
+        color: root.primary ? SfTheme.on-gold
+            : root.danger && root.is-hovered ? SfTheme.danger
+            : root.active ? SfTheme.gold-ink
+            : SfTheme.ink;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component SfBotFace inherits Rectangle {
+    in property <length> size: 28px;
+    in property <color> body: #e9c46a;
+    in property <color> eye: #141622;
+    in property <bool> lively: false;
+
+    property <bool> shut: false;
+    property <length> unit: root.size / 83.96;
+    property <length> eye-width: root.unit * 6.38;
+    property <length> eye-height: root.unit * 17.54 * (root.lively && root.shut ? 0.14 : 1);
+
+    width: root.size;
+    height: root.size;
+
+    Timer {
+        interval: root.shut ? 120ms : 3880ms;
+        running: root.lively;
+        triggered => {
+            root.shut = !root.shut;
+        }
+    }
+
+    Path {
+        x: 0;
+        y: 0;
+        width: root.size;
+        height: root.size;
+        viewbox-x: 8.02;
+        viewbox-y: 8.02;
+        viewbox-width: 83.96;
+        viewbox-height: 83.96;
+        stroke-width: 0px;
+        fill: root.body;
+        commands: "M46 11A5 5 0 0 1 54 11Q63 37 89 46A5 5 0 0 1 89 54Q63 63 54 89A5 5 0 0 1 46 89Q37 63 11 54A5 5 0 0 1 11 46Q37 37 46 11Z";
+    }
+
+    for side in [-1, 1] : Rectangle {
+        x: root.unit * (56 - 8.02 + side * 15 / 2) - self.width / 2;
+        y: root.unit * (50 - 8.02) - self.height / 2;
+        width: root.eye-width;
+        height: root.eye-height;
+        border-radius: min(self.width, self.height) / 2;
+        background: root.eye;
+    }
+}

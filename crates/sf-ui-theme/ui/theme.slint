@@ -10,6 +10,7 @@ export global SfTheme {
     out property <color> muted: dark ? #aeb6c8 : #5b5672;
     out property <color> gold: #e9c46a;
     out property <color> on-gold: #12213a;
+    out property <color> gold-ink: dark ? #e9c46a : #7a5a0c;
     out property <color> pen: #ff4f2b;
     out property <color> ok: dark ? #34d399 : #2c5a45;
     out property <color> danger: dark ? #f43f5e : #c2412d;
@@ -28,6 +29,10 @@ export global SfTheme {
     out property <color> code-tint: code-mark.with-alpha(dark ? 0.24 : 0.14);
     out property <color> pen-fill: pen.with-alpha(0.16);
     out property <color> pen-fill-active: pen.with-alpha(0.26);
+
+    out property <color> glass-frosted: dark ? #0f1b30b8 : #fdfcf8c2;
+    out property <color> glass-solid: dark ? #0f1b30e6 : #fdfcf8ee;
+    out property <color> glass-line: ink.with-alpha(dark ? 0.20 : 0.16);
 
     out property <length> curve-panel: 22px;
     out property <length> curve-card: 14px;

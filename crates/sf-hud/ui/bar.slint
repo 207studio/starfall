@@ -100,6 +100,7 @@ export component ConversationBar inherits Rectangle {
         : root.phase-label == "Acting" ? "실행 중"
         : root.phase-label == "SkillReplay" ? "재현 중"
         : root.phase-label == "Confirming" ? "확인 대기"
+        : root.phase-label == "NeedsHuman" ? "직접 입력 필요"
         : root.phase-label == "Error" ? "오류"
         : root.phase-tone == 3 ? "확인 필요"
         : "실행 중";
@@ -206,7 +207,8 @@ export component ConversationBar inherits Rectangle {
                 x: 6px;
                 width: parent.width - 8px;
                 height: parent.height;
-                text: root.is-running ? "방향을 바꾸려면 입력하세요" : "무엇을 해드릴까요?";
+                text: root.phase-label == "NeedsHuman" ? "직접 마치시면 이어서 할게요"
+                    : root.is-running ? "방향을 바꾸려면 입력하세요" : "무엇을 해드릴까요?";
                 color: SfTheme.hint;
                 font-size: 14px;
                 vertical-alignment: center;
@@ -315,6 +317,10 @@ export component ConversationBar inherits Rectangle {
             Rectangle {
                 width: 36px;
                 height: 36px;
+                border-radius: 18px;
+                background: root.show-stop ? SfTheme.field : transparent;
+                border-width: root.show-stop ? 1px : 0px;
+                border-color: SfTheme.line;
 
                 if root.show-stop: SfIconButton {
                     x: 0px;

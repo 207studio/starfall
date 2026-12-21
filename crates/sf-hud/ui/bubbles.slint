@@ -1,5 +1,5 @@
 import { SfTheme, SfPill, SfButton } from "@sf-ui-theme/theme.slint";
-import { SfIcon, SfIconButton } from "@sf-ui-theme/icons.slint";
+import { SfIcon, SfIconButton, SfBotFace } from "@sf-ui-theme/icons.slint";
 import { BubbleRow, HudMetrics } from "types.slint";
 
 component GlassShape inherits Rectangle {
@@ -237,7 +237,9 @@ export component BubbleStack inherits Rectangle {
     in property <bool> fast-mode;
     in property <bool> dark-theme;
     in property <bool> glass-blur;
+    in property <bool> setup-enabled: true;
     in property <bool> shown: true;
+    callback open-setup();
     callback toggle-pin(string);
     callback dismiss(string);
     callback dismiss-all();
@@ -350,6 +352,21 @@ export component BubbleStack inherits Rectangle {
                         font-size: 12px;
                         clicked => {
                             root.dismiss-all();
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    SfIconButton {
+                        icon: SfIcon.sliders;
+                        label: "설정 열기";
+                        enabled: root.setup-enabled;
+                        size: 28px;
+                        icon-size: 15px;
+                        clicked => {
+                            root.open-setup();
                         }
                     }
                 }
@@ -502,6 +519,172 @@ export component ConfirmCard inherits Rectangle {
                     danger: true;
                     clicked => {
                         root.decision(true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component HandoffCard inherits Rectangle {
+    in property <string> prompt;
+    in property <string> notice;
+    in property <bool> glass-blur;
+    in property <bool> shown: true;
+    callback decision(bool);
+
+    property <length> tail: 6px;
+    property <length> card-x: 20px;
+    property <length> card-width: 468px;
+    property <length> face-column: 40px;
+    property <length> text-width: root.card-width - 16px - root.face-column - 12px - 18px;
+    property <float> reveal: root.shown ? 1 : 0;
+    animate reveal { duration: 150ms; easing: ease-out; }
+    changed reveal => { }
+
+    width: HudMetrics.bar-width;
+    height: content.preferred-height + root.tail;
+
+    Rectangle {
+        x: 0px;
+        y: (root.reveal - 1) * 6px;
+        width: parent.width;
+        height: parent.height;
+        opacity: root.reveal;
+
+        GlassShape {
+            x: root.card-x;
+            y: 0px;
+            width: root.card-width;
+            height: parent.height;
+            tailed: true;
+            tail-height: root.tail;
+            fill: root.glass-blur ? SfTheme.glass-frosted : SfTheme.glass-solid;
+            stroke: SfTheme.gold.with-alpha(0.75);
+        }
+
+        Rectangle {
+            x: root.card-x;
+            y: root.tail;
+            width: root.card-width;
+            height: content.preferred-height;
+
+            TouchArea { }
+
+            content := HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 18px;
+                padding-top: 16px;
+                padding-bottom: 16px;
+                spacing: 12px;
+
+                VerticalLayout {
+                    alignment: start;
+                    width: root.face-column;
+
+                    Rectangle {
+                        width: root.face-column;
+                        height: root.face-column;
+                        border-radius: self.height / 2;
+                        background: SfTheme.tint;
+
+                        SfBotFace {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            size: 30px;
+                            lively: true;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: start;
+                    width: root.text-width;
+                    spacing: 6px;
+
+                    Text {
+                        text: "잠깐, 직접 해주셔야 해요";
+                        color: SfTheme.gold-ink;
+                        font-size: 11.5px;
+                        font-weight: 700;
+                    }
+
+                    Flickable {
+                        width: root.text-width;
+                        height: min(prompt-text.preferred-height, 112px);
+                        content-width: self.width;
+                        content-height: prompt-text.preferred-height;
+
+                        prompt-text := Text {
+                            x: 0px;
+                            y: 0px;
+                            width: root.text-width;
+                            height: self.preferred-height;
+                            text: root.prompt;
+                            wrap: word-wrap;
+                            color: SfTheme.ink;
+                            font-size: 14px;
+                        }
+                    }
+
+                    if root.notice != "": Text {
+                        width: root.text-width;
+                        text: root.notice;
+                        wrap: word-wrap;
+                        color: SfTheme.danger;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+
+                    Rectangle {
+                        height: 4px;
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+
+                        SfButton {
+                            height: 36px;
+                            label: "완료 · 계속하기";
+                            primary: true;
+                            font-size: 13.5px;
+                            pad-x: 20px;
+                            clicked => {
+                                root.decision(true);
+                            }
+                        }
+
+                        quiet := Rectangle {
+                            width: quit-text.preferred-width + 28px;
+                            height: 36px;
+                            border-radius: 18px;
+                            background: quit-touch.has-hover ? SfTheme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "그만두기";
+                            accessible-action-default => {
+                                root.decision(false);
+                            }
+
+                            quit-text := Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "그만두기";
+                                color: SfTheme.ink.with-alpha(0.82);
+                                font-size: 13px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+
+                            quit-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.decision(false);
+                                }
+                            }
+                        }
                     }
                 }
             }

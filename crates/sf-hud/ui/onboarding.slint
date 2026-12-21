@@ -1,0 +1,542 @@
+import { SfTheme, SfPill, SfButton } from "@sf-ui-theme/theme.slint";
+import { SfIcon, SfGlyph, SfBotFace } from "@sf-ui-theme/icons.slint";
+
+export struct OnboardingItemRow {
+    id: string,
+    label: string,
+    detail: string,
+    ready: bool,
+    required: bool,
+    action-label: string,
+}
+
+export struct OnboardingEngineRow {
+    id: string,
+    name: string,
+    installed: bool,
+    ready: bool,
+    selected: bool,
+}
+
+global CardMetrics {
+    out property <length> gap: 6px;
+    out property <length> title: 22px;
+    out property <length> item: 46px;
+    out property <length> engine: 36px;
+    out property <length> welcome: 82px;
+    out property <length> chip: 84px;
+    out property <length> start: 42px;
+    out property <length> action: 92px;
+}
+
+component Starlight inherits Path {
+    in property <length> size;
+    width: root.size;
+    height: root.size;
+    viewbox-width: 100;
+    viewbox-height: 100;
+    stroke-width: 0px;
+    commands: "M 50 0 Q 56 44 100 50 Q 56 56 50 100 Q 44 56 0 50 Q 44 44 50 0 Z";
+}
+
+component SectionTitle inherits Text {
+    color: SfTheme.gold-ink;
+    font-size: 11px;
+    font-weight: 700;
+    height: CardMetrics.title;
+    vertical-alignment: center;
+}
+
+component AppChip inherits Rectangle {
+    in property <image> app-icon;
+    callback drag();
+
+    property <bool> fired;
+    property <bool> lifted: grip.has-hover || grip.pressed;
+
+    height: CardMetrics.chip;
+
+    face := Rectangle {
+        y: root.lifted ? 0px : 4px;
+        height: parent.height - 4px;
+        border-radius: 18px;
+        background: @linear-gradient(180deg, SfTheme.panel.brighter(6%) 0%, SfTheme.panel 100%);
+        border-width: 1px;
+        border-color: root.lifted ? SfTheme.gold : SfTheme.gold.with-alpha(0.45);
+        drop-shadow-blur: root.lifted ? 18px : 8px;
+        drop-shadow-offset-y: root.lifted ? 8px : 3px;
+        drop-shadow-color: SfTheme.shade.with-alpha(SfTheme.dark ? 0.45 : 0.16);
+        animate y, drop-shadow-blur, drop-shadow-offset-y { duration: 140ms; easing: ease-out; }
+
+        Rectangle {
+            x: 14px;
+            y: (parent.height - self.height) / 2;
+            width: 64px;
+            height: 64px;
+
+            if root.app-icon.width > 0: Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.app-icon;
+                accessible-role: none;
+            }
+
+            if root.app-icon.width == 0: Rectangle {
+                width: 58px;
+                height: 58px;
+                border-radius: 14px;
+                background: #12213a;
+                SfBotFace {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    size: 38px;
+                }
+            }
+        }
+
+        VerticalLayout {
+            x: 94px;
+            width: parent.width - 94px - 46px;
+            height: parent.height;
+            alignment: center;
+            spacing: 5px;
+
+            Text {
+                text: "Starfall.app";
+                color: SfTheme.ink;
+                font-size: 15px;
+                font-weight: 700;
+            }
+
+            Text {
+                text: "이 Starfall 아이콘을 시스템 설정 목록으로 그대로 드래그 앤 드롭하세요";
+                color: SfTheme.muted;
+                font-size: 12.5px;
+                wrap: word-wrap;
+            }
+        }
+
+        SfGlyph {
+            x: parent.width - self.width - 16px;
+            y: (parent.height - self.height) / 2;
+            icon: SfIcon.grip;
+            size: 18px;
+            color: root.lifted ? SfTheme.gold-ink : SfTheme.hint;
+        }
+    }
+
+    grip := TouchArea {
+        mouse-cursor: self.pressed ? grabbing : grab;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.fired = false;
+            }
+        }
+        moved => {
+            if (!root.fired && self.pressed && (abs((self.mouse-x - self.pressed-x) / 1px) > 4 || abs((self.mouse-y - self.pressed-y) / 1px) > 4)) {
+                root.fired = true;
+                root.drag();
+            }
+        }
+    }
+
+    accessible-role: image;
+    accessible-label: "Starfall 앱 아이콘, 시스템 설정 목록으로 끌어다 놓기";
+}
+
+component ReadinessRow inherits Rectangle {
+    in property <string> ready-label: "✓ 허용됨";
+    in property <OnboardingItemRow> entry;
+    callback activate();
+
+    height: CardMetrics.item;
+    border-radius: SfTheme.curve-card;
+    background: SfTheme.field;
+    border-width: 1px;
+    border-color: root.entry.ready ? SfTheme.ok.with-alpha(0.35) : SfTheme.line;
+
+    accessible-role: groupbox;
+    accessible-label: root.entry.label + ", " + badge.label + ", " + root.entry.detail;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.entry.label;
+                color: SfTheme.ink;
+                font-size: 13px;
+                font-weight: 700;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.entry.detail;
+                color: SfTheme.muted;
+                font-size: 11.5px;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            badge := SfPill {
+                label: root.entry.ready ? root.ready-label : root.entry.required ? "필요" : "권장";
+                fill: root.entry.ready ? SfTheme.ok-tint : root.entry.required ? SfTheme.tint : SfTheme.field;
+                ink: root.entry.ready ? SfTheme.ok : root.entry.required ? SfTheme.gold-ink : SfTheme.muted;
+                stroke: transparent;
+            }
+        }
+
+        if root.entry.action-label != "": VerticalLayout {
+            alignment: center;
+            SfButton {
+                width: CardMetrics.action;
+                height: 30px;
+                opacity: root.entry.ready ? 0.55 : 1.0;
+                label: root.entry.action-label;
+                accessible-label: root.entry.label + " " + root.entry.action-label;
+                clicked => {
+                    root.activate();
+                }
+            }
+        }
+    }
+}
+
+component EngineRow inherits Rectangle {
+    in property <OnboardingEngineRow> entry;
+    callback select();
+    callback connect();
+
+    property <string> state-text: root.entry.ready ? "준비됨" : root.entry.installed ? "로그인 필요" : "설치 필요";
+
+    height: CardMetrics.engine;
+    border-radius: 12px;
+    background: root.entry.selected ? SfTheme.tint : touch.has-hover ? SfTheme.hover : transparent;
+    border-width: 1px;
+    border-color: root.entry.selected ? SfTheme.gold : SfTheme.line;
+
+    accessible-role: list-item;
+    accessible-label: root.entry.name + ", " + root.state-text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.entry.selected;
+    accessible-action-default => {
+        root.select();
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.select();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                border-width: 1.5px;
+                border-color: root.entry.selected ? SfTheme.gold : SfTheme.hint;
+
+                if root.entry.selected: Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: SfTheme.gold;
+                }
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.entry.name;
+            color: root.entry.installed ? SfTheme.ink : SfTheme.muted;
+            font-size: 13px;
+            font-weight: root.entry.selected ? 700 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.state-text;
+            color: root.entry.ready ? SfTheme.ok : root.entry.installed ? SfTheme.gold-ink : SfTheme.hint;
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+
+        if root.entry.installed && !root.entry.ready: VerticalLayout {
+            alignment: center;
+            SfButton {
+                width: CardMetrics.action;
+                height: 28px;
+                label: "연결";
+                accessible-label: root.entry.name + " 연결";
+                clicked => {
+                    root.connect();
+                }
+            }
+        }
+    }
+}
+
+export component OnboardingCard inherits Rectangle {
+    in property <string> platform: "macos";
+    in property <[OnboardingItemRow]> items;
+    in property <[OnboardingEngineRow]> engines;
+    in property <bool> can-start: false;
+    in property <string> notice: "";
+    in property <bool> glass-blur: false;
+    in property <image> app-icon;
+    out property <length> card-height: min(680px, root.head-height + root.list-height + root.foot-height);
+
+    callback app-drag-started();
+    callback card-drag-started();
+    callback activate-item(string);
+    callback select-engine(string);
+    callback connect-engine(string);
+    callback recheck();
+    callback finish();
+    callback skip();
+
+    property <length> gutter: 22px;
+    property <bool> draggable: root.platform == "macos";
+    property <length> head-height: CardMetrics.welcome + (root.draggable ? CardMetrics.chip + 8px : 0px);
+    property <length> list-height:
+        (root.items.length > 0 ? CardMetrics.title + CardMetrics.gap + root.items.length * (CardMetrics.item + CardMetrics.gap) : 0px)
+        + CardMetrics.title + CardMetrics.gap
+        + (root.engines.length > 0 ? root.engines.length * (CardMetrics.engine + CardMetrics.gap) : CardMetrics.engine + CardMetrics.gap);
+    property <length> note-height: root.notice == "" ? 0px : note-text.preferred-height + 20px;
+    property <length> foot-height: 10px + (root.notice == "" ? 0px : root.note-height + 12px) + CardMetrics.start + 18px;
+
+    width: 560px;
+    height: root.card-height;
+    background: root.glass-blur ? SfTheme.glass-frosted : SfTheme.glass-solid;
+    border-radius: SfTheme.curve-panel;
+    border-width: 1px;
+    border-color: SfTheme.glass-line;
+    accessible-role: groupbox;
+    accessible-label: "Starfall 처음 설정";
+
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: 130px;
+        border-radius: SfTheme.curve-panel - 1px;
+        background: @linear-gradient(180deg, SfTheme.gold.with-alpha(SfTheme.dark ? 0.13 : 0.18) 0%, SfTheme.gold.with-alpha(0) 100%);
+    }
+
+    Rectangle {
+        y: 0px;
+        height: CardMetrics.welcome;
+
+        TouchArea {
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    root.card-drag-started();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: root.gutter;
+            padding-right: root.gutter;
+            padding-top: 20px;
+            padding-bottom: 14px;
+            spacing: 14px;
+
+            SfBotFace {
+                size: 48px;
+                lively: true;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+
+                Text {
+                    text: "반가워요, 저는 Starfall이에요";
+                    color: SfTheme.ink;
+                    font-size: 19px;
+                    font-weight: 800;
+                }
+
+                Text {
+                    text: "몇 가지만 준비하면 컴퓨터 일을 대신 해 드릴게요.";
+                    color: SfTheme.muted;
+                    font-size: 12.5px;
+                }
+            }
+        }
+    }
+
+    if root.draggable: AppChip {
+        x: root.gutter;
+        y: CardMetrics.welcome;
+        width: root.width - 2 * root.gutter;
+        app-icon: root.app-icon;
+        drag => {
+            root.app-drag-started();
+        }
+    }
+
+    scroller := Flickable {
+        x: 0px;
+        y: root.head-height;
+        width: root.width;
+        height: max(0px, root.card-height - root.head-height - root.foot-height);
+        content-width: self.width;
+        content-height: max(self.height, root.list-height);
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.list-height;
+            padding-left: root.gutter;
+            padding-right: root.gutter;
+            padding-bottom: CardMetrics.gap;
+            spacing: CardMetrics.gap;
+
+            if root.items.length > 0: SectionTitle {
+                text: root.platform == "macos" ? "권한" : "준비 상태";
+            }
+
+            for item in root.items: ReadinessRow {
+                entry: item;
+                ready-label: root.platform == "macos" ? "✓ 허용됨" : "✓ 준비됨";
+                activate => {
+                    root.activate-item(item.id);
+                }
+            }
+
+            SectionTitle {
+                text: "AI 엔진";
+            }
+
+            if root.engines.length == 0: Text {
+                text: "아직 찾은 엔진이 없어요.";
+                color: SfTheme.muted;
+                font-size: 12px;
+                height: CardMetrics.engine;
+                vertical-alignment: center;
+            }
+
+            for engine in root.engines: EngineRow {
+                entry: engine;
+                select => {
+                    root.select-engine(engine.id);
+                }
+                connect => {
+                    root.connect-engine(engine.id);
+                }
+            }
+        }
+    }
+
+    if scroller.content-height + scroller.content-y > scroller.height + 1px: Rectangle {
+        x: root.gutter;
+        y: scroller.y + scroller.height;
+        width: root.width - 2 * root.gutter;
+        height: 1px;
+        background: SfTheme.ink.with-alpha(0.16);
+    }
+
+    if scroller.content-height > scroller.height + 1px: Rectangle {
+        x: root.width - 10px;
+        y: scroller.y + (-scroller.content-y / scroller.content-height) * scroller.height;
+        width: 4px;
+        height: scroller.height * (scroller.height / scroller.content-height);
+        border-radius: 2px;
+        background: SfTheme.ink.with-alpha(0.28);
+    }
+
+    Rectangle {
+        x: root.gutter;
+        y: root.card-height - root.foot-height + 10px;
+        width: root.width - 2 * root.gutter;
+        height: root.note-height;
+        visible: root.notice != "";
+        border-radius: 12px;
+        background: SfTheme.tint;
+
+        Starlight {
+            x: 12px;
+            y: (parent.height - self.height) / 2;
+            size: 12px;
+            fill: SfTheme.gold;
+        }
+
+        note-text := Text {
+            x: 33px;
+            y: 10px;
+            width: parent.width - 45px;
+            text: root.notice;
+            color: SfTheme.ink;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+
+    HorizontalLayout {
+        x: root.gutter;
+        y: root.card-height - 18px - CardMetrics.start;
+        width: root.width - 2 * root.gutter;
+        height: CardMetrics.start;
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: center;
+            SfButton {
+                height: CardMetrics.start;
+                label: "다시 확인";
+                clicked => {
+                    root.recheck();
+                }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            SfButton {
+                height: CardMetrics.start;
+                label: "나중에 설정";
+                clicked => {
+                    root.skip();
+                }
+            }
+        }
+
+        SfButton {
+            width: 210px;
+            height: CardMetrics.start;
+            font-size: 14px;
+            primary: true;
+            enabled: root.can-start;
+            accessible-enabled: root.can-start;
+            label: "Starfall 시작하기";
+            clicked => {
+                root.finish();
+            }
+        }
+    }
+}

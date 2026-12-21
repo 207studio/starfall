@@ -1,11 +1,16 @@
 use crate::annotate::{AnnotationMark, AnnotationSession, format_annotation_prompt};
 use crate::bubbles::{PinRequest, pin_request, project_bubbles};
+use crate::onboarding::{OnboardingAction, OnboardingSnapshot};
+use crate::placement::Park;
 use serde::{Deserialize, Serialize};
-use sf_protocol::{Point, Rect, RunState};
+use sf_protocol::{ActionCommand, MouseButton, Point, Rect, RunState};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 pub const ESC_DOUBLE_TAP_WINDOW_MS: i64 = 600;
 pub const MAX_RETAINED_MESSAGES: usize = 200;
+const LABEL_CHARS: usize = 32;
+const PREVIEW_NOTICE: &str = "미리보기 화면이라 실제로 실행하지는 않아요.";
 
 static NEXT_LOCAL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -24,6 +29,7 @@ pub enum HudRunPhase {
     Acting,
     SkillReplay,
     Confirming,
+    NeedsHuman,
     Done,
     Error,
 }
@@ -32,7 +38,12 @@ impl HudRunPhase {
     pub const fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Observing | Self::Thinking | Self::Acting | Self::SkillReplay | Self::Confirming
+            Self::Observing
+                | Self::Thinking
+                | Self::Acting
+                | Self::SkillReplay
+                | Self::Confirming
+                | Self::NeedsHuman
         )
     }
 
@@ -44,6 +55,7 @@ impl HudRunPhase {
             Self::Acting => "Acting",
             Self::SkillReplay => "SkillReplay",
             Self::Confirming => "Confirming",
+            Self::NeedsHuman => "NeedsHuman",
             Self::Done => "Done",
             Self::Error => "Error",
         }
@@ -52,7 +64,11 @@ impl HudRunPhase {
     pub const fn badge_tone(self) -> i32 {
         match self {
             Self::Idle => 0,
-            Self::Observing | Self::Thinking | Self::Acting | Self::SkillReplay => 1,
+            Self::Observing
+            | Self::Thinking
+            | Self::Acting
+            | Self::SkillReplay
+            | Self::NeedsHuman => 1,
             Self::Done => 2,
             Self::Confirming | Self::Error => 3,
         }
@@ -63,6 +79,7 @@ impl HudRunPhase {
             RunState::Idle | RunState::Paused | RunState::Stopped => Self::Idle,
             RunState::Running => Self::Acting,
             RunState::NeedsConfirmation => Self::Confirming,
+            RunState::NeedsHumanInput => Self::NeedsHuman,
             RunState::Done => Self::Done,
             RunState::Failed => Self::Error,
         }
@@ -214,6 +231,108 @@ pub struct HudConfirmation {
     pub risk_label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudHandoff {
+    pub request_id: String,
+    pub prompt: String,
+}
+
+fn shortened(label: &str) -> String {
+    let mut chars = label.chars();
+    let head: String = chars.by_ref().take(LABEL_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn click_name(button: MouseButton, count: u8) -> &'static str {
+    match (button, count) {
+        (MouseButton::Right, _) => "오른쪽 클릭",
+        (MouseButton::Middle, _) => "가운데 클릭",
+        (MouseButton::Left, 2) => "두 번 클릭",
+        (MouseButton::Left, 3) => "세 번 클릭",
+        (MouseButton::Left, _) => "클릭",
+    }
+}
+
+fn host_of(url: &str) -> &str {
+    let Some((_, rest)) = url.split_once("://") else {
+        return url.split([':', '/', '?', '#']).next().unwrap_or_default();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.rsplit('@').next().unwrap_or_default()
+}
+
+fn shortcut_name(keys: &[String]) -> Option<String> {
+    let commanding = keys.iter().any(|key| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "cmd" | "command" | "meta" | "super" | "win" | "ctrl" | "control" | "alt" | "option"
+        )
+    });
+    let named = keys.iter().all(|key| key.chars().count() > 1);
+    (!keys.is_empty() && (commanding || named)).then(|| shortened(&keys.join("+")))
+}
+
+pub fn describe_command(command: &ActionCommand) -> String {
+    use ActionCommand::*;
+    let count_of = |text: &str| text.chars().count();
+    match command {
+        ClickRef { button, count, .. } => format!("화면 요소 {}", click_name(*button, *count)),
+        ClickTarget {
+            target,
+            button,
+            count,
+        } => format!("‘{}’ {}", shortened(target), click_name(*button, *count)),
+        Click {
+            x,
+            y,
+            button,
+            count,
+        } => format!("({x}, {y}) {}", click_name(*button, *count)),
+        DoubleClick { x, y } => format!("({x}, {y}) 두 번 클릭"),
+        TypeRef { text, .. } | Type { text } => format!("글자 {}자 입력", count_of(text)),
+        TypeTarget { target, text } => {
+            format!("‘{}’에 글자 {}자 입력", shortened(target), count_of(text))
+        }
+        Paste { text } | PasteRef { text, .. } => format!("글자 {}자 붙여넣기", count_of(text)),
+        PasteTarget { target, text } => {
+            format!(
+                "‘{}’에 글자 {}자 붙여넣기",
+                shortened(target),
+                count_of(text)
+            )
+        }
+        FocusRef { .. } => "입력 위치 선택".to_string(),
+        FocusTarget { target } => format!("‘{}’ 선택", shortened(target)),
+        Move { x, y } => format!("({x}, {y})로 포인터 이동"),
+        Drag { x1, y1, x2, y2 } => format!("({x1}, {y1})에서 ({x2}, {y2})까지 끌기"),
+        Scroll { .. } => "화면 스크롤".to_string(),
+        Press { keys } => match shortcut_name(keys) {
+            Some(shortcut) => format!("{shortcut} 누르기"),
+            None => "키 누르기".to_string(),
+        },
+        Hold { .. } => "키 누른 채 유지".to_string(),
+        Release { .. } => "키 놓기".to_string(),
+        HoldMouse { .. } => "마우스 버튼 누른 채 유지".to_string(),
+        ReleaseMouse => "마우스 버튼 놓기".to_string(),
+        Wait { .. } => "잠시 기다리기".to_string(),
+        Inspect { .. } => "화면 자세히 보기".to_string(),
+        Say { .. } => "메시지 전하기".to_string(),
+        Note { .. } => "메모 남기기".to_string(),
+        OpenApp { app } => format!("‘{}’ 앱 열기", shortened(app)),
+        FocusApp { app } => format!("‘{}’ 앱으로 전환", shortened(app)),
+        OpenUrl { url } => format!("웹 페이지 열기 · {}", shortened(host_of(url))),
+        Shell { .. } => "터미널 명령 실행".to_string(),
+        Screenshot => "화면 캡처".to_string(),
+        AskUser { .. } => "직접 입력 요청".to_string(),
+        Fail { .. } => "작업 중단".to_string(),
+        Done { .. } => "작업 마무리".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum HudAction {
@@ -250,6 +369,14 @@ pub enum HudAction {
         target: Option<Point>,
     },
     ToggleTheme,
+    ResumeHumanInput {
+        request_id: String,
+        completed: bool,
+    },
+    OpenOnboarding,
+    Onboarding {
+        step: OnboardingAction,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -259,6 +386,7 @@ pub enum HudSurfaceMode {
     Dock,
     Capturing,
     Annotate,
+    Onboarding,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -284,12 +412,11 @@ impl HudFrame {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HudUpdate {
-    SetPhase {
-        phase: HudRunPhase,
-        detail: String,
-    },
+    SetPhase { phase: HudRunPhase, detail: String },
     PushMessage(HudChatMessage),
     SetConfirmation(Option<HudConfirmation>),
+    SetHandoff(Option<HudHandoff>),
+    SetOnboarding(Option<OnboardingSnapshot>),
     SetMemos(Vec<HudMemoItem>),
     EnterAnnotate(HudFrame),
     ExitAnnotate,
@@ -303,6 +430,8 @@ pub struct HudLaunchConfig {
     pub displays: Vec<Rect>,
     pub initial_memos: Vec<HudMemoItem>,
     pub initial_messages: Vec<HudChatMessage>,
+    pub onboarding: Option<OnboardingSnapshot>,
+    pub handoff: Option<HudHandoff>,
 }
 
 impl Default for HudLaunchConfig {
@@ -314,6 +443,8 @@ impl Default for HudLaunchConfig {
             displays: Vec::new(),
             initial_memos: Vec::new(),
             initial_messages: Vec::new(),
+            onboarding: None,
+            handoff: None,
         }
     }
 }
@@ -329,12 +460,22 @@ pub struct HudState {
     pub messages: Vec<HudChatMessage>,
     pub memos: Vec<HudMemoItem>,
     pub confirmation: Option<HudConfirmation>,
+    pub handoff: Option<HudHandoff>,
+    pub onboarding: Option<OnboardingSnapshot>,
     pub annotation: AnnotationSession,
     pub display_bounds: Rect,
     pub displays: Vec<Rect>,
     pub bar_anchor: Option<Point>,
     pub bar_placed: Option<Point>,
     pub status_detail: String,
+    pub handoff_notice: String,
+    pub(crate) onboarding_shown: Option<OnboardingSnapshot>,
+    pub(crate) card_anchor: Option<Point>,
+    pub(crate) card_placed: Option<Point>,
+    pub(crate) shielded: bool,
+    pub(crate) run_in_progress: bool,
+    pub(crate) park: Option<Park>,
+    pub(crate) moving_until: Option<Instant>,
     last_esc_ms: Option<i64>,
 }
 
@@ -348,20 +489,38 @@ impl HudState {
     pub fn from_config(config: &HudLaunchConfig) -> Self {
         Self {
             dark: config.dark,
-            phase: HudRunPhase::Idle,
+            phase: if config.handoff.is_some() {
+                HudRunPhase::NeedsHuman
+            } else {
+                HudRunPhase::Idle
+            },
             fast_mode: true,
             bubbles_open: false,
             bubbles_unread: false,
-            surface: HudSurfaceMode::Dock,
+            surface: if config.onboarding.is_some() {
+                HudSurfaceMode::Onboarding
+            } else {
+                HudSurfaceMode::Dock
+            },
             messages: config.initial_messages.clone(),
             memos: config.initial_memos.clone(),
             confirmation: None,
+            handoff: config.handoff.clone(),
+            onboarding: config.onboarding.clone(),
             annotation: AnnotationSession::new(0.25),
             display_bounds: config.display_bounds,
             displays: config.displays.clone(),
             bar_anchor: None,
             bar_placed: None,
             status_detail: String::new(),
+            handoff_notice: String::new(),
+            onboarding_shown: None,
+            card_anchor: None,
+            card_placed: None,
+            shielded: false,
+            run_in_progress: false,
+            park: None,
+            moving_until: None,
             last_esc_ms: None,
         }
     }
@@ -381,6 +540,28 @@ impl HudState {
                 fast: self.fast_mode,
             })
         }
+    }
+
+    fn set_phase(&mut self, phase: HudRunPhase) {
+        if !self.phase.is_active() && phase.is_active() {
+            self.bubbles_open = false;
+            self.run_in_progress = true;
+        }
+        if !phase.is_active() {
+            self.run_in_progress = false;
+        }
+        if matches!(
+            phase,
+            HudRunPhase::Idle | HudRunPhase::Done | HudRunPhase::Error
+        ) {
+            self.clear_handoff();
+        }
+        self.phase = phase;
+    }
+
+    fn clear_handoff(&mut self) {
+        self.handoff = None;
+        self.handoff_notice.clear();
     }
 
     pub fn bubble_count(&self) -> usize {
@@ -414,7 +595,8 @@ impl HudState {
             HudAction::RunTask { task, fast } => {
                 self.fast_mode = *fast;
                 self.push_message(HudChatMessage::user(task.clone()));
-                self.phase = HudRunPhase::Observing;
+                self.clear_handoff();
+                self.set_phase(HudRunPhase::Observing);
                 self.status_detail = if *fast {
                     "모드: Fast".to_string()
                 } else {
@@ -427,7 +609,7 @@ impl HudState {
                     .insert(0, HudMemoItem::new(HudMemoKind::Steer, text.clone()));
             }
             HudAction::Stop => {
-                self.phase = HudRunPhase::Idle;
+                self.set_phase(HudRunPhase::Idle);
                 self.confirmation = None;
                 self.status_detail = "사용자 요청으로 중지됨".to_string();
                 self.push_message(HudChatMessage::step(
@@ -446,11 +628,11 @@ impl HudState {
                 {
                     self.confirmation = None;
                 }
-                self.phase = if *allow {
+                self.set_phase(if *allow {
                     HudRunPhase::Acting
                 } else {
-                    HudRunPhase::Idle
-                };
+                    HudRunPhase::Thinking
+                });
                 self.push_message(HudChatMessage::step(
                     "SafetyGate",
                     if *allow {
@@ -488,14 +670,22 @@ impl HudState {
                     self.push_message(HudChatMessage::steer(prompt.clone()));
                 } else {
                     self.push_message(HudChatMessage::user(prompt.clone()));
-                    self.phase = HudRunPhase::Observing;
+                    self.set_phase(HudRunPhase::Observing);
                 }
                 self.memos
                     .insert(0, HudMemoItem::new(HudMemoKind::Annotation, prompt));
                 self.annotation = AnnotationSession::new(self.annotation.pointer_x_norm);
                 self.surface = HudSurfaceMode::Dock;
             }
-            HudAction::ComposerGaze { .. } => {}
+            HudAction::ComposerGaze { .. }
+            | HudAction::OpenOnboarding
+            | HudAction::Onboarding { .. } => {}
+            HudAction::ResumeHumanInput { .. } => {
+                self.clear_handoff();
+                if self.phase == HudRunPhase::NeedsHuman {
+                    self.set_phase(HudRunPhase::Thinking);
+                }
+            }
             HudAction::ToggleTheme => {
                 self.dark = !self.dark;
             }
@@ -505,7 +695,7 @@ impl HudState {
     pub fn apply_update(&mut self, update: HudUpdate) {
         match update {
             HudUpdate::SetPhase { phase, detail } => {
-                self.phase = phase;
+                self.set_phase(phase);
                 self.status_detail = detail;
             }
             HudUpdate::PushMessage(message) => {
@@ -517,11 +707,29 @@ impl HudState {
             }
             HudUpdate::SetConfirmation(confirmation) => {
                 if confirmation.is_some() {
-                    self.phase = HudRunPhase::Confirming;
+                    self.set_phase(HudRunPhase::Confirming);
                 } else if self.phase == HudRunPhase::Confirming {
-                    self.phase = HudRunPhase::Idle;
+                    self.set_phase(HudRunPhase::Idle);
                 }
                 self.confirmation = confirmation;
+            }
+            HudUpdate::SetHandoff(handoff) => {
+                self.clear_handoff();
+                if handoff.is_some() {
+                    self.set_phase(HudRunPhase::NeedsHuman);
+                    self.handoff = handoff;
+                }
+            }
+            HudUpdate::SetOnboarding(onboarding) => {
+                if onboarding.is_some() && self.phase.is_active() {
+                    return;
+                }
+                self.surface = if onboarding.is_some() {
+                    HudSurfaceMode::Onboarding
+                } else {
+                    HudSurfaceMode::Dock
+                };
+                self.onboarding = onboarding;
             }
             HudUpdate::SetMemos(memos) => {
                 self.memos = memos;
@@ -625,7 +833,17 @@ impl HudController for StandaloneController {
         let is_open_annotate = matches!(action, HudAction::OpenAnnotate);
         let was_running = state.phase.is_active();
         state.apply_local_action(&action);
-        if is_open_annotate {
+        if let HudAction::Onboarding { step } = &action {
+            preview_setup_step(step, state);
+        } else if matches!(action, HudAction::ResumeHumanInput { .. }) {
+            state.apply_update(HudUpdate::SetPhase {
+                phase: HudRunPhase::Idle,
+                detail: String::new(),
+            });
+            state.apply_update(HudUpdate::PushMessage(HudChatMessage::assistant(
+                PREVIEW_NOTICE,
+            )));
+        } else if is_open_annotate {
             state.apply_update(HudUpdate::EnterAnnotate(HudFrame::live_backdrop(
                 state.display_bounds,
             )));
@@ -639,6 +857,25 @@ impl HudController for StandaloneController {
             )));
         }
     }
+}
+
+fn preview_setup_step(step: &OnboardingAction, state: &mut HudState) {
+    if matches!(step, OnboardingAction::Finish | OnboardingAction::Skip) {
+        state.apply_update(HudUpdate::SetOnboarding(None));
+        return;
+    }
+    let Some(mut snapshot) = state.onboarding.clone() else {
+        return;
+    };
+    match step {
+        OnboardingAction::SelectEngine { id } => {
+            for engine in &mut snapshot.engines {
+                engine.selected = engine.id == *id;
+            }
+        }
+        _ => snapshot.notice = PREVIEW_NOTICE.to_string(),
+    }
+    state.apply_update(HudUpdate::SetOnboarding(Some(snapshot)));
 }
 
 #[cfg(test)]
@@ -705,8 +942,16 @@ mod tests {
         assert_eq!(state.surface, HudSurfaceMode::Dock);
         assert_eq!(state.phase, HudRunPhase::Observing);
         assert_eq!(state.messages.len(), 1);
-        assert!(state.messages[0].text.contains("[Annotated Screen Context]"));
-        assert!(state.messages[0].text.contains("#1 [point @ (720,450)] 여기 클릭"));
+        assert!(
+            state.messages[0]
+                .text
+                .contains("[Annotated Screen Context]")
+        );
+        assert!(
+            state.messages[0]
+                .text
+                .contains("#1 [point @ (720,450)] 여기 클릭")
+        );
         assert_eq!(state.memos.len(), 1);
         assert_eq!(state.memos[0].kind, HudMemoKind::Annotation);
     }
@@ -717,7 +962,10 @@ mod tests {
             HudRunPhase::from_run_state(RunState::NeedsConfirmation),
             HudRunPhase::Confirming
         );
-        assert_eq!(HudRunPhase::from_run_state(RunState::Done), HudRunPhase::Done);
+        assert_eq!(
+            HudRunPhase::from_run_state(RunState::Done),
+            HudRunPhase::Done
+        );
         assert_eq!(
             HudRunPhase::from_run_state(RunState::Failed),
             HudRunPhase::Error
@@ -779,7 +1027,10 @@ mod tests {
         push(&mut state, HudChatMessage::assistant("   "));
         assert!(!state.bubbles_unread);
 
-        push(&mut state, HudChatMessage::step("#1 click", "완료", "ax", true, false));
+        push(
+            &mut state,
+            HudChatMessage::step("#1 click", "완료", "ax", true, false),
+        );
         assert!(state.bubbles_unread);
 
         state.apply_local_action(&HudAction::ToggleBubbles);
@@ -964,9 +1215,9 @@ mod tests {
     fn late_frame_is_ignored_when_not_capturing() {
         let mut state = HudState::default();
         let original = state.display_bounds;
-        state.apply_update(HudUpdate::EnterAnnotate(HudFrame::live_backdrop(Rect::new(
-            5, 5, 10, 10,
-        ))));
+        state.apply_update(HudUpdate::EnterAnnotate(HudFrame::live_backdrop(
+            Rect::new(5, 5, 10, 10),
+        )));
         assert_eq!(state.surface, HudSurfaceMode::Dock);
         assert_eq!(state.display_bounds, original);
     }
@@ -987,5 +1238,202 @@ mod tests {
         );
         assert_eq!(state.bubble_count(), 1);
         assert!(state.bubbles_unread);
+    }
+
+    fn waiting_on_login() -> HudState {
+        let mut state = state_with_messages(vec![HudChatMessage::assistant("답장")]);
+        state.bubbles_open = true;
+        state.apply_local_action(&HudAction::RunTask {
+            task: "메일 확인".to_string(),
+            fast: true,
+        });
+        state.apply_update(HudUpdate::SetHandoff(Some(HudHandoff {
+            request_id: "human-1".to_string(),
+            prompt: "Gmail 로그인을 마쳐 주세요".to_string(),
+        })));
+        state
+    }
+
+    #[test]
+    fn a_starting_run_collapses_the_stack_and_later_messages_arrive_unread() {
+        let mut state = state_with_messages(vec![HudChatMessage::assistant("답장")]);
+        state.bubbles_open = true;
+        state.apply_local_action(&HudAction::RunTask {
+            task: "메일 확인".to_string(),
+            fast: true,
+        });
+        assert!(!state.bubbles_open);
+        assert!(state.run_in_progress);
+
+        state.apply_update(HudUpdate::PushMessage(HudChatMessage::assistant("확인 중")));
+        assert!(state.bubbles_unread);
+
+        state.apply_local_action(&HudAction::ToggleBubbles);
+        state.apply_update(HudUpdate::SetPhase {
+            phase: HudRunPhase::Acting,
+            detail: String::new(),
+        });
+        assert!(state.bubbles_open, "a stack the user reopened stays open");
+
+        state.apply_local_action(&HudAction::ToggleBubbles);
+        state.apply_update(HudUpdate::SetPhase {
+            phase: HudRunPhase::Done,
+            detail: String::new(),
+        });
+        assert!(
+            !state.bubbles_open,
+            "the end of a run never forces the stack open"
+        );
+        assert!(!state.run_in_progress);
+
+        let preview = HudState::from_config(&HudLaunchConfig {
+            handoff: Some(HudHandoff {
+                request_id: "preview".to_string(),
+                prompt: "로그인".to_string(),
+            }),
+            ..HudLaunchConfig::default()
+        });
+        assert_eq!(preview.phase, HudRunPhase::NeedsHuman);
+        assert!(
+            !preview.run_in_progress,
+            "previews stay visible to screenshots"
+        );
+    }
+
+    #[test]
+    fn denying_a_confirmation_does_not_end_the_run() {
+        let mut state = HudState::default();
+        state.apply_update(HudUpdate::SetConfirmation(Some(HudConfirmation {
+            id: "cf-1".to_string(),
+            title: "확인".to_string(),
+            detail: String::new(),
+            risk_label: String::new(),
+        })));
+        state.apply_local_action(&HudAction::Confirm {
+            id: "cf-1".to_string(),
+            allow: false,
+        });
+        assert!(state.phase.is_active());
+    }
+
+    #[test]
+    fn the_handoff_waits_until_answered_stopped_or_the_run_ends() {
+        let mut state = waiting_on_login();
+        assert_eq!(state.phase, HudRunPhase::NeedsHuman);
+        state.apply_update(HudUpdate::PushMessage(HudChatMessage::assistant(
+            "기다릴게요",
+        )));
+        state.apply_local_action(&HudAction::ToggleBubbles);
+        assert!(state.handoff.is_some());
+
+        state.apply_local_action(&HudAction::ResumeHumanInput {
+            request_id: "human-1".to_string(),
+            completed: true,
+        });
+        assert!(state.handoff.is_none());
+        assert_eq!(state.phase, HudRunPhase::Thinking);
+
+        let mut stopped = waiting_on_login();
+        stopped.apply_local_action(&HudAction::Stop);
+        assert!(stopped.handoff.is_none());
+
+        for phase in [HudRunPhase::Done, HudRunPhase::Error, HudRunPhase::Idle] {
+            let mut ended = waiting_on_login();
+            ended.apply_update(HudUpdate::SetPhase {
+                phase,
+                detail: String::new(),
+            });
+            assert!(ended.handoff.is_none(), "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn setup_never_takes_over_a_running_task() {
+        let mut state = HudState::default();
+        let snapshot = crate::onboarding::OnboardingSnapshot {
+            platform: crate::onboarding::OnboardingPlatform::MacOs,
+            items: Vec::new(),
+            engines: Vec::new(),
+            can_start: true,
+            notice: String::new(),
+        };
+        state.phase = HudRunPhase::Acting;
+        state.apply_update(HudUpdate::SetOnboarding(Some(snapshot.clone())));
+        assert_eq!(state.surface, HudSurfaceMode::Dock);
+
+        state.phase = HudRunPhase::Done;
+        state.apply_update(HudUpdate::SetOnboarding(Some(snapshot)));
+        assert_eq!(state.surface, HudSurfaceMode::Onboarding);
+    }
+
+    #[test]
+    fn command_descriptions_count_private_text_but_never_show_it() {
+        use ActionCommand::*;
+        const SECRET: &str = "hunter2-비밀";
+        let secret = || SECRET.to_string();
+        let commands = [
+            Type { text: secret() },
+            TypeRef {
+                target_ref: "@e1".into(),
+                text: secret(),
+            },
+            TypeTarget {
+                target: "검색창".into(),
+                text: secret(),
+            },
+            Paste { text: secret() },
+            PasteRef {
+                target_ref: "@e1".into(),
+                text: secret(),
+            },
+            PasteTarget {
+                target: "검색창".into(),
+                text: secret(),
+            },
+        ];
+        for command in commands {
+            let line = describe_command(&command);
+            assert!(!line.contains("hunter2"), "{line}");
+            assert!(line.contains("10자"), "{line}");
+        }
+        for command in [
+            Say { text: secret() },
+            Note { text: secret() },
+            Shell { command: secret() },
+            AskUser { prompt: secret() },
+            Done { summary: secret() },
+            Fail { reason: secret() },
+            OpenUrl {
+                url: format!("https://me:{SECRET}@mail.example.com/?q={SECRET}"),
+            },
+            OpenUrl {
+                url: format!("data:,{SECRET}"),
+            },
+            OpenUrl {
+                url: format!("mailto:me@example.com?body={SECRET}"),
+            },
+        ] {
+            let line = describe_command(&command);
+            assert!(!line.contains("hunter2"), "{line}");
+        }
+        assert_eq!(
+            describe_command(&OpenUrl {
+                url: "https://mail.example.com/inbox".into(),
+            }),
+            "웹 페이지 열기 · mail.example.com"
+        );
+    }
+
+    #[test]
+    fn single_typed_keys_are_hidden_while_shortcuts_are_named() {
+        let press = |keys: &[&str]| {
+            describe_command(&ActionCommand::Press {
+                keys: keys.iter().map(|key| key.to_string()).collect(),
+            })
+        };
+        assert_eq!(press(&["p"]), "키 누르기");
+        assert_eq!(press(&["shift", "p"]), "키 누르기");
+        assert_eq!(press(&["cmd", "l"]), "cmd+l 누르기");
+        assert_eq!(press(&["Enter"]), "Enter 누르기");
     }
 }

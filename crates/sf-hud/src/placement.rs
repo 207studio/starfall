@@ -8,6 +8,148 @@ pub const SCREEN_TOP_INSET_PT: i32 = 40;
 pub const SCREEN_EDGE_MARGIN_PT: i32 = 12;
 const GRABBABLE_WIDTH_PT: i32 = 48;
 const GRABBABLE_HEIGHT_PT: i32 = 24;
+pub const POINT_CLEARANCE_PT: i32 = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Park {
+    home: Point,
+    spot: Point,
+}
+
+impl Park {
+    pub fn moving(previous: Option<Park>, anchor: Point, spot: Point) -> Self {
+        let home = previous.map_or(anchor, |park| park.resting_place(anchor));
+        Self { home, spot }
+    }
+
+    pub fn resting_place(self, anchor: Point) -> Point {
+        if anchor == self.spot {
+            self.home
+        } else {
+            anchor
+        }
+    }
+}
+
+pub fn parking_spot(display: Rect, window: Rect, points: &[Point]) -> Option<Point> {
+    if covered(window, points) == 0 {
+        return None;
+    }
+    let margin = SCREEN_EDGE_MARGIN_PT;
+    let left = display.x.saturating_add(margin);
+    let right = right_edge(display.x, display.w)
+        .saturating_sub(margin)
+        .saturating_sub_unsigned(window.w)
+        .max(left);
+    let top = display.y.saturating_add(SCREEN_TOP_INSET_PT);
+    let bottom = right_edge(display.y, display.h)
+        .saturating_sub(margin)
+        .saturating_sub_unsigned(window.h)
+        .max(top);
+    let beyond = POINT_CLEARANCE_PT + 1;
+    let mut columns = vec![
+        window.x,
+        display.center().x - window.w as i32 / 2,
+        left,
+        right,
+    ];
+    let mut rows = vec![window.y, top, bottom, top + (bottom - top) / 2];
+    for point in points {
+        columns.push(point.x.saturating_add(beyond));
+        columns.push(
+            point
+                .x
+                .saturating_sub(POINT_CLEARANCE_PT)
+                .saturating_sub_unsigned(window.w),
+        );
+        rows.push(point.y.saturating_add(beyond));
+        rows.push(
+            point
+                .y
+                .saturating_sub(POINT_CLEARANCE_PT)
+                .saturating_sub_unsigned(window.h),
+        );
+    }
+    for x in &mut columns {
+        *x = (*x).clamp(left, right);
+    }
+    for y in &mut rows {
+        *y = (*y).clamp(top, bottom);
+    }
+    columns
+        .iter()
+        .flat_map(|&x| rows.iter().map(move |&y| Point { x, y }))
+        .min_by_key(|spot| {
+            let moved = Rect::new(spot.x, spot.y, window.w, window.h);
+            let travel = u64::from(spot.x.abs_diff(window.x)).pow(2)
+                + u64::from(spot.y.abs_diff(window.y)).pow(2);
+            (covered(moved, points), travel)
+        })
+        .filter(|spot| {
+            *spot
+                != Point {
+                    x: window.x,
+                    y: window.y,
+                }
+        })
+}
+
+fn covered(window: Rect, points: &[Point]) -> usize {
+    let reaches = |start: i32, length: u32, value: i32| {
+        value >= start.saturating_sub(POINT_CLEARANCE_PT)
+            && value < right_edge(start, length).saturating_add(POINT_CLEARANCE_PT)
+    };
+    points
+        .iter()
+        .filter(|point| {
+            reaches(window.x, window.w, point.x) && reaches(window.y, window.h, point.y)
+        })
+        .count()
+}
+
+pub fn scale_point(point: Point, factor: f64) -> Point {
+    let scaled = |value: i32| (f64::from(value) * factor).round() as i32;
+    Point {
+        x: scaled(point.x),
+        y: scaled(point.y),
+    }
+}
+
+pub fn scale_rect(rect: Rect, factor: f64) -> Rect {
+    let origin = scale_point(
+        Point {
+            x: rect.x,
+            y: rect.y,
+        },
+        factor,
+    );
+    let scaled = |value: u32| (f64::from(value) * factor).round() as u32;
+    Rect::new(origin.x, origin.y, scaled(rect.w), scaled(rect.h))
+}
+
+pub fn card_origin(display: Rect, card_height: u32) -> Point {
+    let centred = display.center().y - (card_height / 2) as i32;
+    Point {
+        x: display.center().x - BAR_WIDTH_PT as i32 / 2,
+        y: centred.max(display.y.saturating_add(SCREEN_TOP_INSET_PT)),
+    }
+}
+
+pub fn card_aside_origin(display: Rect, card_height: u32) -> Point {
+    Point {
+        x: display.x.saturating_add(SCREEN_EDGE_MARGIN_PT),
+        ..card_origin(display, card_height)
+    }
+}
+
+pub fn glide_point(from: Point, to: Point, progress: f32) -> Point {
+    let eased = 1.0 - (1.0 - progress.clamp(0.0, 1.0)).powi(3);
+    let step = |a: i32, b: i32| a + ((b - a) as f32 * eased).round() as i32;
+    Point {
+        x: step(from.x, to.x),
+        y: step(from.y, to.y),
+    }
+}
 
 pub fn default_bar_origin(display: Rect) -> Point {
     Point {
@@ -113,6 +255,18 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_stays_centred_on_a_physical_pixel_desktop_at_every_scale() {
+        for factor in [1.0, 1.25, 1.5, 2.0] {
+            let physical = Rect::new(-2560, 0, 2560, 1440);
+            let logical = scale_rect(physical, 1.0 / factor);
+            let origin = scale_point(default_bar_origin(logical), factor);
+            let bar_width = f64::from(BAR_WIDTH_PT) * factor;
+            let centre = f64::from(origin.x) + bar_width / 2.0;
+            assert!((centre + 1280.0).abs() <= 2.0, "{factor}: {centre}");
+        }
+    }
+
+    #[test]
     fn default_origin_is_centred_below_the_top_inset() {
         assert_eq!(default_bar_origin(MAIN), at(680, 40));
         assert_eq!(default_bar_origin(LEFT), at(-1000, -160));
@@ -175,5 +329,123 @@ mod tests {
         let displays = [MAIN, LEFT];
         assert_eq!(display_for_bar(&displays, bar_at(5000, 100)), Some(0));
         assert_eq!(display_for_bar(&displays, bar_at(-5000, 100)), Some(1));
+    }
+
+    fn assert_clears(display: Rect, window: Rect, points: &[Point]) -> Rect {
+        let spot = parking_spot(display, window, points).expect("a covered bar must move");
+        let moved = Rect::new(spot.x, spot.y, window.w, window.h);
+        for point in points {
+            assert!(!moved.contains(*point), "{moved:?} still covers {point:?}");
+        }
+        assert!(moved.x >= display.x && moved.y >= display.y, "{moved:?}");
+        assert!(
+            right_edge(moved.x, moved.w) <= right_edge(display.x, display.w)
+                && right_edge(moved.y, moved.h) <= right_edge(display.y, display.h),
+            "{moved:?} left {display:?}"
+        );
+        moved
+    }
+
+    #[test]
+    fn a_bar_that_is_not_in_the_way_stays_put() {
+        let bar = bar_at(680, 40);
+        for points in [
+            &[][..],
+            &[at(100, 500)],
+            &[at(680 - POINT_CLEARANCE_PT - 1, 60)],
+            &[at(900, 40 + 56 + POINT_CLEARANCE_PT)],
+            &[at(-900, 60), at(100, 900)],
+        ] {
+            assert_eq!(parking_spot(MAIN, bar, points), None, "{points:?}");
+        }
+    }
+
+    #[test]
+    fn a_covered_point_sends_the_bar_to_the_closest_clear_spot() {
+        let moved = assert_clears(MAIN, bar_at(680, 40), &[at(960, 60)]);
+        assert_eq!(moved, bar_at(680, 60 + POINT_CLEARANCE_PT + 1));
+        assert!(parking_spot(MAIN, bar_at(680, 40), &[at(670, 30)]).is_some());
+    }
+
+    #[test]
+    fn every_edge_and_corner_of_every_display_can_be_cleared() {
+        for display in [MAIN, LEFT] {
+            let right = right_edge(display.x, display.w) - 1;
+            let bottom = right_edge(display.y, display.h) - 1;
+            let centre = display.center();
+            for point in [
+                at(display.x, display.y),
+                at(right, display.y),
+                at(display.x, bottom),
+                at(right, bottom),
+                at(centre.x, display.y),
+                at(centre.x, bottom),
+                at(display.x, centre.y),
+                at(right, centre.y),
+                centre,
+            ] {
+                let spot = lifted_origin(
+                    display,
+                    at(point.x - BAR_WIDTH_PT as i32 / 2, point.y - 20),
+                    BAR_HEIGHT_PT,
+                );
+                let window = bar_at(spot.x, spot.y);
+                if window.contains(point) {
+                    assert_clears(display, window, &[point]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_keeps_both_of_its_ends_uncovered() {
+        assert_clears(MAIN, bar_at(680, 40), &[at(700, 60), at(960, 1040)]);
+        assert_clears(MAIN, bar_at(680, 1012), &[at(960, 1030), at(960, 60)]);
+        assert_clears(LEFT, bar_at(-1000, -160), &[at(-900, -140), at(-900, 660)]);
+    }
+
+    #[test]
+    fn a_tall_window_moves_sideways() {
+        let tall = Rect::new(680, 40, BAR_WIDTH_PT, 900);
+        let moved = assert_clears(MAIN, tall, &[at(960, 500)]);
+        assert_ne!(moved.x, tall.x);
+    }
+
+    #[test]
+    fn a_parked_bar_goes_home_unless_the_user_moved_it() {
+        let first = Park::moving(None, at(680, 40), at(680, 85));
+        assert_eq!(first.resting_place(at(680, 85)), at(680, 40));
+        assert_eq!(first.resting_place(at(100, 500)), at(100, 500));
+
+        let parked_again = Park::moving(Some(first), at(680, 85), at(12, 40));
+        assert_eq!(parked_again.resting_place(at(12, 40)), at(680, 40));
+
+        let after_drag = Park::moving(Some(first), at(100, 500), at(100, 40));
+        assert_eq!(after_drag.resting_place(at(100, 40)), at(100, 500));
+    }
+
+    #[test]
+    fn a_window_that_cannot_clear_everything_covers_as_little_as_possible() {
+        let display = Rect::new(0, 0, 600, 400);
+        let window = Rect::new(20, 40, BAR_WIDTH_PT, 340);
+        let spot = parking_spot(display, window, &[at(300, 50), at(300, 100), at(300, 390)]);
+        if let Some(spot) = spot {
+            let moved = Rect::new(spot.x, spot.y, window.w, window.h);
+            assert!(covered(moved, &[at(300, 50), at(300, 100), at(300, 390)]) <= 2);
+        }
+    }
+
+    #[test]
+    fn the_setup_card_is_centred_and_steps_aside_to_the_left() {
+        assert_eq!(card_origin(MAIN, 640), at(680, 220));
+        assert_eq!(card_origin(MAIN, 2000), at(680, 40));
+        assert_eq!(card_aside_origin(LEFT, 640), at(-1428, -70));
+    }
+
+    #[test]
+    fn a_glide_starts_and_ends_exactly_on_its_points() {
+        assert_eq!(glide_point(at(0, 0), at(100, -100), 0.0), at(0, 0));
+        assert_eq!(glide_point(at(0, 0), at(100, -100), 2.0), at(100, -100));
+        assert!(glide_point(at(0, 0), at(100, -100), 0.5).x > 50);
     }
 }

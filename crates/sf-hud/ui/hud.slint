@@ -1,10 +1,11 @@
 import { SfTheme } from "@sf-ui-theme/theme.slint";
 import { BubbleRow, MarkRow, HudMetrics } from "types.slint";
 import { ConversationBar } from "bar.slint";
-import { BubbleStack, ConfirmCard } from "bubbles.slint";
+import { BubbleStack, ConfirmCard, HandoffCard } from "bubbles.slint";
 import { AnnotationOverlay } from "annotate.slint";
+import { OnboardingCard, OnboardingItemRow, OnboardingEngineRow } from "onboarding.slint";
 
-export { BubbleRow, MarkRow, HudMetrics }
+export { BubbleRow, MarkRow, HudMetrics, OnboardingItemRow, OnboardingEngineRow }
 
 export component HudWindow inherits Window {
     in-out property <bool> dark-theme <=> SfTheme.dark;
@@ -28,6 +29,18 @@ export component HudWindow inherits Window {
     in property <string> confirm-detail: "";
     in property <string> confirm-risk: "";
 
+    in property <bool> has-handoff: false;
+    in property <string> handoff-id: "";
+    in property <string> handoff-prompt: "";
+    in property <string> handoff-notice: "";
+
+    in property <bool> onboarding-open: false;
+    in property <string> onboarding-platform: "macos";
+    in property <[OnboardingItemRow]> onboarding-items;
+    in property <[OnboardingEngineRow]> onboarding-engines;
+    in property <bool> onboarding-can-start: false;
+    in property <string> onboarding-notice: "";
+
     in property <bool> annotate-open: false;
     in property <length> display-width: 1920px;
     in property <length> display-height: 1080px;
@@ -43,8 +56,10 @@ export component HudWindow inherits Window {
 
     private property <bool> stack-visible: root.bubbles-open && !root.annotate-open;
     out property <length> confirm-extent: root.has-confirmation ? confirm-slot.height + HudMetrics.stack-gap : 0px;
+    out property <length> handoff-extent: root.has-handoff ? handoff-slot.height + HudMetrics.stack-gap : 0px;
     private property <length> stack-extent: root.stack-visible ? stack-slot.height + HudMetrics.stack-gap : 0px;
-    out property <length> floating-height: HudMetrics.bar-height + root.confirm-extent + root.stack-extent;
+    out property <length> floating-height: HudMetrics.bar-height + root.confirm-extent + root.handoff-extent + root.stack-extent;
+    out property <length> onboarding-height: onboarding-card.card-height;
 
     callback submit-composer(string);
     callback composer-edited(string);
@@ -60,6 +75,23 @@ export component HudWindow inherits Window {
     callback confirm-decision(string, bool);
     callback open-annotate();
     callback escape-pressed();
+    callback handoff-decision(string, bool);
+    callback open-onboarding();
+    callback app-drag-started();
+    callback card-drag-started();
+    callback activate-item(string);
+    callback select-engine(string);
+    callback connect-engine(string);
+    callback recheck-setup();
+    callback finish-setup();
+    callback skip-setup();
+
+    public function copy-text(text: string) {
+        clipboard.text = text;
+        clipboard.select-all();
+        clipboard.copy();
+        clipboard.text = "";
+    }
 
     callback annotate-pointer-up(float, float, float, float, float, float);
     callback annotate-edit-note(int, string);
@@ -77,7 +109,15 @@ export component HudWindow inherits Window {
     always-on-top: true;
     background: transparent;
     width: root.annotate-open ? root.display-width : HudMetrics.bar-width;
-    height: root.annotate-open ? root.display-height : root.floating-height;
+    height: root.annotate-open ? root.display-height : root.onboarding-open ? root.onboarding-height : root.floating-height;
+
+    clipboard := TextInput {
+        width: 0px;
+        height: 0px;
+        visible: false;
+        single-line: false;
+        accessible-role: none;
+    }
 
     FocusScope {
         width: 100%;
@@ -95,8 +135,29 @@ export component HudWindow inherits Window {
             return reject;
         }
 
+        onboarding-card := OnboardingCard {
+            x: 0px;
+            y: 0px;
+            visible: root.onboarding-open && !root.annotate-open;
+            platform: root.onboarding-platform;
+            items: root.onboarding-items;
+            engines: root.onboarding-engines;
+            can-start: root.onboarding-can-start;
+            notice: root.onboarding-notice;
+            glass-blur: root.glass-blur;
+            app-icon: @image-url("../../sf-ui-theme/ui/byeol-app.png");
+            app-drag-started => { root.app-drag-started(); }
+            card-drag-started => { root.card-drag-started(); }
+            activate-item(id) => { root.activate-item(id); }
+            select-engine(id) => { root.select-engine(id); }
+            connect-engine(id) => { root.connect-engine(id); }
+            recheck => { root.recheck-setup(); }
+            finish => { root.finish-setup(); }
+            skip => { root.skip-setup(); }
+        }
+
         Rectangle {
-            visible: !root.annotate-open;
+            visible: !root.annotate-open && !root.onboarding-open;
             width: HudMetrics.bar-width;
             height: root.floating-height;
 
@@ -138,8 +199,25 @@ export component HudWindow inherits Window {
                 }
             }
 
-            stack-slot := Rectangle {
+            handoff-slot := Rectangle {
                 y: HudMetrics.bar-height + root.confirm-extent + HudMetrics.stack-gap;
+                width: HudMetrics.bar-width;
+                height: root.has-handoff ? handoff-card.height : 0px;
+                visible: root.has-handoff;
+
+                handoff-card := HandoffCard {
+                    shown: root.has-handoff;
+                    x: 0px;
+                    y: 0px;
+                    prompt: root.handoff-prompt;
+                    notice: root.handoff-notice;
+                    glass-blur: root.glass-blur;
+                    decision(completed) => { root.handoff-decision(root.handoff-id, completed); }
+                }
+            }
+
+            stack-slot := Rectangle {
+                y: HudMetrics.bar-height + root.confirm-extent + root.handoff-extent + HudMetrics.stack-gap;
                 width: HudMetrics.bar-width;
                 height: root.stack-visible ? bubble-stack.height : 0px;
                 visible: root.stack-visible;
@@ -153,6 +231,8 @@ export component HudWindow inherits Window {
                     fast-mode: root.fast-mode;
                     dark-theme: root.dark-theme;
                     glass-blur: root.glass-blur;
+                    setup-enabled: !root.is-running;
+                    open-setup => { root.open-onboarding(); }
                     toggle-pin(id) => { root.toggle-pin-bubble(id); }
                     dismiss(id) => { root.dismiss-bubble(id); }
                     dismiss-all => { root.dismiss-all-bubbles(); }

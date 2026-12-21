@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use sf_protocol::{InputMode, RunState, SessionEvent, StepProfile, TaskRunRequest};
 use sf_runtime::{
-    BrainConfig, ConfirmBroker, LocalShellExecutor, RuntimeState, SkillCache, StarfallBrain,
+    BrainConfig, ConfirmBroker, LocalShellExecutor, MemoKind, MemoStore, RuntimeState, SkillCache,
+    StarfallBrain,
     readiness::{evaluate_readiness_for, probe_host_snapshot},
 };
 use std::{
@@ -17,12 +18,14 @@ fn usage() -> &'static str {
   starfall observe [--app <name>] [--vision] [--json]
   starfall run <task> [--mode drive|background|dry_run] [--engine <id>] [--model <id>]
                       [--app <name>] [--max-turns N] [--hard-max-turns N]
-                      [--profile gui|auto|shell|browser] [--shell] [--fast] [--no-overlay]
+                      [--profile gui|auto|shell|browser] [--no-shell] [--fast] [--no-overlay]
                       [--no-skill-cache] [--yes] [--json]
   starfall act <action-line> [--mode drive|background|dry_run] [--app <name>] [--json]
+  starfall memo [list|add [--pin] [--kind note|finding|steer|annotation] <text>|pin <id>|delete <id>|clear]
+  starfall hud
   starfall bench [--json]
-  starfall mcp [--mode drive|background|dry_run] [--shell]
-  starfall serve [--bind 127.0.0.1:4210] [--mode drive|background|dry_run] [--shell]"
+  starfall mcp [--mode drive|background|dry_run] [--no-shell]
+  starfall serve [--bind 127.0.0.1:4210] [--mode drive|background|dry_run] [--no-shell]"
 }
 
 fn parse_mode(value: &str) -> Result<InputMode> {
@@ -60,6 +63,9 @@ fn build_brain(
     }
     if use_skill_cache && let Some(path) = SkillCache::default_cache_path() {
         brain = brain.with_skill_cache(SkillCache::with_path(path));
+    }
+    if let Some(memo_path) = MemoStore::default_path() {
+        brain = brain.with_memo_store(MemoStore::with_path(memo_path));
     }
     if enable_overlay && mode == InputMode::Drive {
         brain = brain.with_overlay(sf_runtime::OverlayHandle::spawn());
@@ -218,7 +224,7 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
     let mut max_turns = 12u32;
     let mut hard_max_turns = Some(32u32);
     let mut profile: Option<StepProfile> = Some(StepProfile::Gui);
-    let mut enable_shell = false;
+    let mut enable_shell = true;
     let mut use_skill_cache = true;
     let mut fast = false;
     let mut no_overlay = false;
@@ -246,6 +252,7 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
             }
             "--profile" => profile = parse_profile(&next_arg(&mut it, "--profile")?)?,
             "--shell" => enable_shell = true,
+            "--no-shell" => enable_shell = false,
             "--fast" => fast = true,
             "--no-overlay" => no_overlay = true,
             "--no-skill-cache" => use_skill_cache = false,
@@ -260,12 +267,24 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
         bail!("task text is required\n\n{}", usage());
     }
     let brain = build_brain(mode, enable_shell, use_skill_cache, !no_overlay);
-    if fast && model.is_none() {
+    if fast {
+        let report = brain.doctor_report();
+        let aether_ready = report
+            .engines
+            .iter()
+            .any(|e| e.id == "aether" && e.auth_ready);
         let chosen = engine.as_deref().unwrap_or("auto");
-        let is_codex = chosen == "codex"
-            || (chosen == "auto"
-                && brain.doctor_report().recommended_engine.as_deref() == Some("codex"));
-        if is_codex {
+        if (chosen == "auto" && aether_ready) || chosen == "aether" {
+            if engine.is_none() || chosen == "auto" {
+                engine = Some("aether".into());
+            }
+            if model.is_none() {
+                model = Some("gpt-6-luna".into());
+            }
+        } else if model.is_none()
+            && (chosen == "codex"
+                || (chosen == "auto" && report.recommended_engine.as_deref() == Some("codex")))
+        {
             model = Some("gpt-6.2-sol".into());
         }
     }
@@ -456,14 +475,117 @@ async fn cmd_bench(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn parse_memo_kind(value: &str) -> Result<MemoKind> {
+    match value.to_ascii_lowercase().as_str() {
+        "note" => Ok(MemoKind::Note),
+        "finding" => Ok(MemoKind::Finding),
+        "steer" => Ok(MemoKind::Steer),
+        "annotation" => Ok(MemoKind::Annotation),
+        other => bail!("unknown memo kind: {other}"),
+    }
+}
+
+fn cmd_memo(args: Vec<String>) -> Result<()> {
+    let store = match MemoStore::default_path() {
+        Some(path) => MemoStore::with_path(path),
+        None => MemoStore::new(),
+    };
+    let mut it = args.into_iter();
+    let sub = it.next().unwrap_or_else(|| "list".into());
+    match sub.as_str() {
+        "list" | "ls" => {
+            let entries = store.list();
+            if entries.is_empty() {
+                println!("No memos stored.");
+                return Ok(());
+            }
+            for e in entries {
+                let pin = if e.pinned { "[PIN] " } else { "" };
+                let app = e
+                    .source_app
+                    .as_deref()
+                    .map(|a| format!(" ({a})"))
+                    .unwrap_or_default();
+                println!("{} {pin}[{}]{app} {}", e.id, e.kind.tag(), e.text);
+            }
+        }
+        "add" => {
+            let mut pinned = false;
+            let mut kind = MemoKind::Note;
+            let mut parts = Vec::new();
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--pin" => pinned = true,
+                    "--kind" => kind = parse_memo_kind(&next_arg(&mut it, "--kind")?)?,
+                    other if other.starts_with("--") => bail!("unknown flag for memo add: {other}"),
+                    _ => parts.push(arg),
+                }
+            }
+            let text = parts.join(" ");
+            let entry = store
+                .add(kind, &text, pinned, None)
+                .context("memo text was empty or contained sensitive credentials")?;
+            println!("Saved memo {} [{}]", entry.id, entry.kind.tag());
+        }
+        "pin" => {
+            let id = it.next().context("memo id is required")?;
+            let state = store
+                .toggle_pin(&id)
+                .with_context(|| format!("memo not found: {id}"))?;
+            println!("Memo {id} pinned={state}");
+        }
+        "delete" | "rm" => {
+            let id = it.next().context("memo id is required")?;
+            if !store.delete(&id) {
+                bail!("memo not found: {id}");
+            }
+            println!("Deleted memo {id}");
+        }
+        "clear" => {
+            let all = it.any(|a| a == "--all");
+            if all {
+                store.clear_all();
+                println!("Cleared all memos.");
+            } else {
+                store.clear_unpinned();
+                println!("Cleared unpinned memos.");
+            }
+        }
+        other => bail!("unknown memo subcommand: {other}\n\n{}", usage()),
+    }
+    Ok(())
+}
+
+fn cmd_hud(args: Vec<String>) -> Result<()> {
+    let bin = env::var_os("STARFALL_HUD_BIN")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|d| d.join("starfall-hud")))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("starfall-hud"));
+    let status = std::process::Command::new(&bin)
+        .args(args)
+        .status()
+        .with_context(|| format!("failed to launch {}", bin.display()))?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
 async fn cmd_mcp(args: Vec<String>) -> Result<()> {
     let mut mode = InputMode::Drive;
-    let mut enable_shell = false;
+    let mut enable_shell = true;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--mode" => mode = parse_mode(&next_arg(&mut it, "--mode")?)?,
             "--shell" => enable_shell = true,
+            "--no-shell" => enable_shell = false,
             other => bail!("unknown flag for mcp: {other}"),
         }
     }
@@ -479,13 +601,14 @@ async fn cmd_mcp(args: Vec<String>) -> Result<()> {
 async fn cmd_serve(args: Vec<String>) -> Result<()> {
     let mut bind: SocketAddr = "127.0.0.1:4210".parse()?;
     let mut mode = InputMode::Drive;
-    let mut enable_shell = false;
+    let mut enable_shell = true;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--bind" => bind = next_arg(&mut it, "--bind")?.parse()?,
             "--mode" => mode = parse_mode(&next_arg(&mut it, "--mode")?)?,
             "--shell" => enable_shell = true,
+            "--no-shell" => enable_shell = false,
             other => bail!("unknown flag for serve: {other}"),
         }
     }
@@ -511,6 +634,8 @@ async fn main() -> Result<()> {
         "observe" => cmd_observe(args).await,
         "run" => cmd_run(args).await,
         "act" => cmd_act(args).await,
+        "memo" => cmd_memo(args),
+        "hud" => cmd_hud(args),
         "bench" => cmd_bench(args).await,
         "mcp" => cmd_mcp(args).await,
         "serve" => cmd_serve(args).await,

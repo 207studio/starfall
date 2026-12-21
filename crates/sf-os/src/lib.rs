@@ -36,7 +36,7 @@ pub struct WindowInfo {
     pub is_own: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct WindowProbe {
     pub frontmost_pid: u32,
     pub visible_count: usize,
@@ -195,6 +195,14 @@ fn inspect_summary(node: &UiNode) -> BTreeMap<String, String> {
     info
 }
 
+fn sanitized_inspect_summary(mut node: UiNode) -> BTreeMap<String, String> {
+    if node.secure {
+        node.value = None;
+    }
+    node.ref_id.clear();
+    inspect_summary(&node)
+}
+
 fn excluded(owner: &str, ids: &[String]) -> bool {
     let name = owner.to_ascii_lowercase();
     [
@@ -269,6 +277,15 @@ fn contains(r: Rect, p: Point) -> bool {
     p.x >= r.x && p.y >= r.y && p.x.abs_diff(r.x) < r.w && p.y.abs_diff(r.y) < r.h
 }
 
+fn display_rect(d: &DisplayInfo) -> Rect {
+    Rect::new(
+        d.origin_x,
+        d.origin_y,
+        d.width_pt.max(0.0) as u32,
+        d.height_pt.max(0.0) as u32,
+    )
+}
+
 fn blocked(windows: &[WindowInfo], pid: u32, point: Point) -> Option<ExecOutcome> {
     match windows.iter().find(|w| contains(w.bounds, point)) {
         Some(w) if w.pid == pid => None,
@@ -278,6 +295,47 @@ fn blocked(windows: &[WindowInfo], pid: u32, point: Point) -> Option<ExecOutcome
         ))),
         None => Some(ExecOutcome::refused("point outside target window")),
     }
+}
+
+fn blocked_desktop_wide(
+    displays: &[DisplayInfo],
+    windows: &[WindowInfo],
+    point: Point,
+) -> Option<ExecOutcome> {
+    if !displays.iter().any(|d| contains(display_rect(d), point)) {
+        return Some(ExecOutcome::refused(format!(
+            "point ({},{}) is outside active display bounds",
+            point.x, point.y
+        )));
+    }
+    if let Some(hit) = windows.iter().find(|w| contains(w.bounds, point))
+        && excluded(&hit.owner_name, &[])
+    {
+        return Some(ExecOutcome::refused(format!(
+            "target occluded by protected app {}",
+            hit.owner_name
+        )));
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn inspect_point_excluded(
+    windows: &[WindowInfo],
+    point: Point,
+    target_app: Option<&str>,
+) -> bool {
+    if target_app.is_some_and(|a| excluded(a, &[])) {
+        return true;
+    }
+    if let Some(hit) = windows.iter().find(|w| contains(w.bounds, point))
+        && excluded(&hit.owner_name, &[])
+    {
+        return true;
+    }
+    windows
+        .iter()
+        .any(|w| w.is_target && excluded(&w.owner_name, &[]))
 }
 
 fn node_for<'a>(
@@ -404,6 +462,40 @@ fn matches_node_relaxed(live: &UiNode, expected: &UiNode) -> bool {
         && near_bounds(live.bounds, expected.bounds, 12)
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyEventPlan {
+    down_flags: u64,
+    up_flags: u64,
+    unicode_on_down: bool,
+    unicode_on_up: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_non_ascii_text(text: &str) -> bool {
+    !text.is_ascii()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn unicode_key_flags(ch: char, held_flags: u64, char_flags: u64) -> KeyEventPlan {
+    if !ch.is_ascii() {
+        KeyEventPlan {
+            down_flags: 0,
+            up_flags: 0,
+            unicode_on_down: true,
+            unicode_on_up: false,
+        }
+    } else {
+        let attach_unicode = !matches!(ch, '\n' | '\r' | '\t');
+        KeyEventPlan {
+            down_flags: held_flags | char_flags,
+            up_flags: held_flags,
+            unicode_on_down: attach_unicode,
+            unicode_on_up: attach_unicode,
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod desktop {
     use super::*;
@@ -443,6 +535,30 @@ mod desktop {
 
     fn read<T: serde::de::DeserializeOwned>(request: Value) -> Result<T> {
         Ok(serde_json::from_slice(&invoke(request)?)?)
+    }
+
+    fn launch_app(app: &str) -> Result<()> {
+        ensure!(!app.trim().is_empty(), "application name is empty");
+        #[cfg(target_os = "linux")]
+        {
+            if std::process::Command::new("gtk-launch")
+                .arg(app)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Ok(());
+            }
+            std::process::Command::new(app).spawn()?;
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "start", "", app])
+                .status()?;
+            ensure!(status.success(), "cmd start exited with {status}");
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -512,17 +628,7 @@ mod desktop {
             let displays = self.displays()?;
             let d = displays
                 .iter()
-                .find(|d| {
-                    contains(
-                        Rect::new(
-                            d.origin_x,
-                            d.origin_y,
-                            d.width_pt as u32,
-                            d.height_pt as u32,
-                        ),
-                        center(w.bounds),
-                    )
-                })
+                .find(|d| contains(display_rect(d), center(w.bounds)))
                 .or_else(|| displays.first())
                 .context("no display")?;
             snapshot(
@@ -563,28 +669,36 @@ mod desktop {
                 return Ok(out);
             }
             match cmd {
-                OpenApp { app } | FocusApp { app } => {
-                    let via = if matches!(cmd, OpenApp { .. }) {
-                        "open_app"
-                    } else {
-                        "focus_app"
-                    };
-                    #[cfg(target_os = "linux")]
-                    let launched = std::process::Command::new("gtk-launch")
-                        .arg(app)
-                        .status()
-                        .or_else(|_| std::process::Command::new(app).spawn().map(|_| std::process::ExitStatus::default()));
-                    #[cfg(target_os = "windows")]
-                    let launched = std::process::Command::new("cmd")
-                        .args(["/C", "start", "", app])
-                        .status();
-                    return match launched {
-                        Ok(_) => {
-                            let mut out = ExecOutcome::success(via, None);
+                OpenApp { app } => {
+                    return match launch_app(app) {
+                        Ok(()) => {
+                            let mut out = ExecOutcome::success("open_app", None);
                             out.observed.insert("app".into(), app.clone());
                             Ok(out)
                         }
-                        Err(err) => Ok(ExecOutcome::refused(format!("failed to open {app}: {err}"))),
+                        Err(err) => Ok(ExecOutcome::refused(format!(
+                            "failed to open {app}: {err}"
+                        ))),
+                    };
+                }
+                FocusApp { app } => {
+                    if app.trim().is_empty() {
+                        return Ok(ExecOutcome::refused("application name is empty"));
+                    }
+                    if read::<bool>(json!({"op":"focus_app","app":app})).unwrap_or(false) {
+                        let mut out = ExecOutcome::success("focus_app", None);
+                        out.observed.insert("app".into(), app.clone());
+                        return Ok(out);
+                    }
+                    return match launch_app(app) {
+                        Ok(()) => {
+                            let mut out = ExecOutcome::success("focus_app", None);
+                            out.observed.insert("app".into(), app.clone());
+                            Ok(out)
+                        }
+                        Err(err) => Ok(ExecOutcome::refused(format!(
+                            "failed to focus {app}: {err}"
+                        ))),
                     };
                 }
                 OpenUrl { url } => {
@@ -616,16 +730,32 @@ mod desktop {
                 }
                 return Ok(ExecOutcome::success("release", None));
             }
-            let windows = self.windows(app)?;
-            let w = target(&windows)?;
-            ensure!(
-                tree.is_none_or(|t| t.app_pid == w.pid),
-                "target PID changed"
-            );
+            let desktop_wide = mode == InputMode::Drive && app.is_none();
+            let target_win = if desktop_wide && resolved.is_none() {
+                None
+            } else {
+                let windows = self.windows(app)?;
+                let w = target(&windows)?.clone();
+                if !desktop_wide {
+                    ensure!(
+                        tree.is_none_or(|t| t.app_pid == w.pid),
+                        "target PID changed"
+                    );
+                }
+                Some(w)
+            };
             let mut path = points(cmd, node);
-            let mut request =
-                json!({"op":"input","pid":w.pid,"title":w.title,"action":cmd,"mode":mode});
+            let mut request = json!({
+                "op": "input",
+                "pid": target_win.as_ref().map_or(0, |w| w.pid),
+                "title": target_win.as_ref().map_or("", |w| w.title.as_str()),
+                "action": cmd,
+                "mode": mode,
+            });
             if let Some((index, n)) = resolved {
+                let w = target_win
+                    .as_ref()
+                    .context("reference requires a visible target window")?;
                 let mut expected = n.clone();
                 expected.value = None;
                 request["node"] = json!(expected);
@@ -643,16 +773,31 @@ mod desktop {
                 if matches!(cmd, HoldMouse { .. }) {
                     path.push(read(json!({"op":"cursor"}))?);
                 }
-                let stack = self.windows(None)?;
-                for &p in &path {
-                    if let Some(out) = blocked(&stack, w.pid, p) {
-                        return Ok(out);
+                if desktop_wide {
+                    if !path.is_empty() {
+                        let displays = self.displays()?;
+                        let stack = self.windows(None)?;
+                        for &p in &path {
+                            if let Some(out) = blocked_desktop_wide(&displays, &stack, p) {
+                                return Ok(out);
+                            }
+                        }
                     }
-                }
-                if (path.is_empty() || matches!(cmd, TypeRef { .. }))
-                    && !stack.iter().any(|x| x.pid == w.pid && x.is_target)
-                {
-                    return Ok(ExecOutcome::refused("keyboard target is not frontmost"));
+                } else {
+                    let w = target_win
+                        .as_ref()
+                        .context("target application has no visible window")?;
+                    let stack = self.windows(None)?;
+                    for &p in &path {
+                        if let Some(out) = blocked(&stack, w.pid, p) {
+                            return Ok(out);
+                        }
+                    }
+                    if (path.is_empty() || matches!(cmd, TypeRef { .. }))
+                        && !stack.iter().any(|x| x.pid == w.pid && x.is_target)
+                    {
+                        return Ok(ExecOutcome::refused("keyboard target is not frontmost"));
+                    }
                 }
             } else if node.is_none() {
                 return Ok(ExecOutcome::refused(
@@ -686,6 +831,32 @@ mod desktop {
                 result = result.and(Self::release(&mut held, i));
             }
             result
+        }
+        fn fast_window_probe(&self, _target_app: Option<&str>) -> Option<WindowProbe> {
+            read::<Option<WindowProbe>>(json!({"op":"probe"}))
+                .ok()
+                .flatten()
+        }
+        fn inspect_point(
+            &self,
+            point: Point,
+            target_app: Option<&str>,
+        ) -> Option<BTreeMap<String, String>> {
+            if target_app.is_some_and(|a| excluded(a, &[])) {
+                return None;
+            }
+            let stack = self.windows(target_app).ok()?;
+            if inspect_point_excluded(&stack, point, target_app) {
+                return None;
+            }
+            let node = read::<Option<UiNode>>(json!({
+                "op": "inspect_point",
+                "point": point,
+                "app": target_app,
+            }))
+            .ok()
+            .flatten()?;
+            Some(sanitized_inspect_summary(node))
         }
     }
 }
@@ -808,6 +979,205 @@ mod tests {
                 None,
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn window_probe_deserializes_from_bridge_json() -> Result<()> {
+        let probe: WindowProbe = serde_json::from_str(
+            r#"{"frontmost_pid":1234,"visible_count":5,"frontmost_bounds":{"x":10,"y":20,"w":1280,"h":720}}"#,
+        )?;
+        assert_eq!(
+            probe,
+            WindowProbe {
+                frontmost_pid: 1234,
+                visible_count: 5,
+                frontmost_bounds: Rect::new(10, 20, 1280, 720),
+            }
+        );
+        let empty: Option<WindowProbe> = serde_json::from_str("null")?;
+        assert_eq!(empty, None);
+        let present: Option<WindowProbe> = serde_json::from_str(
+            r#"{"frontmost_pid":7,"visible_count":1,"frontmost_bounds":{"x":0,"y":0,"w":640,"h":480}}"#,
+        )?;
+        assert_eq!(present.map(|p| p.frontmost_pid), Some(7));
+        Ok(())
+    }
+
+    #[test]
+    fn sanitized_inspect_summary_strips_ref_and_secure_value() {
+        let secure = sanitized_inspect_summary(sample_node("@e7", true, Some("top-secret")));
+        assert_eq!(secure.get("ref"), None);
+        assert_eq!(secure.get("value"), None);
+        assert_eq!(secure.get("secure").map(String::as_str), Some("true"));
+        assert!(!format!("{secure:?}").contains("top-secret"));
+
+        let plain = sanitized_inspect_summary(sample_node("@e3", false, Some("visible")));
+        assert_eq!(plain.get("ref"), None);
+        assert_eq!(plain.get("value").map(String::as_str), Some("visible"));
+        assert_eq!(plain.get("secure"), None);
+        assert_eq!(plain.get("role").map(String::as_str), Some("input"));
+    }
+
+    #[test]
+    fn desktop_wide_checks_display_bounds_and_excluded_windows() {
+        let displays = vec![
+            DisplayInfo {
+                id: 0,
+                width_px: 1440,
+                height_px: 900,
+                width_pt: 1440.0,
+                height_pt: 900.0,
+                scale_factor: 1.0,
+                origin_x: 0,
+                origin_y: 0,
+            },
+            DisplayInfo {
+                id: 1,
+                width_px: 1280,
+                height_px: 800,
+                width_pt: 1280.0,
+                height_pt: 800.0,
+                scale_factor: 1.0,
+                origin_x: -1280,
+                origin_y: 0,
+            },
+        ];
+        let windows = vec![
+            WindowInfo {
+                pid: 99,
+                owner_name: "1Password".into(),
+                title: "Vault".into(),
+                bounds: Rect::new(100, 100, 300, 200),
+                layer: 0,
+                is_target: false,
+                is_own: false,
+            },
+            WindowInfo {
+                pid: 42,
+                owner_name: "Notes".into(),
+                title: "Draft".into(),
+                bounds: Rect::new(50, 50, 800, 600),
+                layer: 0,
+                is_target: true,
+                is_own: false,
+            },
+            WindowInfo {
+                pid: 88,
+                owner_name: "Bitwarden".into(),
+                title: "Locked".into(),
+                bounds: Rect::new(500, 200, 200, 200),
+                layer: 0,
+                is_target: false,
+                is_own: false,
+            },
+        ];
+
+        assert_eq!(
+            blocked_desktop_wide(&displays, &windows, Point { x: 600, y: 300 }),
+            None
+        );
+        assert_eq!(
+            blocked_desktop_wide(&displays, &windows, Point { x: -500, y: 400 }),
+            None
+        );
+
+        let occluded = blocked_desktop_wide(&displays, &windows, Point { x: 200, y: 200 })
+            .expect("expected protected app occlusion");
+        assert!(!occluded.ok);
+        assert!(
+            occluded
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("protected app") && e.contains("1Password"))
+        );
+
+        let offscreen = blocked_desktop_wide(&displays, &windows, Point { x: 2000, y: 200 })
+            .expect("expected out-of-bounds refusal");
+        assert!(!offscreen.ok);
+        assert!(
+            offscreen
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("outside active display bounds"))
+        );
+
+        assert!(inspect_point_excluded(
+            &windows,
+            Point { x: 200, y: 200 },
+            None
+        ));
+        assert!(!inspect_point_excluded(
+            &windows,
+            Point { x: 600, y: 300 },
+            None
+        ));
+        assert!(inspect_point_excluded(
+            &windows,
+            Point { x: 600, y: 300 },
+            Some("Bitwarden")
+        ));
+        let mut target_excluded = windows.clone();
+        target_excluded[1].owner_name = "Keychain Access".into();
+        assert!(inspect_point_excluded(
+            &target_excluded,
+            Point { x: -500, y: 400 },
+            None
+        ));
+    }
+
+    #[test]
+    fn macos_non_ascii_helpers_handle_hangul_emoji_and_ascii() {
+        assert!(!is_non_ascii_text(""));
+        assert!(!is_non_ascii_text("hello 123!"));
+        assert!(is_non_ascii_text("안녕하세요"));
+        assert!(is_non_ascii_text("hello 한글"));
+        assert!(is_non_ascii_text("ship 🚀"));
+
+        assert_eq!(
+            unicode_key_flags('한', 0x20000, 0x20000),
+            KeyEventPlan {
+                down_flags: 0,
+                up_flags: 0,
+                unicode_on_down: true,
+                unicode_on_up: false,
+            }
+        );
+        assert_eq!(
+            unicode_key_flags('🚀', 0x100000, 0),
+            KeyEventPlan {
+                down_flags: 0,
+                up_flags: 0,
+                unicode_on_down: true,
+                unicode_on_up: false,
+            }
+        );
+        assert_eq!(
+            unicode_key_flags('A', 0x100000, 0x20000),
+            KeyEventPlan {
+                down_flags: 0x120000,
+                up_flags: 0x100000,
+                unicode_on_down: true,
+                unicode_on_up: true,
+            }
+        );
+        assert_eq!(
+            unicode_key_flags('\n', 0x100000, 0),
+            KeyEventPlan {
+                down_flags: 0x100000,
+                up_flags: 0x100000,
+                unicode_on_down: false,
+                unicode_on_up: false,
+            }
+        );
+        assert_eq!(
+            unicode_key_flags('\t', 0, 0),
+            KeyEventPlan {
+                down_flags: 0,
+                up_flags: 0,
+                unicode_on_down: false,
+                unicode_on_up: false,
+            }
         );
     }
 }

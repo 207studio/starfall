@@ -1003,17 +1003,7 @@ impl OsBackend for MacOsBackend {
         let d = self
             .displays()?
             .into_iter()
-            .find(|d| {
-                contains(
-                    Rect::new(
-                        d.origin_x,
-                        d.origin_y,
-                        d.width_pt as u32,
-                        d.height_pt as u32,
-                    ),
-                    center(w.bounds),
-                )
-            })
+            .find(|d| contains(display_rect(d), center(w.bounds)))
             .unwrap_or_else(|| display(CGDisplay::main().id));
         snapshot(
             &w,
@@ -1159,30 +1149,8 @@ impl OsBackend for MacOsBackend {
                     }
                     let displays = self.displays()?;
                     for &p in &path {
-                        let on_display = displays.iter().any(|d| {
-                            contains(
-                                Rect::new(
-                                    d.origin_x,
-                                    d.origin_y,
-                                    d.width_pt as u32,
-                                    d.height_pt as u32,
-                                ),
-                                p,
-                            )
-                        });
-                        if !on_display {
-                            return Ok(ExecOutcome::refused(format!(
-                                "point ({},{}) is outside active display bounds",
-                                p.x, p.y
-                            )));
-                        }
-                        if let Some(hit) = stack.iter().find(|w| contains(w.bounds, p))
-                            && excluded(&hit.owner_name, &[])
-                        {
-                            return Ok(ExecOutcome::refused(format!(
-                                "target occluded by protected app {}",
-                                hit.owner_name
-                            )));
+                        if let Some(out) = blocked_desktop_wide(&displays, &stack, p) {
+                            return Ok(out);
                         }
                     }
                     if let Some(element) = &live_element
@@ -1212,6 +1180,13 @@ impl OsBackend for MacOsBackend {
                     {
                         return Ok(ExecOutcome::refused("keyboard target is not frontmost"));
                     }
+                }
+                if let ActionCommand::TypeRef { text, .. } = cmd
+                    && is_non_ascii_text(text)
+                    && let Some(element) = &live_element
+                    && let Some(via) = element.action(cmd)
+                {
+                    return Ok(ExecOutcome::success(via, path.last().copied()));
                 }
             }
             (pid, path.last().copied())
@@ -1285,9 +1260,7 @@ impl OsBackend for MacOsBackend {
             return None;
         }
         let element = unsafe { owned(raw) }.and_then(Element::from)?;
-        let mut node = element.node(0, 0);
-        node.ref_id.clear();
-        Some(inspect_summary(&node))
+        Some(sanitized_inspect_summary(element.node(0, 0)))
     }
 }
 
@@ -1580,18 +1553,27 @@ impl Inputs {
                     }
                 }
                 for ch in text.chars() {
-                    let (code, char_flags) = ascii_key_code(ch).unwrap_or((0, 0));
+                    let (code, char_flags) = if ch.is_ascii() {
+                        ascii_key_code(ch).unwrap_or((0, 0))
+                    } else {
+                        (0, 0)
+                    };
+                    let plan = unicode_key_flags(ch, flags, char_flags);
                     let mut buf = [0; 2];
                     let units = ch.encode_utf16(&mut buf);
                     let down = keyboard(code, true)?;
                     let up = keyboard(code, false)?;
-                    if !matches!(ch, '\n' | '\r' | '\t') {
+                    if plan.unicode_on_down {
                         unsafe {
                             CGEventKeyboardSetUnicodeString(
                                 down.as_CFTypeRef(),
                                 units.len(),
                                 units.as_ptr(),
                             );
+                        }
+                    }
+                    if plan.unicode_on_up {
+                        unsafe {
                             CGEventKeyboardSetUnicodeString(
                                 up.as_CFTypeRef(),
                                 units.len(),
@@ -1599,11 +1581,11 @@ impl Inputs {
                             );
                         }
                     }
-                    r.post(&down, flags | char_flags);
+                    r.post(&down, plan.down_flags);
                     if !r.background {
                         std::thread::sleep(std::time::Duration::from_millis(6));
                     }
-                    r.post(&up, flags);
+                    r.post(&up, plan.up_flags);
                     if !r.background {
                         std::thread::sleep(std::time::Duration::from_millis(12));
                     }

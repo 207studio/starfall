@@ -19,10 +19,14 @@ $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $r=ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
 function Emit($value) {
-    [Console]::Write((ConvertTo-Json -Compress -Depth 10 -InputObject $value))
+    if ($null -eq $value) {
+        [Console]::Write('null')
+    } else {
+        [Console]::Write((ConvertTo-Json -Compress -Depth 10 -InputObject $value))
+    }
     exit 0
 }
-Add-Type -AssemblyName System.Windows.Forms,System.Drawing,UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -47,6 +51,8 @@ public static class Native {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect rect);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder b, int n);
@@ -90,8 +96,10 @@ public static class Native {
     public static void Move(int x,int y) {
         var i=new Input();
         i.data.mouse.flags=0xC001;
-        i.data.mouse.x=(int)(((long)x-GetSystemMetrics(76))*65536/GetSystemMetrics(78));
-        i.data.mouse.y=(int)(((long)y-GetSystemMetrics(77))*65536/GetSystemMetrics(79));
+        var vw=Math.Max(1,GetSystemMetrics(78)-1);
+        var vh=Math.Max(1,GetSystemMetrics(79)-1);
+        i.data.mouse.x=(int)(((long)x-GetSystemMetrics(76))*65535/vw);
+        i.data.mouse.y=(int)(((long)y-GetSystemMetrics(77))*65535/vh);
         Send(i);
     }
 }
@@ -127,6 +135,63 @@ if ($r.op -eq 'windows') {
     }
     Emit $list
 }
+if ($r.op -eq 'focus_app') {
+    $needle=([string]$r.app).Trim()
+    if (!$needle) { Emit $false }
+    $pidMatch=$null
+    $parsed=[uint32]0
+    if ([uint32]::TryParse($needle,[ref]$parsed)) { $pidMatch=$parsed }
+    $best=$null
+    $partial=$null
+    foreach ($h in [Native]::Windows()) {
+        $owner=[Native]::Owner($h)
+        $b=New-Object Native+Rect
+        if (![Native]::GetWindowRect($h,[ref]$b) -or $b.right -le $b.left -or $b.bottom -le $b.top) { continue }
+        $name=[string](Get-Process -Id $owner -ErrorAction SilentlyContinue).ProcessName
+        $title=[Native]::Title($h)
+        if (($null -ne $pidMatch -and $owner -eq $pidMatch) -or $name -ieq $needle -or $title -ieq $needle) {
+            $best=$h
+            break
+        }
+        if ($null -eq $partial -and ($name.IndexOf($needle,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $title.IndexOf($needle,[StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+            $partial=$h
+        }
+    }
+    $target=$best
+    if ($null -eq $target) { $target=$partial }
+    if ($null -eq $target) { Emit $false; return }
+    [void][Native]::ShowWindow($target,9)
+    $ok=[Native]::SetForegroundWindow($target) -or ([Native]::GetForegroundWindow() -eq $target)
+    Emit ([bool]$ok)
+}
+if ($r.op -eq 'probe') {
+    $fg=[Native]::GetForegroundWindow()
+    $count=0
+    $frontPid=[uint32]0
+    $frontBox=$null
+    foreach ($h in [Native]::Windows()) {
+        $owner=[Native]::Owner($h)
+        $b=New-Object Native+Rect
+        if (![Native]::GetWindowRect($h,[ref]$b) -or $b.right -le $b.left -or $b.bottom -le $b.top) { continue }
+        $name=[string](Get-Process -Id $owner -ErrorAction SilentlyContinue).ProcessName
+        if (!$name) { continue }
+        $count++
+        if ($null -eq $frontBox -or $h -eq $fg) {
+            $frontPid=$owner
+            $frontBox=@{x=$b.left;y=$b.top;w=$b.right-$b.left;h=$b.bottom-$b.top}
+        }
+    }
+    if ($fg -ne [IntPtr]::Zero -and $count -gt 0) {
+        $fb=New-Object Native+Rect
+        $fPid=[Native]::Owner($fg)
+        if ($fPid -gt 0 -and [Native]::GetWindowRect($fg,[ref]$fb) -and $fb.right -gt $fb.left -and $fb.bottom -gt $fb.top) {
+            $frontPid=$fPid
+            $frontBox=@{x=$fb.left;y=$fb.top;w=$fb.right-$fb.left;h=$fb.bottom-$fb.top}
+        }
+    }
+    if ($null -eq $frontBox -or $count -eq 0) { Emit $null }
+    Emit @{frontmost_pid=$frontPid;visible_count=$count;frontmost_bounds=$frontBox}
+}
 if ($r.op -eq 'screen') {
     $d=$r.display
     $format=[Drawing.Imaging.PixelFormat]::Format32bppArgb
@@ -142,6 +207,42 @@ if ($r.op -eq 'screen') {
     } finally { $bmp.UnlockBits($bits); $bmp.Dispose() }
     exit 0
 }
+$roles=@{Window='window';Button='button';Edit='text_field';Document='text_area';Hyperlink='link';MenuItem='menu_item';TabItem='tab';CheckBox='check_box';RadioButton='radio_button';ComboBox='combo_box';List='list';ListItem='list_item';Text='static_text';Image='image';Group='group';Pane='group';ToolBar='toolbar'}
+function BuildNode($el,[string]$refId,[int]$childCount) {
+    $info=$el.Current
+    $secure=[bool]$info.IsPassword
+    $role=$roles[([string]$info.ControlType.ProgrammaticName).Split('.')[-1]]
+    if (!$role) { $role='unknown' }
+    $b=$info.BoundingRectangle
+    $box=@{x=0;y=0;w=0;h=0}
+    if (!$b.IsEmpty -and ![double]::IsNaN($b.X) -and ![double]::IsNaN($b.Y) -and ![double]::IsNaN($b.Width) -and ![double]::IsNaN($b.Height) -and ![double]::IsInfinity($b.X) -and ![double]::IsInfinity($b.Y) -and ![double]::IsInfinity($b.Width) -and ![double]::IsInfinity($b.Height) -and $b.Width -ge 0 -and $b.Height -ge 0) {
+        $box=@{x=[int]$b.X;y=[int]$b.Y;w=[int]$b.Width;h=[int]$b.Height}
+    }
+    $value=$null
+    $pattern=$null
+    if (!$secure -and $el.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)) {
+        $value=$pattern.Current.Value
+    }
+    $actions=@($el.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
+    return @{ref_id=$refId;role=$role;name=[string]$info.Name;value=$value;bounds=$box;enabled=[bool]$info.IsEnabled;focused=[bool]$info.HasKeyboardFocus;secure=$secure;actions=$actions;children_count=[uint32][Math]::Max(0,$childCount)}
+}
+if ($r.op -eq 'inspect_point') {
+    try {
+        $el=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new([double]$r.point.x,[double]$r.point.y))
+        if ($null -eq $el) { Emit $null }
+        $appFilter=([string]$r.app).Trim()
+        if ($appFilter) {
+            $elPid=[uint32]$el.Current.ProcessId
+            $elName=[string](Get-Process -Id $elPid -ErrorAction SilentlyContinue).ProcessName
+            $parsed=[uint32]0
+            $pidOk=[uint32]::TryParse($appFilter,[ref]$parsed) -and $elPid -eq $parsed
+            if (!$pidOk -and $elName -ine $appFilter) { Emit $null }
+        }
+        Emit (BuildNode $el '' 0)
+    } catch {
+        Emit $null
+    }
+}
 $a=$r.action
 if ($r.op -eq 'tree' -or $r.mode -eq 'background') {
     $root=$null
@@ -152,26 +253,13 @@ if ($r.op -eq 'tree' -or $r.mode -eq 'background') {
         }
     }
     if (!$root) { throw 'Window unavailable' }
-    $roles=@{Window='window';Button='button';Edit='text_field';Document='text_area';Hyperlink='link';MenuItem='menu_item';TabItem='tab';CheckBox='check_box';RadioButton='radio_button';ComboBox='combo_box';List='list';ListItem='list_item';Text='static_text';Image='image';Group='group';Pane='group';ToolBar='toolbar'}
     $queue=[Collections.Generic.Queue[object]]::new()
     $queue.Enqueue($root)
     $walker=[Windows.Automation.TreeWalker]::ControlViewWalker
     $nodes=[Collections.Generic.List[object]]::new()
     while ($queue.Count -gt 0 -and $nodes.Count -lt $r.limit) {
         $el=$queue.Dequeue()
-        $info=$el.Current
-        $secure=$info.IsPassword
-        $role=$roles[$info.ControlType.ProgrammaticName.Split('.')[-1]]
-        if (!$role) { $role='unknown' }
-        $b=$info.BoundingRectangle
-        $box=@{x=0;y=0;w=0;h=0}
-        if (!$b.IsEmpty) { $box=@{x=[int]$b.X;y=[int]$b.Y;w=[int]$b.Width;h=[int]$b.Height} }
-        $value=$null
-        $pattern=$null
-        if (!$secure -and $el.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)) {
-            $value=$pattern.Current.Value
-        }
-        $actions=@($el.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
+        $secure=[bool]$el.Current.IsPassword
         $count=0
         if (!$secure -and $queue.Count+$nodes.Count+1 -lt $r.limit) {
             $child=$walker.GetFirstChild($el)
@@ -181,14 +269,14 @@ if ($r.op -eq 'tree' -or $r.mode -eq 'background') {
                 $child=$walker.GetNextSibling($child)
             }
         }
-        $node=@{ref_id=('@e'+($nodes.Count+1));role=$role;name=[string]$info.Name;value=$value;bounds=$box;enabled=$info.IsEnabled;focused=$info.HasKeyboardFocus;secure=$secure;actions=$actions;children_count=$count}
+        $node=BuildNode $el ('@e'+($nodes.Count+1)) $count
         $nodes.Add($node)
     }
     if ($r.op -eq 'tree') { Emit $nodes.ToArray() }
     $expected=$r.node
     if (!$node.enabled -or $node.ref_id -ne $expected.ref_id -or $node.role -ne $expected.role -or $node.name -cne $expected.name -or $node.secure -ne $expected.secure) { throw 'Stale reference' }
     foreach ($key in 'x','y','w','h') {
-        if ($box[$key] -ne $expected.bounds.$key) { throw 'Stale bounds' }
+        if ($node.bounds[$key] -ne $expected.bounds.$key) { throw 'Stale bounds' }
     }
     switch ($a.op) {
         'click_ref' {

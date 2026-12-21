@@ -1,0 +1,205 @@
+export global SfTheme {
+    in-out property <bool> dark: true;
+
+    out property <color> bg: dark ? #0f1b30 : #fdfcf8;
+    out property <color> sky: dark ? #12203a : #f6f3ea;
+    out property <color> side: sky;
+    out property <color> panel: dark ? #1b2a46 : #ffffff;
+    out property <color> raised: panel;
+    out property <color> ink: dark ? #f4ecd8 : #1b1838;
+    out property <color> muted: dark ? #aeb6c8 : #5b5672;
+    out property <color> gold: #e9c46a;
+    out property <color> on-gold: #12213a;
+    out property <color> pen: #ff4f2b;
+    out property <color> ok: dark ? #34d399 : #2c5a45;
+    out property <color> danger: dark ? #f43f5e : #c2412d;
+    out property <color> code-mark: #606bd4;
+    out property <color> line: ink.with-alpha(dark ? 0.16 : 0.13);
+
+    out property <color> hover: ink.with-alpha(dark ? 0.08 : 0.06);
+    out property <color> selected: ink.with-alpha(dark ? 0.14 : 0.10);
+    out property <color> field: ink.with-alpha(dark ? 0.07 : 0.05);
+    out property <color> field-focus: ink.with-alpha(0.30);
+    out property <color> hint: muted.with-alpha(dark ? 0.78 : 0.90);
+    out property <color> shade: dark ? #040614 : ink;
+    out property <color> tint: gold.with-alpha(dark ? 0.18 : 0.15);
+    out property <color> ok-tint: ok.with-alpha(dark ? 0.18 : 0.13);
+    out property <color> danger-tint: danger.with-alpha(dark ? 0.18 : 0.12);
+    out property <color> code-tint: code-mark.with-alpha(dark ? 0.24 : 0.14);
+    out property <color> pen-fill: pen.with-alpha(0.16);
+    out property <color> pen-fill-active: pen.with-alpha(0.26);
+
+    out property <length> curve-panel: 22px;
+    out property <length> curve-card: 14px;
+    out property <length> curve-pill: 16px;
+}
+
+export component SfCard inherits Rectangle {
+    in property <bool> pinned: false;
+    in property <bool> highlight: false;
+    in property <color> fill: SfTheme.panel;
+
+    background: root.fill;
+    border-radius: SfTheme.curve-card;
+    border-width: 1px;
+    border-color: root.pinned || root.highlight ? SfTheme.gold : SfTheme.line;
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: SfTheme.shade.with-alpha(SfTheme.dark ? 0.26 : 0.10);
+
+    @children
+}
+
+export component SfPill inherits Rectangle {
+    in property <string> label;
+    in property <color> fill: SfTheme.field;
+    in property <color> ink: SfTheme.ink;
+    in property <color> stroke: SfTheme.line;
+    in property <length> font-size: 11px;
+    in property <int> font-weight: 600;
+
+    height: 22px;
+    width: txt.preferred-width + 16px;
+    border-radius: SfTheme.curve-pill;
+    background: root.fill;
+    border-width: 1px;
+    border-color: root.stroke;
+
+    txt := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.label;
+        color: root.ink;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component SfButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> font-size: 12.5px;
+    in property <length> pad-x: 12px;
+    callback clicked();
+
+    property <bool> is-hovered: ta.has-hover && root.enabled;
+    property <bool> is-pressed: ta.pressed && root.enabled;
+
+    height: 32px;
+    min-width: txt.preferred-width + root.pad-x * 2;
+    border-radius: SfTheme.curve-pill;
+    opacity: root.enabled ? (root.is-pressed ? 0.88 : 1.0) : 0.45;
+    background: root.primary ? SfTheme.gold
+        : root.danger ? (root.is-hovered ? SfTheme.danger : SfTheme.danger-tint)
+        : root.active ? SfTheme.tint
+        : root.is-hovered ? SfTheme.hover
+        : SfTheme.field;
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.danger ? SfTheme.danger
+        : root.active ? SfTheme.gold
+        : SfTheme.line;
+
+    accessible-role: button;
+    accessible-label: root.label;
+
+    txt := Text {
+        x: root.pad-x;
+        width: max(0px, parent.width - root.pad-x * 2);
+        height: parent.height;
+        text: root.label;
+        color: root.primary ? SfTheme.on-gold
+            : root.danger ? (root.is-hovered ? #ffffff : SfTheme.danger)
+            : root.active ? SfTheme.gold
+            : SfTheme.ink;
+        font-size: root.font-size;
+        font-weight: root.primary || root.active ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component SfBadge inherits Rectangle {
+    in property <int> number: 1;
+    in property <color> fill: SfTheme.on-gold;
+    in property <color> ink: SfTheme.gold;
+    in property <color> ring: SfTheme.pen;
+
+    width: 24px;
+    height: 24px;
+    border-radius: self.height / 2;
+    background: root.fill;
+    border-width: 1.5px;
+    border-color: root.ring;
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: "" + root.number;
+        color: root.ink;
+        font-size: 12px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component SfField inherits Rectangle {
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <length> font-size: 13px;
+    in-out property <string> value <=> input.text;
+    callback accepted();
+    callback edited(string);
+
+    forward-focus: input;
+    height: 36px;
+    border-radius: 12px;
+    background: SfTheme.field;
+    border-width: input.has-focus ? 1.5px : 1px;
+    border-color: input.has-focus ? SfTheme.gold : SfTheme.line;
+
+    if root.value == "" : Text {
+        x: 12px;
+        width: max(0px, parent.width - 24px);
+        height: parent.height;
+        text: root.hint;
+        color: SfTheme.hint;
+        font-size: root.font-size;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: 12px;
+        width: max(0px, parent.width - 24px);
+        height: parent.height;
+        color: SfTheme.ink;
+        font-size: root.font-size;
+        vertical-alignment: center;
+        single-line: true;
+        enabled: root.enabled;
+        accessible-label: root.hint;
+        accepted => {
+            root.accepted();
+        }
+        edited => {
+            root.edited(self.text);
+        }
+    }
+}

@@ -100,13 +100,14 @@ export component SfButton inherits Rectangle {
     height: 32px;
     min-width: txt.preferred-width + root.pad-x * 2;
     border-radius: SfTheme.curve-pill;
-    opacity: root.enabled ? (root.is-pressed ? 0.88 : 1.0) : 0.45;
-    background: root.primary ? SfTheme.gold
+    property <bool> is-filled: root.primary && root.enabled;
+    opacity: root.is-pressed ? 0.88 : root.enabled || root.primary ? 1.0 : 0.45;
+    background: root.is-filled ? SfTheme.gold
         : root.danger ? (root.is-hovered ? SfTheme.danger : SfTheme.danger-tint)
         : root.active ? SfTheme.tint
         : root.is-hovered ? SfTheme.hover
         : SfTheme.field;
-    border-width: root.primary ? 0px : 1px;
+    border-width: root.is-filled ? 0px : 1px;
     border-color: root.danger ? SfTheme.danger
         : root.active ? SfTheme.gold
         : SfTheme.line;
@@ -119,7 +120,8 @@ export component SfButton inherits Rectangle {
         width: max(0px, parent.width - root.pad-x * 2);
         height: parent.height;
         text: root.label;
-        color: root.primary ? SfTheme.on-gold
+        color: root.is-filled ? SfTheme.on-gold
+            : root.primary ? SfTheme.muted
             : root.danger ? (root.is-hovered ? #ffffff : SfTheme.danger)
             : root.active ? SfTheme.gold
             : SfTheme.ink;

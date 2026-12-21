@@ -38,6 +38,7 @@ pub use server::{
     RuntimeState, build_app_router, mounted_router, mounted_routes, serve, starfall_router,
     starfall_routes,
 };
+pub use sf_overlay::{OverlayCommand, OverlayHandle, OverlayPhase};
 pub use skill_cache::{SkillCache, SkillRecord, normalize_task_key};
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ sf-perception = { path = "../sf-perception" }
 sf-os = { path = "../sf-os" }
 sf-safety = { path = "../sf-safety" }
 sf-engine = { path = "../sf-engine" }
+sf-overlay = { path = "../sf-overlay" }
 anyhow = "1.0"
 axum = { version = "0.8", features = ["ws", "http2"] }
 futures-util = "0.3"

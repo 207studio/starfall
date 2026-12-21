@@ -4038,5 +4038,156 @@ esac"#,
             assert_eq!(cli.counts()?, (1, 2));
             Ok(())
         }
+
+        #[tokio::test]
+        async fn inline_open_app_batch_continues_semantic_actions_and_guards_stale_refs() -> Result<()>
+        {
+            let batch_cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'open_app \"Calculator\"\nclick \"Search button\"\ndone \"batched in 1 turn\"'"#,
+            )?;
+            let batch_brain = StarfallBrain::with_registry(
+                Arc::new(ShiftingBackend::new()),
+                BrainConfig::default(),
+                batch_cli.registry.clone(),
+            );
+            let mut req = batch_cli.request("Open Calculator and press Search button");
+            req.mode = InputMode::Drive;
+            let status = run(&batch_brain, req).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "batched in 1 turn");
+            assert_eq!(status.commands_executed, 3);
+            assert_eq!(batch_cli.counts()?, (1, 1));
+
+            let ref_cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'open_app \"Calculator\"\nclick @e1'
+receive
+case "$frame" in
+*"Refs invalidated after app switch"*)
+    respond 'done \"ref guard worked\"';;
+*) respond 'fail \"missing app switch ref guard\"';;
+esac"#,
+            )?;
+            let ref_brain = StarfallBrain::with_registry(
+                Arc::new(ShiftingBackend::new()),
+                BrainConfig::default(),
+                ref_cli.registry.clone(),
+            );
+            let mut ref_req = ref_cli.request("Open Calculator then click ref");
+            ref_req.mode = InputMode::Drive;
+            let ref_status = run(&ref_brain, ref_req).await?;
+            assert_eq!(ref_status.state, RunState::Done, "{ref_status:?}");
+            assert_eq!(ref_status.summary, "ref guard worked");
+            assert_eq!(ref_cli.counts()?, (1, 2));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn adaptive_wait_wakes_early_on_ui_change() -> Result<()> {
+            struct DelayedChangeBackend {
+                inner: Arc<MockOsBackend>,
+                captures: std::sync::atomic::AtomicUsize,
+            }
+            impl OsBackend for DelayedChangeBackend {
+                fn os_name(&self) -> &'static str {
+                    self.inner.os_name()
+                }
+                fn check_permissions(&self, prompt: bool) -> sf_protocol::PermissionState {
+                    self.inner.check_permissions(prompt)
+                }
+                fn displays(&self) -> Result<Vec<sf_protocol::DisplayInfo>> {
+                    self.inner.displays()
+                }
+                fn windows(&self, target_app: Option<&str>) -> Result<Vec<sf_os::WindowInfo>> {
+                    self.inner.windows(target_app)
+                }
+                fn capture_tree(
+                    &self,
+                    target_app: Option<&str>,
+                    max_nodes: usize,
+                ) -> Result<UiTreeSnapshot> {
+                    let mut tree = self.inner.capture_tree(target_app, max_nodes)?;
+                    if self.captures.fetch_add(1, Ordering::SeqCst) >= 1 {
+                        tree.window_title = "Loaded Page".into();
+                    }
+                    Ok(tree)
+                }
+                fn capture_screen(
+                    &self,
+                    display_id: Option<u32>,
+                    exclude_bundle_ids: &[String],
+                ) -> Result<sf_os::RawFrame> {
+                    self.inner.capture_screen(display_id, exclude_bundle_ids)
+                }
+                fn execute(
+                    &self,
+                    cmd: &ActionCommand,
+                    mode: InputMode,
+                    tree: Option<&UiTreeSnapshot>,
+                    target_app: Option<&str>,
+                ) -> Result<sf_os::ExecOutcome> {
+                    self.inner.execute(cmd, mode, tree, target_app)
+                }
+                fn release_all(&self) -> Result<()> {
+                    self.inner.release_all()
+                }
+            }
+
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'wait 3000\ndone \"woke early\"'"#,
+            )?;
+            let brain = StarfallBrain::with_registry(
+                Arc::new(DelayedChangeBackend {
+                    inner: Arc::new(MockOsBackend::new()),
+                    captures: std::sync::atomic::AtomicUsize::new(0),
+                }),
+                BrainConfig::default(),
+                cli.registry.clone(),
+            );
+            let mut req = cli.request("Wait for page load");
+            req.mode = InputMode::Drive;
+            let started = std::time::Instant::now();
+            let status = run(&brain, req).await?;
+            let elapsed = started.elapsed();
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "woke early");
+            assert!(
+                elapsed < Duration::from_millis(1200),
+                "adaptive wait should exit early on UI change, took {elapsed:?}"
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn ref_based_actions_promote_to_portable_zero_llm_skill_replay() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'type @e1 \"Ada\"\nclick @e2\ndone \"ref run ok\"'"#,
+            )?;
+            let brain = cli.brain();
+            let mut req1 = cli.request("Search Ada by ref");
+            req1.mode = InputMode::Drive;
+            let status1 = run(&brain, req1).await?;
+            assert_eq!(status1.state, RunState::Done, "{status1:?}");
+            assert_eq!(cli.counts()?, (1, 1));
+            assert_eq!(brain.skill_cache().skill_count(), 1);
+
+            let mut req2 = cli.request("Search Ada by ref");
+            req2.mode = InputMode::Drive;
+            let status2 = run(&brain, req2).await?;
+            assert_eq!(status2.state, RunState::Done, "{status2:?}");
+            assert!(
+                status2.summary.contains("Replayed verified skill"),
+                "{status2:?}"
+            );
+            assert_eq!(cli.counts()?, (1, 1));
+            Ok(())
+        }
     }
 }

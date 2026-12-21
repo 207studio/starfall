@@ -53,6 +53,35 @@ fn clean(line: &str) -> &str {
     }
 }
 
+fn take_quoted(s: &str) -> Option<(String, &str)> {
+    if let Some(body) = s.strip_prefix('"') {
+        let mut escaped = false;
+        for (idx, ch) in body.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                let end = 1 + idx + 1;
+                let parsed = serde_json::from_str(&s[..end]).ok()?;
+                return Some((parsed, &s[end..]));
+            }
+        }
+        return None;
+    }
+    for (left, right) in [('“', '”'), ('‘', '’'), ('\'', '\'')] {
+        if let Some(body) = s.strip_prefix(left) {
+            let (text, rest) = body.split_once(right)?;
+            return Some((text.to_owned(), rest));
+        }
+    }
+    None
+}
+
+fn starts_quoted(s: &str) -> bool {
+    s.starts_with(['"', '\'', '“', '‘'])
+}
+
 fn quoted(s: &str) -> Option<String> {
     if s.starts_with('"') {
         return serde_json::from_str(s).ok();
@@ -208,6 +237,39 @@ pub fn parse_line(line: &str) -> Option<ActionCommand> {
     let rest = rest.trim();
     let verb = verb.to_ascii_lowercase();
     Some(match verb.as_str() {
+        "click" if starts_quoted(rest) => {
+            let (target, after) = take_quoted(rest)?;
+            if target.trim().is_empty()
+                || (!after.is_empty() && !after.starts_with(char::is_whitespace))
+            {
+                return None;
+            }
+            let args: Vec<_> = after.split_whitespace().collect();
+            let (button, count) = click_args(&args)?;
+            ClickTarget {
+                target,
+                button,
+                count,
+            }
+        }
+        "focus" if starts_quoted(rest) => {
+            let (target, after) = take_quoted(rest)?;
+            if !after.is_empty() || target.trim().is_empty() {
+                return None;
+            }
+            FocusTarget { target }
+        }
+        "type_at" => {
+            let (target, after) = take_quoted(rest)?;
+            if target.trim().is_empty() || !after.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let (text, tail) = take_quoted(after.trim_start())?;
+            if !tail.is_empty() {
+                return None;
+            }
+            TypeTarget { target, text }
+        }
         "type" if rest.starts_with('@') => {
             let (id, text) = rest.split_once(char::is_whitespace)?;
             if !valid_ref(id) {
@@ -464,5 +526,123 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn semantic_target_commands_parse_and_reject_prose() {
+        let mut p = LineCommandParser::new();
+        let commands = p.push(
+            "click \"Save\"\n\
+             click \"계산\" right x2\n\
+             click \"Say \\\"Hi\\\"\" middle x3\n\
+             click \"Submit\" x2\n\
+             click “확인”\n\
+             focus \"검색창\"\n\
+             focus \"Search \\\"All\\\"\"\n\
+             type_at \"검색창\" \"스타폴\"\n\
+             type_at \"Input \\\"1\\\"\" \"hello \\\"world\\\"\"\n\
+             type_at \"Empty Value\" \"\"\n\
+             click @e1 right x2\n\
+             click 10 20 left x2\n\
+             focus @e3\n\
+             type @e4 \"hello\"\n\
+             type \"hello\"\n",
+        );
+        assert_eq!(
+            commands,
+            [
+                ClickTarget {
+                    target: "Save".into(),
+                    button: MouseButton::Left,
+                    count: 1,
+                },
+                ClickTarget {
+                    target: "계산".into(),
+                    button: MouseButton::Right,
+                    count: 2,
+                },
+                ClickTarget {
+                    target: "Say \"Hi\"".into(),
+                    button: MouseButton::Middle,
+                    count: 3,
+                },
+                ClickTarget {
+                    target: "Submit".into(),
+                    button: MouseButton::Left,
+                    count: 2,
+                },
+                ClickTarget {
+                    target: "확인".into(),
+                    button: MouseButton::Left,
+                    count: 1,
+                },
+                FocusTarget {
+                    target: "검색창".into(),
+                },
+                FocusTarget {
+                    target: "Search \"All\"".into(),
+                },
+                TypeTarget {
+                    target: "검색창".into(),
+                    text: "스타폴".into(),
+                },
+                TypeTarget {
+                    target: "Input \"1\"".into(),
+                    text: "hello \"world\"".into(),
+                },
+                TypeTarget {
+                    target: "Empty Value".into(),
+                    text: "".into(),
+                },
+                ClickRef {
+                    target_ref: "@e1".into(),
+                    button: MouseButton::Right,
+                    count: 2,
+                },
+                Click {
+                    x: 10,
+                    y: 20,
+                    button: MouseButton::Left,
+                    count: 2,
+                },
+                FocusRef {
+                    target_ref: "@e3".into(),
+                },
+                TypeRef {
+                    target_ref: "@e4".into(),
+                    text: "hello".into(),
+                },
+                Type {
+                    text: "hello".into(),
+                },
+            ]
+        );
+        for malformed in [
+            "click here",
+            "click Save",
+            "click \"\"",
+            "click \"   \"",
+            "click \"Save\" bogus",
+            "click \"Save\" x0",
+            "click \"Save\" x256",
+            "click \"Save\"right",
+            "click \"Save\" \"extra\"",
+            "click \"unterminated",
+            "focus here",
+            "focus Search",
+            "focus \"\"",
+            "focus \"   \"",
+            "focus \"Search\" extra",
+            "focus 'a' 'b'",
+            "type_at \"\" \"x\"",
+            "type_at \"   \" \"x\"",
+            "type_at Search \"x\"",
+            "type_at \"Search\" bare",
+            "type_at \"Search\"\"x\"",
+            "type_at \"Search\"",
+            "type_at \"Search\" \"x\" extra",
+        ] {
+            assert_eq!(parse_line(malformed), None, "{malformed}");
+        }
     }
 }

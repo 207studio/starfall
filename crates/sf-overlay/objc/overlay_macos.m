@@ -50,7 +50,6 @@ static _Atomic bool g_should_quit = false;
 static BOOL g_app_running = NO;
 static SfOverlayWindow *g_window = nil;
 static SfOverlayAppDelegate *g_delegate = nil;
-static CAShapeLayer *g_border_layer = nil;
 static CALayer *g_ripple_container = nil;
 static CALayer *g_cursor_container = nil;
 static CALayer *g_bot_root = nil;
@@ -155,25 +154,23 @@ static NSColor *sf_dark_ink_color(void) {
     return [NSColor colorWithSRGBRed:20.0 / 255.0 green:22.0 / 255.0 blue:34.0 / 255.0 alpha:1.0];
 }
 
-static NSColor *sf_phase_border_color(uint8_t phase) {
+static NSColor *sf_phase_ripple_color(uint8_t phase) {
     switch (phase) {
         case 4:
-            return [NSColor colorWithSRGBRed:0xFF / 255.0 green:0x4F / 255.0 blue:0x2B / 255.0 alpha:1.0];
-        case 5:
-            return [NSColor colorWithSRGBRed:0x34 / 255.0 green:0xD3 / 255.0 blue:0x99 / 255.0 alpha:1.0];
         case 6:
-            return [NSColor colorWithSRGBRed:0xF4 / 255.0 green:0x3F / 255.0 blue:0x5E / 255.0 alpha:1.0];
+            return [NSColor colorWithSRGBRed:0xCD / 255.0 green:0x7C / 255.0 blue:0x5C / 255.0 alpha:1.0];
+        case 5:
+            return [NSColor colorWithSRGBRed:0xA8 / 255.0 green:0xBD / 255.0 blue:0xA0 / 255.0 alpha:1.0];
         default:
-            return sf_gold_color();
+            return [NSColor colorWithSRGBRed:0x7B / 255.0 green:0x86 / 255.0 blue:0xEB / 255.0 alpha:1.0];
     }
 }
 
 static NSColor *sf_bot_body_color(uint8_t phase) {
     switch (phase) {
         case 4:
-            return [NSColor colorWithSRGBRed:0xFF / 255.0 green:0x94 / 255.0 blue:0x66 / 255.0 alpha:1.0];
         case 6:
-            return [NSColor colorWithSRGBRed:0xF8 / 255.0 green:0x71 / 255.0 blue:0x71 / 255.0 alpha:1.0];
+            return [NSColor colorWithSRGBRed:0xCD / 255.0 green:0x7C / 255.0 blue:0x5C / 255.0 alpha:1.0];
         default:
             return sf_gold_color();
     }
@@ -214,12 +211,6 @@ static NSScreen *sf_find_screen_for_appkit_rect(NSRect rect) {
 
 static NSRect sf_cg_to_appkit_rect(SfOverlayRect rect, CGFloat primaryHeight) {
     return NSMakeRect(rect.x, primaryHeight - (rect.y + rect.h), rect.w, rect.h);
-}
-
-static CGPathRef sf_create_rounded_rect_path(CGRect rect, CGFloat radius) {
-    CGFloat maxR = MIN(rect.size.width, rect.size.height) * 0.5;
-    CGFloat clampedR = MAX(0.0, MIN(radius, maxR));
-    return CGPathCreateWithRoundedRect(rect, clampedR, clampedR, NULL);
 }
 
 static SfViewBasis sf_view_basis(CGFloat yaw, CGFloat pitch) {
@@ -571,24 +562,6 @@ static void sf_trigger_click_ripple(CGPoint center, CGColorRef phaseCG, CGFloat 
     [CATransaction commit];
 }
 
-static void sf_ensure_breathing_animation(void) {
-    if (g_border_layer == nil) {
-        return;
-    }
-    if ([g_border_layer animationForKey:@"sf.breathing"] != nil) {
-        return;
-    }
-    CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    pulse.fromValue = @(0.52);
-    pulse.toValue = @(0.92);
-    pulse.duration = 1.4;
-    pulse.autoreverses = YES;
-    pulse.repeatCount = HUGE_VALF;
-    pulse.removedOnCompletion = NO;
-    pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-    [g_border_layer addAnimation:pulse forKey:@"sf.breathing"];
-}
-
 static void sf_ensure_window(void) {
     if (g_window != nil) {
         return;
@@ -622,15 +595,6 @@ static void sf_ensure_window(void) {
     CALayer *root = [contentView layer];
     root.backgroundColor = CGColorGetConstantColor(kCGColorClear);
     root.contentsScale = scale;
-
-    g_border_layer = [CAShapeLayer layer];
-    g_border_layer.fillColor = NULL;
-    g_border_layer.lineWidth = 2.5;
-    g_border_layer.shadowRadius = 7.0;
-    g_border_layer.shadowOpacity = 0.50f;
-    g_border_layer.shadowOffset = CGSizeZero;
-    g_border_layer.contentsScale = scale;
-    [root addSublayer:g_border_layer];
 
     g_ripple_container = [CALayer layer];
     g_ripple_container.masksToBounds = NO;
@@ -756,7 +720,7 @@ void sf_overlay_update(
         NSScreen *screen = sf_find_screen_for_appkit_rect(windowFrame);
         CGFloat scale = screen != nil ? screen.backingScaleFactor : 2.0;
 
-        CGColorRef borderCG = sf_phase_border_color(phase).CGColor;
+        CGColorRef rippleCG = sf_phase_ripple_color(phase).CGColor;
         CGColorRef botBodyCG = sf_bot_body_color(phase).CGColor;
         g_current_phase = phase;
 
@@ -771,20 +735,6 @@ void sf_overlay_update(
         CALayer *root = [g_window contentView].layer;
         root.frame = bounds;
         root.contentsScale = scale;
-
-        g_border_layer.frame = bounds;
-        g_border_layer.contentsScale = scale;
-        g_border_layer.strokeColor = borderCG;
-        g_border_layer.shadowColor = borderCG;
-        CGRect borderRect = CGRectInset(bounds, 2.0, 2.0);
-        if (borderRect.size.width > 0.0 && borderRect.size.height > 0.0) {
-            CGPathRef borderPath = sf_create_rounded_rect_path(borderRect, 10.0);
-            g_border_layer.path = borderPath;
-            CGPathRelease(borderPath);
-            g_border_layer.hidden = NO;
-        } else {
-            g_border_layer.hidden = YES;
-        }
 
         g_ripple_container.frame = bounds;
         g_ripple_container.contentsScale = scale;
@@ -858,10 +808,9 @@ void sf_overlay_update(
         }
         if (shouldRipple) {
             sf_trigger_bot_click_pop();
-            sf_trigger_click_ripple(cursorLocal, borderCG, scale);
+            sf_trigger_click_ripple(cursorLocal, rippleCG, scale);
         }
 
-        sf_ensure_breathing_animation();
         [g_window orderFrontRegardless];
     });
 }

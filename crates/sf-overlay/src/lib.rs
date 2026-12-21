@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sf_protocol::Rect;
+use sf_protocol::{Point, Rect};
 use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
@@ -40,6 +40,12 @@ pub enum OverlayCommand {
         window: Option<Rect>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<Point>,
+        #[serde(default)]
+        click_ripple: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gaze: Option<Point>,
         phase: OverlayPhase,
         label: String,
         #[serde(default)]
@@ -87,6 +93,47 @@ impl OverlayHandle {
         label: impl Into<String>,
         elapsed_ms: u64,
     ) {
+        self.show_with_cursor(display, window, target, None, false, phase, label, elapsed_ms);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_cursor(
+        &self,
+        display: Rect,
+        window: Option<Rect>,
+        target: Option<Rect>,
+        cursor: Option<Point>,
+        click_ripple: bool,
+        phase: OverlayPhase,
+        label: impl Into<String>,
+        elapsed_ms: u64,
+    ) {
+        self.show_bot(
+            display,
+            window,
+            target,
+            cursor,
+            click_ripple,
+            None,
+            phase,
+            label,
+            elapsed_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_bot(
+        &self,
+        display: Rect,
+        window: Option<Rect>,
+        target: Option<Rect>,
+        cursor: Option<Point>,
+        click_ripple: bool,
+        gaze: Option<Point>,
+        phase: OverlayPhase,
+        label: impl Into<String>,
+        elapsed_ms: u64,
+    ) {
         if !self.is_active() {
             return;
         }
@@ -94,6 +141,9 @@ impl OverlayHandle {
             display,
             window,
             target,
+            cursor,
+            click_ripple,
+            gaze,
             phase,
             label: label.into(),
             elapsed_ms,
@@ -154,6 +204,9 @@ mod tests {
                 display: Rect::new(0, 0, 1512, 982),
                 window: Some(Rect::new(40, 60, 1000, 700)),
                 target: Some(Rect::new(320, 240, 120, 36)),
+                cursor: Some(Point { x: 380, y: 258 }),
+                click_ripple: true,
+                gaze: Some(Point { x: 240, y: 580 }),
                 phase,
                 label: "✦ STARFALL · Click \"게시하기\" · 0.4s · Esc×2".to_string(),
                 elapsed_ms: 412,
@@ -168,14 +221,56 @@ mod tests {
             display: Rect::new(1512, 0, 1920, 1080),
             window: None,
             target: None,
+            cursor: None,
+            click_ripple: false,
+            gaze: None,
             phase: OverlayPhase::Observing,
             label: "Observing".to_string(),
             elapsed_ms: 0,
         };
         let min_line = serde_json::to_string(&show_minimal).unwrap();
+        assert!(!min_line.contains("\"cursor\""));
+        assert!(!min_line.contains("\"gaze\""));
         assert_eq!(
             serde_json::from_str::<OverlayCommand>(&min_line).unwrap(),
             show_minimal
+        );
+
+        let legacy_json = r#"{"type":"show","display":{"x":0,"y":0,"w":1440,"h":900},"phase":"thinking","label":"Thinking"}"#;
+        let parsed_legacy: OverlayCommand = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            parsed_legacy,
+            OverlayCommand::Show {
+                display: Rect::new(0, 0, 1440, 900),
+                window: None,
+                target: None,
+                cursor: None,
+                click_ripple: false,
+                gaze: None,
+                phase: OverlayPhase::Thinking,
+                label: "Thinking".to_string(),
+                elapsed_ms: 0,
+            }
+        );
+
+        let with_cursor = OverlayCommand::Show {
+            display: Rect::new(0, 0, 1440, 900),
+            window: None,
+            target: None,
+            cursor: Some(Point { x: 420, y: 310 }),
+            click_ripple: true,
+            gaze: Some(Point { x: 200, y: 600 }),
+            phase: OverlayPhase::Acting,
+            label: "Clicking".to_string(),
+            elapsed_ms: 55,
+        };
+        let cursor_line = serde_json::to_string(&with_cursor).unwrap();
+        assert!(cursor_line.contains("\"cursor\":{\"x\":420,\"y\":310}"));
+        assert!(cursor_line.contains("\"click_ripple\":true"));
+        assert!(cursor_line.contains("\"gaze\":{\"x\":200,\"y\":600}"));
+        assert_eq!(
+            serde_json::from_str::<OverlayCommand>(&cursor_line).unwrap(),
+            with_cursor
         );
 
         let hide_line = serde_json::to_string(&OverlayCommand::Hide).unwrap();
@@ -205,6 +300,16 @@ mod tests {
             OverlayPhase::Thinking,
             "Thinking",
             10,
+        );
+        handle.show_with_cursor(
+            Rect::new(0, 0, 1440, 900),
+            None,
+            None,
+            Some(Point { x: 420, y: 310 }),
+            true,
+            OverlayPhase::Acting,
+            "Clicking",
+            20,
         );
         handle.hide();
         handle.send(&OverlayCommand::Quit);

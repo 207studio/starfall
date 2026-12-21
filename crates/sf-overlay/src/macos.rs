@@ -1,5 +1,5 @@
 use crate::{OverlayCommand, OverlayPhase};
-use sf_protocol::Rect;
+use sf_protocol::{Point, Rect};
 use std::ffi::{CString, c_char, c_int};
 use std::io::{self, BufRead, ErrorKind, Write};
 use std::os::fd::AsRawFd;
@@ -55,6 +55,13 @@ unsafe extern "C" {
         phase: u8,
         label_utf8: *const c_char,
         elapsed_ms: u64,
+        has_cursor: u8,
+        cursor_x: f64,
+        cursor_y: f64,
+        click_ripple: u8,
+        has_gaze: u8,
+        gaze_x: f64,
+        gaze_y: f64,
     );
     fn sf_overlay_hide();
     fn sf_overlay_quit();
@@ -233,10 +240,23 @@ fn read_stdin_loop() {
                 display,
                 window,
                 target,
+                cursor,
+                click_ripple,
+                gaze,
                 phase,
                 label,
                 elapsed_ms,
-            }) => dispatch_show(display, window, target, phase, &label, elapsed_ms),
+            }) => dispatch_show(ShowPayload {
+                display,
+                window,
+                target,
+                cursor,
+                click_ripple,
+                gaze,
+                phase,
+                label: &label,
+                elapsed_ms,
+            }),
             Ok(OverlayCommand::Hide) => unsafe {
                 sf_overlay_hide();
             },
@@ -254,34 +274,59 @@ fn read_stdin_loop() {
     }
 }
 
-fn dispatch_show(
+struct ShowPayload<'a> {
     display: Rect,
     window: Option<Rect>,
     target: Option<Rect>,
+    cursor: Option<Point>,
+    click_ripple: bool,
+    gaze: Option<Point>,
     phase: OverlayPhase,
-    label: &str,
+    label: &'a str,
     elapsed_ms: u64,
-) {
-    let clean = label.replace('\0', " ");
+}
+
+fn dispatch_show(payload: ShowPayload<'_>) {
+    let clean = payload.label.replace('\0', " ");
     let c_label = CString::new(clean).unwrap_or_default();
-    let (has_window, win_rect) = match window {
+    let (has_window, win_rect) = match payload.window {
         Some(rect) => (1, SfOverlayRect::from(rect)),
         None => (0, SfOverlayRect::ZERO),
     };
-    let (has_target, tgt_rect) = match target {
+    let (has_target, tgt_rect) = match payload.target {
         Some(rect) => (1, SfOverlayRect::from(rect)),
         None => (0, SfOverlayRect::ZERO),
+    };
+    let (has_cursor, cursor_x, cursor_y) = match payload.cursor {
+        Some(point) => (1, f64::from(point.x), f64::from(point.y)),
+        None => (0, 0.0, 0.0),
+    };
+    let (has_gaze, gaze_x, gaze_y) = match payload.gaze {
+        Some(point) => (1, f64::from(point.x), f64::from(point.y)),
+        None => (0, 0.0, 0.0),
+    };
+    let click_ripple = if has_cursor != 0 {
+        u8::from(payload.click_ripple)
+    } else {
+        0
     };
     unsafe {
         sf_overlay_update(
-            SfOverlayRect::from(display),
+            SfOverlayRect::from(payload.display),
             has_window,
             win_rect,
             has_target,
             tgt_rect,
-            phase.code(),
+            payload.phase.code(),
             c_label.as_ptr(),
-            elapsed_ms,
+            payload.elapsed_ms,
+            has_cursor,
+            cursor_x,
+            cursor_y,
+            click_ripple,
+            has_gaze,
+            gaze_x,
+            gaze_y,
         );
     }
 }

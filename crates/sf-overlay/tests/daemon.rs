@@ -1,5 +1,5 @@
 use sf_overlay::{OverlayCommand, OverlayPhase};
-use sf_protocol::Rect;
+use sf_protocol::{Point, Rect};
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -63,6 +63,9 @@ fn daemon_processes_show_hide_quit_cleanly() {
             display: Rect::new(0, 0, 1280, 800),
             window: Some(Rect::new(80, 80, 720, 480)),
             target: Some(Rect::new(220, 180, 120, 34)),
+            cursor: None,
+            click_ripple: false,
+            gaze: None,
             phase: OverlayPhase::Acting,
             label: "✦ STARFALL · Click \"게시하기\" · 0.4s · Esc×2".to_string(),
             elapsed_ms: 400,
@@ -71,6 +74,55 @@ fn daemon_processes_show_hide_quit_cleanly() {
         let _ = writeln!(stdin, "{show}");
         let _ = stdin.flush();
         std::thread::sleep(Duration::from_millis(40));
+        let _ = writeln!(stdin, "{{\"type\":\"hide\"}}");
+        let _ = writeln!(stdin, "{{\"type\":\"quit\"}}");
+        let _ = stdin.flush();
+    }
+    assert_eq!(wait_exit_bounded(child, Duration::from_secs(3)), 0);
+}
+
+#[test]
+fn daemon_processes_virtual_cursor_glide_and_click_ripple() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_starfall-overlay"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn starfall-overlay");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let show_click = serde_json::to_string(&OverlayCommand::Show {
+            display: Rect::new(0, 0, 1280, 800),
+            window: Some(Rect::new(80, 80, 720, 480)),
+            target: Some(Rect::new(380, 290, 80, 40)),
+            cursor: Some(Point { x: 420, y: 310 }),
+            click_ripple: true,
+            gaze: Some(Point { x: 240, y: 580 }),
+            phase: OverlayPhase::Acting,
+            label: "✦ STARFALL · Click".to_string(),
+            elapsed_ms: 120,
+        })
+        .unwrap();
+        let _ = writeln!(stdin, "{show_click}");
+        let _ = stdin.flush();
+        std::thread::sleep(Duration::from_millis(50));
+
+        let show_glide = serde_json::to_string(&OverlayCommand::Show {
+            display: Rect::new(0, 0, 1280, 800),
+            window: Some(Rect::new(80, 80, 720, 480)),
+            target: Some(Rect::new(640, 400, 80, 40)),
+            cursor: Some(Point { x: 680, y: 420 }),
+            click_ripple: false,
+            gaze: None,
+            phase: OverlayPhase::Done,
+            label: "✦ STARFALL · Move".to_string(),
+            elapsed_ms: 280,
+        })
+        .unwrap();
+        let _ = writeln!(stdin, "{show_glide}");
+        let _ = stdin.flush();
+        std::thread::sleep(Duration::from_millis(50));
+
         let _ = writeln!(stdin, "{{\"type\":\"hide\"}}");
         let _ = writeln!(stdin, "{{\"type\":\"quit\"}}");
         let _ = stdin.flush();
@@ -103,6 +155,27 @@ fn overlay_handle_spawn_send_quit_and_drop() {
         OverlayPhase::SkillReplay,
         "✦ STARFALL · Replay",
         120,
+    );
+    handle.show_with_cursor(
+        Rect::new(0, 0, 1280, 800),
+        Some(Rect::new(100, 100, 600, 400)),
+        Some(Rect::new(380, 290, 80, 40)),
+        Some(Point { x: 420, y: 310 }),
+        true,
+        OverlayPhase::Acting,
+        "✦ STARFALL · Click",
+        180,
+    );
+    handle.show_bot(
+        Rect::new(0, 0, 1280, 800),
+        Some(Rect::new(100, 100, 600, 400)),
+        Some(Rect::new(380, 290, 80, 40)),
+        Some(Point { x: 420, y: 310 }),
+        true,
+        Some(Point { x: 220, y: 600 }),
+        OverlayPhase::Acting,
+        "✦ STARFALL · Bot Gaze",
+        200,
     );
     cloned.hide();
     cloned.send(&OverlayCommand::Quit);

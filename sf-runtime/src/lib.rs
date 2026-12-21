@@ -6,6 +6,7 @@ pub mod constellation;
 pub mod display_lock;
 pub mod mcp;
 pub mod profile;
+pub mod readiness;
 pub mod server;
 
 pub use adaptive::{

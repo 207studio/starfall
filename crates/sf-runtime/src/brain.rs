@@ -7,23 +7,27 @@ use crate::{
         COMPACT_KEEP_STEPS, command_signature, compact_steps, format_step, format_step_detail,
         push_bounded_note, push_bounded_step,
     },
-    classify_step_profile, format_suffix_replan_prompt, parse_profile_steps, profile_tool_prompt,
-    requires_display_lock,
+    classify_step_profile,
+    decider::{DoneCheck, LocalDecider},
+    format_suffix_replan_prompt, parse_profile_steps, profile_tool_prompt, requires_display_lock,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sf_engine::{
     EngineError, EngineErrorKind, EngineImage, EngineManifest, EngineProbe, EngineRegistry,
     EngineSession, PlanContext, RoleResolver, TokenLedger, estimate_text_tokens,
 };
-use sf_os::{ExecOutcome, OsBackend, RawFrame};
+use sf_os::{ExecOutcome, OsBackend, RawFrame, WindowProbe};
 use sf_perception::{
-    PerceptionEngine, PixelFormat, RawFrameInput, ax_coverage, normalize_and_hash,
+    DEFAULT_VISION_AX_THRESHOLD, PerceptionEngine, PixelFormat, RawFrameInput, TargetResolution,
+    active_window_crop, ax_coverage, build_grounding_request, diff_trees, encode_zoomed_crop,
+    needs_vision_grounding, normalize_and_hash, parse_grounded_targets_scaled, render_grounded_ir,
+    resolve_ax_target, summarize_delta,
 };
 use sf_protocol::{
     ActionCommand, ActionTelemetry, AssessmentTier, AssessmentVerdict, DoctorReport,
-    EngineTransport, InputMode, PerceptionPacket, RolePlan, RunCheckpoint, RunState, SafetyAction,
-    SafetyVerdict, SessionEvent, StepProfile, StopReason, TaskRunRequest, TaskRunStatus,
-    UiTreeSnapshot, WindowSummary, new_id,
+    EngineTransport, InputMode, PerceptionPacket, PerceptionTier, Rect, RolePlan, RunCheckpoint,
+    RunState, SafetyAction, SafetyVerdict, SessionEvent, StepProfile, StopReason, TaskRunRequest,
+    TaskRunStatus, UiDelta, UiNode, UiTreeSnapshot, WindowSummary, new_id,
 };
 use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate};
 use std::{
@@ -42,9 +46,13 @@ const MAX_CHECKPOINT_OWNERS_PER_WORKSPACE: usize = 64;
 const MAX_CHECKPOINT_WORKSPACES: usize = 64;
 const DEFAULT_COMPUTER_ID: &str = "local";
 const PROFILE_OUTPUT_LIMIT: usize = 1200;
-const MAX_CONSECUTIVE_ACTION_FAILURES: u32 = 5;
+const MAX_CONSECUTIVE_ACTION_FAILURES: u32 = 6;
+const MAX_FAKE_DONE_REJECTIONS: u32 = 2;
 const MAX_STEP_LOG: usize = 16;
+const MAX_MUTATION_SIGS: usize = 64;
 const INLINE_SHELL_OUTPUT_LIMIT: usize = 500;
+const INSPECT_ZOOM_MAX_EDGE: u32 = 640;
+const INSPECT_ZOOM_QUALITY: u8 = 82;
 
 #[derive(Clone, Debug)]
 pub struct BrainConfig {
@@ -543,6 +551,8 @@ struct Observation {
     observe_us: u64,
     diff_us: u64,
     fallback_note: Option<String>,
+    image_bounds: Option<Rect>,
+    frame_size: Option<[u32; 2]>,
 }
 
 #[derive(Default)]
@@ -564,7 +574,7 @@ struct Recovery {
     retry_limit_hit: bool,
     confirmed: Vec<String>,
     step_log: Vec<String>,
-    mutations: Vec<ActionCommand>,
+    mutation_sigs: VecDeque<String>,
     resume_banner: Option<String>,
 }
 
@@ -579,7 +589,7 @@ impl Recovery {
             retry_limit_hit: false,
             confirmed: run.confirmed_steps.clone(),
             step_log: Vec::new(),
-            mutations: Vec::new(),
+            mutation_sigs: VecDeque::new(),
             resume_banner: run.resume_banner.clone(),
         }
     }
@@ -587,7 +597,20 @@ impl Recovery {
     fn record(&mut self, cmd: &ActionCommand) {
         push_bounded_step(&mut self.confirmed, format_step(cmd));
         if cmd.is_mutating() {
-            self.mutations.push(cmd.clone());
+            let sig = command_signature(cmd);
+            if !self.mutation_sigs.iter().any(|s| s == &sig) {
+                self.mutation_sigs.push_back(sig);
+                if self.mutation_sigs.len() > MAX_MUTATION_SIGS {
+                    self.mutation_sigs.pop_front();
+                }
+            }
+        }
+    }
+
+    fn seen_mutation(&self, cmd: &ActionCommand) -> bool {
+        cmd.is_mutating() && {
+            let sig = command_signature(cmd);
+            self.mutation_sigs.iter().any(|s| s == &sig)
         }
     }
 
@@ -600,6 +623,22 @@ impl Recovery {
             let drop_n = self.step_log.len() - MAX_STEP_LOG;
             self.step_log.drain(..drop_n);
         }
+    }
+
+    fn build_prompt(&self, req: &TaskRunRequest, manifest: &EngineManifest, dry_run: bool) -> String {
+        let mut prompt = match &self.resume_banner {
+            Some(banner) => format!("{banner}\n{}", req.task),
+            None => req.task.clone(),
+        };
+        if self.steered
+            && !dry_run
+            && !self.confirmed.is_empty()
+            && !matches!(manifest.transport, EngineTransport::BuiltinDemo)
+        {
+            prompt.push_str("\nDo not repeat already executed actions. Confirmed: ");
+            prompt.push_str(&self.confirmed.join("; "));
+        }
+        prompt
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -629,7 +668,10 @@ impl Recovery {
         }
         *tree = fresh;
         *image = None;
-        if !dry_run && !self.confirmed.is_empty() && !prompt.contains("\nDo not repeat already executed actions.") {
+        if !dry_run
+            && !self.confirmed.is_empty()
+            && !prompt.contains("\nDo not repeat already executed actions.")
+        {
             prompt.push_str("\nDo not repeat already executed actions. Confirmed: ");
             prompt.push_str(&self.confirmed.join("; "));
         }
@@ -638,7 +680,7 @@ impl Recovery {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn plan(
+    async fn handle_plan_error(
         &mut self,
         brain: &StarfallBrain,
         session: &mut EngineSession,
@@ -646,60 +688,52 @@ impl Recovery {
         req: &TaskRunRequest,
         active_target: Option<&str>,
         tree: &mut UiTreeSnapshot,
-        windows: &[WindowSummary],
-        jpeg: Option<&str>,
-        allow_shell: bool,
-        turn: u32,
-    ) -> Result<(Vec<ActionCommand>, u32)> {
-        let dry_run = req.mode == InputMode::DryRun;
-        let mut image = jpeg
-            .filter(|_| manifest.supports_image)
-            .map(|data| EngineImage::Base64 {
-                mime_type: "image/jpeg",
-                data,
-            });
-        let mut attempt = 1;
-        let mut prompt = match &self.resume_banner {
-            Some(banner) => format!("{banner}\n{}", req.task),
-            None => req.task.clone(),
-        };
-        if self.steered && !dry_run && !self.confirmed.is_empty()
-            && !matches!(manifest.transport, EngineTransport::BuiltinDemo)
-        {
-            prompt.push_str("\nDo not repeat already executed actions. Confirmed: ");
-            prompt.push_str(&self.confirmed.join("; "));
+        image: &mut Option<EngineImage<'_>>,
+        prompt: &mut String,
+        dry_run: bool,
+        error: anyhow::Error,
+    ) -> Result<()> {
+        if brain.is_interrupted() {
+            return Err(error);
         }
-        loop {
-            let ctx = PlanContext {
-                task: &prompt,
-                tree,
-                windows,
-                image,
-                dry_run,
-                confirmed: &self.confirmed,
-                step_log: &self.step_log,
-                allow_shell,
-                turn,
-            };
-            let error = match session.plan_with_observation(&ctx).await {
-                Ok(commands) => {
-                    self.resume_banner = None;
-                    return Ok((commands, attempt));
-                }
-                Err(error) => error,
-            };
-            if brain.is_interrupted() {
-                return Err(error);
+        match error.downcast_ref::<EngineError>().map(|e| e.kind) {
+            Some(EngineErrorKind::MalformedOutput) if !self.repaired => {
+                self.repaired = true;
+                prompt.push_str(
+                    "\nPrevious response had no valid action lines. Reply with action lines only.",
+                );
+                Ok(())
             }
-            match error.downcast_ref::<EngineError>().map(|e| e.kind) {
-                Some(EngineErrorKind::MalformedOutput) if !self.repaired => {
-                    self.repaired = true;
-                    prompt.push_str("\nPrevious response had no valid action lines. Reply with action lines only.");
+            Some(EngineErrorKind::TransportClosed | EngineErrorKind::ProcessExited)
+                if !self.respawned =>
+            {
+                self.respawned = true;
+                self.respawn_session(
+                    brain,
+                    session,
+                    manifest,
+                    req,
+                    active_target,
+                    tree,
+                    image,
+                    prompt,
+                    dry_run,
+                )
+            }
+            Some(EngineErrorKind::RateLimited | EngineErrorKind::Timeout)
+                if self.transient_retries < self.max_transient_retries =>
+            {
+                self.transient_retries = self.transient_retries.saturating_add(1);
+                let delay = Duration::from_millis(50 * u64::from(self.transient_retries));
+                tokio::select! {
+                    biased;
+                    _ = brain.interrupted() => return Err(error),
+                    _ = tokio::time::sleep(delay) => {}
                 }
-                Some(EngineErrorKind::TransportClosed | EngineErrorKind::ProcessExited)
-                    if !self.respawned =>
-                {
-                    self.respawned = true;
+                if !matches!(
+                    manifest.transport,
+                    EngineTransport::DirectHttp | EngineTransport::BuiltinDemo
+                ) {
                     self.respawn_session(
                         brain,
                         session,
@@ -707,53 +741,105 @@ impl Recovery {
                         req,
                         active_target,
                         tree,
-                        &mut image,
-                        &mut prompt,
+                        image,
+                        prompt,
                         dry_run,
                     )?;
                 }
-                Some(EngineErrorKind::RateLimited | EngineErrorKind::Timeout)
-                    if self.transient_retries < self.max_transient_retries =>
-                {
-                    self.transient_retries = self.transient_retries.saturating_add(1);
-                    let delay = Duration::from_millis(50 * u64::from(self.transient_retries));
-                    tokio::select! {
-                        biased;
-                        _ = brain.interrupted() => return Err(error),
-                        _ = tokio::time::sleep(delay) => {}
-                    }
-                    if !matches!(
-                        manifest.transport,
-                        EngineTransport::DirectHttp | EngineTransport::BuiltinDemo
-                    ) {
-                        self.respawn_session(
-                            brain,
-                            session,
-                            manifest,
-                            req,
-                            active_target,
-                            tree,
-                            &mut image,
-                            &mut prompt,
-                            dry_run,
-                        )?;
-                    }
-                }
-                Some(
-                    EngineErrorKind::MalformedOutput
-                    | EngineErrorKind::TransportClosed
-                    | EngineErrorKind::ProcessExited
-                    | EngineErrorKind::RateLimited
-                    | EngineErrorKind::Timeout,
-                ) => {
-                    self.retry_limit_hit = true;
-                    return Err(error);
-                }
-                _ => return Err(error),
+                Ok(())
             }
-            attempt += 1;
+            Some(
+                EngineErrorKind::MalformedOutput
+                | EngineErrorKind::TransportClosed
+                | EngineErrorKind::ProcessExited
+                | EngineErrorKind::RateLimited
+                | EngineErrorKind::Timeout,
+            ) => {
+                self.retry_limit_hit = true;
+                Err(error)
+            }
+            _ => Err(error),
         }
     }
+}
+
+fn display_rect_to_pixels(rect: Rect, frame: &RawFrame) -> Option<Rect> {
+    let d = &frame.display;
+    if d.width_pt <= 0.0 || d.height_pt <= 0.0 || frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let sx = f64::from(frame.width) / f64::from(d.width_pt);
+    let sy = f64::from(frame.height) / f64::from(d.height_pt);
+    let x0 = ((f64::from(rect.x) - f64::from(d.origin_x)) * sx)
+        .floor()
+        .clamp(0.0, f64::from(frame.width)) as i32;
+    let y0 = ((f64::from(rect.y) - f64::from(d.origin_y)) * sy)
+        .floor()
+        .clamp(0.0, f64::from(frame.height)) as i32;
+    let x1 = ((f64::from(rect.x) + f64::from(rect.w) - f64::from(d.origin_x)) * sx)
+        .ceil()
+        .clamp(0.0, f64::from(frame.width)) as i32;
+    let y1 = ((f64::from(rect.y) + f64::from(rect.h) - f64::from(d.origin_y)) * sy)
+        .ceil()
+        .clamp(0.0, f64::from(frame.height)) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+fn pixels_to_display_rect(tile_px: Rect, frame: &RawFrame) -> Option<Rect> {
+    let d = &frame.display;
+    if d.width_pt <= 0.0 || d.height_pt <= 0.0 || frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    if tile_px.x == 0
+        && tile_px.y == 0
+        && tile_px.w == frame.width
+        && tile_px.h == frame.height
+    {
+        return None;
+    }
+    let sx = f64::from(d.width_pt) / f64::from(frame.width);
+    let sy = f64::from(d.height_pt) / f64::from(frame.height);
+    let x = d.origin_x + (f64::from(tile_px.x) * sx).round() as i32;
+    let y = d.origin_y + (f64::from(tile_px.y) * sy).round() as i32;
+    let w = (f64::from(tile_px.w) * sx).round().max(1.0) as u32;
+    let h = (f64::from(tile_px.h) * sy).round().max(1.0) as u32;
+    Some(Rect::new(x, y, w, h))
+}
+
+fn format_node_choices(nodes: &[UiNode]) -> String {
+    nodes
+        .iter()
+        .take(5)
+        .map(|n| {
+            format!(
+                "{} {} {:?} [{},{},{},{}]",
+                n.ref_id,
+                n.role.short_tag(),
+                n.name,
+                n.bounds.x,
+                n.bounds.y,
+                n.bounds.w,
+                n.bounds.h
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn probe_changed(base: &Option<WindowProbe>, live: &Option<WindowProbe>) -> bool {
+    match (base, live) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
+enum StepDisposition {
+    Continue,
+    BreakTurn,
+    ReturnOk,
 }
 
 fn timestamp_ms() -> i64 {
@@ -1060,7 +1146,7 @@ impl StarfallBrain {
         target: Option<&str>,
         force: bool,
     ) -> Result<Observation> {
-        self.capture_for_run(engine, target, force, false)
+        self.capture_for_run(engine, target, force, false, None)
     }
 
     fn capture_for_run(
@@ -1069,10 +1155,11 @@ impl StarfallBrain {
         target: Option<&str>,
         force: bool,
         allow_desktop_fallback: bool,
+        inspect_crop_pt: Option<Rect>,
     ) -> Result<Observation> {
         let start = Instant::now();
         let mut fallback_note = None;
-        let mut effective_force = force;
+        let mut effective_force = force || inspect_crop_pt.is_some();
         let tree = match self.backend.capture_tree(target, 1500) {
             Ok(tree) => tree,
             Err(err) if allow_desktop_fallback && target.is_some() => {
@@ -1109,6 +1196,7 @@ impl StarfallBrain {
         };
         let observe_us = micros(start);
         let diff = Instant::now();
+        let frame_size = frame.as_ref().map(|f| [f.width, f.height]);
         let input = frame.as_ref().map(|f| RawFrameInput {
             bytes: &f.bgra,
             width: f.width,
@@ -1117,9 +1205,40 @@ impl StarfallBrain {
             format: PixelFormat::Bgra,
             timestamp_ms: f.timestamp_ms,
         });
-        let (packet, text) = engine.process(tree.clone(), input, effective_force)?;
+        let crop_override = if inspect_crop_pt.is_none() && allow_desktop_fallback && effective_force
+        {
+            frame
+                .as_ref()
+                .and_then(|f| active_window_crop(&tree, f.width, f.height))
+        } else {
+            None
+        };
+        let (mut packet, text) =
+            engine.process_with_crop(tree.clone(), input, effective_force, crop_override)?;
+        if let (Some(rect_pt), Some(f)) = (inspect_crop_pt, frame.as_ref())
+            && let Some(px_rect) = display_rect_to_pixels(rect_pt, f)
+            && let Ok((jpeg, bounds, encoded_size)) = encode_zoomed_crop(
+                &f.bgra,
+                f.width,
+                f.height,
+                f.bytes_per_row,
+                PixelFormat::Bgra,
+                px_rect,
+                INSPECT_ZOOM_MAX_EDGE,
+                INSPECT_ZOOM_QUALITY,
+            )
+        {
+            packet.tier = PerceptionTier::DirtyTileVision;
+            packet.tile_jpeg_b64 = Some(jpeg);
+            packet.tile_bounds = Some(bounds);
+            packet.tile_encoded_size = Some(encoded_size);
+        }
+        let image_bounds = match (packet.tile_bounds, frame.as_ref()) {
+            (Some(tile_px), Some(f)) => pixels_to_display_rect(tile_px, f),
+            _ => None,
+        };
         let tree = match &packet.delta {
-            sf_protocol::UiDelta::Full(normalized) => normalized.clone(),
+            UiDelta::Full(normalized) => normalized.clone(),
             _ => normalize_and_hash(tree),
         };
         Ok(Observation {
@@ -1130,7 +1249,48 @@ impl StarfallBrain {
             observe_us,
             diff_us: micros(diff),
             fallback_note,
+            image_bounds,
+            frame_size,
         })
+    }
+
+    async fn ground_vision_if_needed(
+        &self,
+        manifest: &EngineManifest,
+        task: &str,
+        packet: &PerceptionPacket,
+        tree: &UiTreeSnapshot,
+        frame_size: Option<[u32; 2]>,
+    ) -> Option<String> {
+        if manifest.supports_image || !needs_vision_grounding(packet, DEFAULT_VISION_AX_THRESHOLD) {
+            return None;
+        }
+        let req = build_grounding_request(packet, task, DEFAULT_VISION_AX_THRESHOLD)?;
+        let plan = self.role_plan()?;
+        let vision_manifest = self.registry.get(&plan.vision_parser.engine_id)?;
+        if !vision_manifest.supports_image {
+            return None;
+        }
+        let mut helper =
+            EngineSession::new(vision_manifest, plan.vision_parser.model_hint.as_deref()).ok()?;
+        let img = EngineImage::Base64 {
+            mime_type: "image/jpeg",
+            data: &req.tile_jpeg_b64,
+        };
+        let raw = helper.turn(&req.prompt, Some(img)).await.ok()?;
+        let targets = match (packet.tile_encoded_size, frame_size) {
+            (Some(encoded), Some(fs)) => parse_grounded_targets_scaled(
+                &raw,
+                req.crop_bounds,
+                encoded,
+                &tree.display,
+                fs,
+                0.5,
+            ),
+            _ => sf_perception::parse_grounded_targets(&raw, req.crop_bounds, 0.5),
+        };
+        let rendered = render_grounded_ir(&targets);
+        (!rendered.is_empty()).then_some(rendered)
     }
 
     pub fn is_interrupted(&self) -> bool {
@@ -1733,7 +1893,9 @@ impl StarfallBrain {
         });
         let mut last = Instant::now();
         let mut force_vision = false;
+        let mut pending_inspect_crop: Option<Rect> = None;
         let mut consecutive_failures: u32 = 0;
+        let mut fake_done_rejections: u32 = 0;
         let mut recovery = Recovery::from_run(run, self.config.max_transient_retries);
         let mut turn: u32 = 0;
         loop {
@@ -1746,11 +1908,13 @@ impl StarfallBrain {
                 .acquire_gui(&computer_id, self.display_id)
                 .await;
             run.status.turn = turn;
+            let inspect_crop = pending_inspect_crop.take();
             let obs = self.capture_for_run(
                 &mut perception,
                 active_target.as_deref(),
                 force_vision,
                 allow_desktop_fallback,
+                inspect_crop,
             )?;
             force_vision = false;
             if let Some(note) = obs.fallback_note {
@@ -1790,7 +1954,7 @@ impl StarfallBrain {
                     ax_coverage: packet.ax_coverage,
                     tokens_used: used,
                     tokens_saved: saved,
-                    dirty_rects: packet.dirty_rects,
+                    dirty_rects: packet.dirty_rects.clone(),
                 },
             );
             if self.is_interrupted() {
@@ -1815,407 +1979,752 @@ impl StarfallBrain {
                     req.task.push_str(&note);
                 }
             }
-            let infer = Instant::now();
-            let (commands, attempt) =
-                if let (Some(session), Some(manifest)) = (session.as_mut(), manifest) {
-                    let plan_res = recovery
-                        .plan(
-                            self,
-                            &mut session.engine,
-                            manifest,
-                            &req,
-                            active_target.as_deref(),
-                            &mut tree,
-                            &windows,
-                            packet.tile_jpeg_b64.as_deref(),
-                            allow_inline_shell,
-                            turn,
-                        )
-                        .await;
-                    if recovery.retry_limit_hit {
-                        *retry_limit_hit = true;
-                    }
-                    plan_res?
-                } else {
-                    (vec![run.action.take().context("Missing action")?], 1)
-                };
-            let mut cost = TurnCost {
-                observe_us: obs.observe_us,
-                diff_us: obs.diff_us,
-                infer_us: micros(infer),
-                tokens_used: used,
-                tokens_saved: saved,
+            let grounded_ir = if let Some(m) = manifest {
+                self.ground_vision_if_needed(m, &req.task, &packet, &tree, obs.frame_size)
+                    .await
+            } else {
+                None
             };
+            let base_probe = self.backend.fast_window_probe(active_target.as_deref());
             let mut had_inspect = false;
             let mut had_mutating = false;
             let mut turn_signatures = Vec::new();
-            let mut commands = commands.into_iter().peekable();
-            while let Some(cmd) = commands.next() {
-                tokio::task::yield_now().await;
-                if self.is_interrupted() {
-                    return Ok(());
-                }
-                if !run.guidance.is_empty() {
-                    break;
-                }
-                if (recovery.steered || recovery.respawned || recovery.repaired)
-                    && recovery.mutations.contains(&cmd)
-                {
-                    continue;
-                }
-                let seq = u64::from(run.status.commands_executed) + 1;
-                let verdict = self.gate.assess(&cmd, Some(&tree));
-                if verdict.action != SafetyAction::Deny {
-                    self.emit_for(
-                        Some(run.owner.clone()),
-                        SessionEvent::CommandPlanned {
-                            seq,
-                            command: cmd.clone(),
-                        },
-                    );
-                }
-                self.emit_for(
-                    Some(run.owner.clone()),
-                    SessionEvent::SafetyChecked {
-                        seq,
-                        verdict: verdict.clone(),
-                    },
-                );
-                if verdict.action == SafetyAction::Deny {
-                    if verdict.rule_id == "target.stale"
-                        && allow_desktop_fallback
-                        && consecutive_failures < MAX_CONSECUTIVE_ACTION_FAILURES
-                    {
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        let detail = format_step_detail(&cmd);
-                        let msg = format!(
-                            "FAILED: {detail} -> {} (use a current @eN from Elements, coordinates, or open_app)",
-                            verdict.reason
-                        );
-                        push_bounded_note(&mut run.notes, &msg);
-                        recovery.push_log(msg);
-                        turn_signatures.push(format!("stale:{}", command_signature(&cmd)));
-                        force_vision = true;
-                        break;
-                    }
-                    run.status.stop_reason = Some(StopReason::SafetyDenied);
-                    bail!("{}", verdict.reason);
-                }
-                if verdict.action == SafetyAction::Confirm && req.mode != InputMode::DryRun {
-                    let Some(broker) = broker else {
-                        run.status.state = RunState::Stopped;
-                        run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
-                        run.status.error = Some(
-                            "Approval required but no confirmation channel is available".into(),
-                        );
-                        return Ok(());
-                    };
-                    if !self
-                        .approve(&run.owner, &mut run.status, &run.progress, broker, &cmd, &verdict)
-                        .await
-                    {
-                        run.status.state = RunState::Stopped;
-                        run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
-                        run.status.summary = "Confirmation declined or expired".into();
-                        return Ok(());
-                    }
-                    let current = normalize_and_hash(
-                        self.backend.capture_tree(active_target.as_deref(), 1500)?,
-                    );
-                    ensure!(
-                        current.hash == tree.hash,
-                        "Target changed during confirmation"
-                    );
-                }
-                if let (Some(gate), ActionCommand::Done { summary }) = (gate, &cmd) {
-                    let evidence = EvidenceBundle {
-                        before_hash: start_hash.clone(),
-                        after_hash: tree.hash.clone(),
-                        tree_text: obs.text.clone(),
-                        dirty_changed: dirty_seen,
-                        exit_code: None,
-                        receipt_summary: None,
-                        model_summary: summary.clone(),
-                    };
-                    let assessed = self.judge(gate, &run.request.task, evidence).await;
-                    if !assessed.passed {
-                        let reason = format!("Completion rejected: {}", assessed.reason);
-                        push_bounded_note(&mut run.notes, &reason);
-                        recovery.push_log(reason.clone());
-                        if !tracker.can_replan() {
-                            run.status.stop_reason = Some(StopReason::ActionFailed);
-                            bail!("{reason}");
-                        }
-                        let state = tracker.fail(reason);
-                        recovery.resume_banner =
-                            Some(format_suffix_replan_prompt(&state, &run.request.task));
-                        recovery.steered = true;
-                        force_vision = true;
-                        break;
-                    }
-                }
-                let dispatch = Instant::now();
-                let mut shell_output_note = None;
-                let outcome = if let ActionCommand::Shell { command } = &cmd {
-                    if let Some(log) = &audit {
-                        log.intent("shell", Some((turn, attempt, tree.hash.as_str())));
-                    }
-                    let out = if req.mode == InputMode::DryRun {
-                        ExecOutcome {
-                            ok: true,
-                            via: "dry_run".into(),
-                            ..Default::default()
-                        }
-                    } else if let Some(shell) = self.shell.clone() {
-                        let cmd_text = command.clone();
-                        let receipt = tokio::task::spawn_blocking(move || shell.run(&cmd_text))
-                            .await
-                            .unwrap_or_else(|e| Ok(StepReceipt::failure(-1, e.to_string())))
-                            .unwrap_or_else(|e| StepReceipt::failure(-1, e.to_string()));
-                        let clipped: String = receipt
-                            .output
-                            .trim()
-                            .chars()
-                            .take(INLINE_SHELL_OUTPUT_LIMIT)
-                            .collect();
-                        if !clipped.is_empty() {
-                            shell_output_note = Some(clipped.clone());
-                        }
-                        let mut out = ExecOutcome {
-                            ok: receipt.ok,
-                            via: "shell".into(),
-                            error: (!receipt.ok).then(|| {
-                                if clipped.is_empty() {
-                                    format!("exit code {}", receipt.exit_code.unwrap_or(-1))
-                                } else {
-                                    clipped
-                                }
-                            }),
-                            ..Default::default()
-                        };
-                        if let Some(code) = receipt.exit_code {
-                            out.observed.insert("exit_code".into(), code.to_string());
-                        }
-                        out
-                    } else {
-                        ExecOutcome {
-                            ok: false,
-                            via: "blocked".into(),
-                            error: Some(
-                                "shell executor is not enabled; use open_app or GUI actions".into(),
-                            ),
-                            ..Default::default()
-                        }
-                    };
-                    if let Some(log) = &audit {
-                        log.result(&out);
-                    }
-                    out
-                } else {
-                    let _lock = self.dispatch.lock().unwrap();
-                    if self.is_interrupted() {
-                        return Ok(());
-                    }
-                    let send = match cmd {
-                        ActionCommand::Wait { .. } => &ActionCommand::Wait { ms: 0 },
-                        _ => &cmd,
-                    };
-                    dispatch_action(send, Some((turn, attempt, &tree)), active_target.as_deref())
-                };
-                let dispatch_us = micros(dispatch);
-                let settle = Instant::now();
-                let mut refresh = None;
-                let mut break_after_cmd = false;
-                let detail = format_step_detail(&cmd);
-                if outcome.ok {
-                    consecutive_failures = 0;
-                    guard.track(&cmd);
-                    recovery.record(&cmd);
-                    push_bounded_step(&mut run.confirmed_steps, format_step(&cmd));
-                    tracker.record_verified(format_step(&cmd));
-                    let log_entry = match shell_output_note {
-                        Some(out) => format!("OK: {detail} -> {out}"),
-                        None => format!("OK: {detail}"),
-                    };
-                    recovery.push_log(log_entry);
-                    match &cmd {
-                        ActionCommand::Note { text } | ActionCommand::Say { text } => {
-                            push_bounded_note(&mut run.notes, text);
-                        }
-                        _ => {}
-                    }
-                    had_inspect |= matches!(cmd, ActionCommand::Inspect { .. } | ActionCommand::Screenshot);
-                    had_mutating |= cmd.is_mutating();
-                    turn_signatures.push(command_signature(&cmd));
+            let mut attempt: u32 = 1;
+            let mut prompt_override: Option<String> = None;
+            let mut image_override: Option<Option<EngineImage<'_>>> = None;
 
-                    if let ActionCommand::Wait { ms } = cmd
-                        && req.mode != InputMode::DryRun
-                    {
-                        tokio::time::sleep(Duration::from_millis(ms.into())).await;
+            loop {
+                let infer = Instant::now();
+                let mut cost = TurnCost {
+                    observe_us: obs.observe_us,
+                    diff_us: obs.diff_us,
+                    infer_us: 0,
+                    tokens_used: used,
+                    tokens_saved: saved,
+                };
+                let (tx, mut rx) = mpsc::unbounded_channel::<ActionCommand>();
+                let dry_run = req.mode == InputMode::DryRun;
+                let has_session = session.is_some();
+                let mut had_any_cmd = false;
+
+                let plan_tree = tree.clone();
+                let confirmed_snap = recovery.confirmed.clone();
+                let step_log_snap = recovery.step_log.clone();
+                let delta_is_full = turn == 1
+                    || attempt > 1
+                    || matches!(packet.delta, UiDelta::Full(_))
+                    || recovery.steered
+                    || recovery.respawned
+                    || recovery.resume_banner.is_some();
+                let mut prompt_text = match prompt_override.take() {
+                    Some(p) => p,
+                    None => match manifest {
+                        Some(m) => recovery.build_prompt(&req, m, dry_run),
+                        None => req.task.clone(),
+                    },
+                };
+                let mut img_opt = match image_override.take() {
+                    Some(img) => img,
+                    None => packet
+                        .tile_jpeg_b64
+                        .as_deref()
+                        .filter(|_| manifest.is_some_and(|m| m.supports_image))
+                        .map(|data| EngineImage::Base64 {
+                            mime_type: "image/jpeg",
+                            data,
+                        }),
+                };
+
+                let local_action = if !has_session {
+                    Some(run.action.take().context("Missing action")?)
+                } else {
+                    None
+                };
+
+                let (consume_result, plan_res, drain_timed_out) = {
+                    let plan_fut = async {
+                    if let Some(tracked) = session.as_mut() {
+                        let ctx = PlanContext {
+                            task: &prompt_text,
+                            tree: &plan_tree,
+                            windows: &windows,
+                            image: img_opt,
+                            dry_run,
+                            confirmed: &confirmed_snap,
+                            step_log: &step_log_snap,
+                            allow_shell: allow_inline_shell,
+                            turn,
+                            delta_text: Some(obs.text.as_str()),
+                            delta_is_full,
+                            image_bounds: obs.image_bounds,
+                            grounded_ir: grounded_ir.as_deref(),
+                        };
+                        tracked.engine.plan_stream(&ctx, tx).await.map(|_| ())
+                    } else {
+                        if let Some(cmd) = local_action {
+                            let _ = tx.send(cmd);
+                        }
+                        drop(tx);
+                        Ok(())
                     }
-                    if let ActionCommand::Say { text } = &cmd {
+                };
+
+                let consume_fut = async {
+                    let mut prev_mutated = false;
+                    let mut prev_needed_ax = false;
+                    let mut prev_detail = String::new();
+                    let mut first_cmd = true;
+                    while let Some(cmd) = rx.recv().await {
+                        had_any_cmd = true;
+                        if first_cmd {
+                            cost.infer_us = micros(infer);
+                            first_cmd = false;
+                        }
+                        tokio::task::yield_now().await;
+                        if self.is_interrupted() {
+                            return Ok(StepDisposition::ReturnOk);
+                        }
+                        if !run.guidance.is_empty() {
+                            return Ok(StepDisposition::BreakTurn);
+                        }
+                        if (recovery.steered || recovery.respawned || recovery.repaired)
+                            && recovery.seen_mutation(&cmd)
+                        {
+                            continue;
+                        }
+                        if prev_mutated && req.mode != InputMode::DryRun {
+                            let live_probe =
+                                self.backend.fast_window_probe(active_target.as_deref());
+                            if probe_changed(&base_probe, &live_probe) {
+                                ui_changed = true;
+                                force_vision = true;
+                                recovery.push_log(
+                                    "Window or modal state changed mid-stream; re-observing".into(),
+                                );
+                                return Ok(StepDisposition::BreakTurn);
+                            }
+                            let needs_live_ax = prev_needed_ax
+                                || cmd.target_ref().is_some()
+                                || cmd.target_name().is_some();
+                            if needs_live_ax {
+                                match self
+                                    .backend
+                                    .capture_tree(active_target.as_deref(), 1500)
+                                    .map(normalize_and_hash)
+                                {
+                                    Ok(live) if live.app_pid != tree.app_pid => {
+                                        ui_changed = true;
+                                        force_vision = true;
+                                        run.last_tree_hash = Some(live.hash.clone());
+                                        recovery.push_log(format!(
+                                            "Focus changed to \"{}\" (pid={})",
+                                            live.app_name, live.app_pid
+                                        ));
+                                        return Ok(StepDisposition::BreakTurn);
+                                    }
+                                    Ok(live) => {
+                                        ui_changed |= live.hash != before_turn_hash;
+                                        run.last_tree_hash = Some(live.hash.clone());
+                                        let delta_note =
+                                            summarize_delta(&diff_trees(&tree, &live), 3);
+                                        if !delta_note.is_empty() {
+                                            recovery.push_log(format!("AX: {delta_note}"));
+                                        }
+                                        if let Some(next_ref) = cmd.target_ref()
+                                            && let Some(prev) =
+                                                tree.nodes.iter().find(|n| n.ref_id == next_ref)
+                                            && live
+                                                .nodes
+                                                .iter()
+                                                .find(|n| n.ref_id == next_ref)
+                                                .is_none_or(|cur| {
+                                                    cur.role != prev.role || cur.name != prev.name
+                                                })
+                                        {
+                                            recovery.push_log(format!(
+                                                "UI refs shifted after {prev_detail} ({next_ref} changed); re-observing"
+                                            ));
+                                            return Ok(StepDisposition::BreakTurn);
+                                        }
+                                        tree = live;
+                                    }
+                                    Err(err) if allow_desktop_fallback => {
+                                        ui_changed = true;
+                                        force_vision = true;
+                                        recovery.push_log(format!(
+                                            "Window refresh changed ({err}); re-observing"
+                                        ));
+                                        return Ok(StepDisposition::BreakTurn);
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                            prev_mutated = false;
+                            prev_needed_ax = false;
+                        }
+
+                        let seq = u64::from(run.status.commands_executed) + 1;
+                        let mut verdict = self.gate.assess(&cmd, Some(&tree));
+                        if verdict.action != SafetyAction::Deny {
+                            self.emit_for(
+                                Some(run.owner.clone()),
+                                SessionEvent::CommandPlanned {
+                                    seq,
+                                    command: cmd.clone(),
+                                },
+                            );
+                        }
                         self.emit_for(
                             Some(run.owner.clone()),
-                            SessionEvent::Say { text: text.clone() },
+                            SessionEvent::SafetyChecked {
+                                seq,
+                                verdict: verdict.clone(),
+                            },
                         );
-                    }
-                    match &cmd {
-                        ActionCommand::Inspect { .. } | ActionCommand::Screenshot => {
-                            force_vision = true;
-                            if req.mode != InputMode::DryRun
-                                && matches!(cmd, ActionCommand::Screenshot)
+                        if verdict.action == SafetyAction::Deny {
+                            if verdict.rule_id == "target.stale"
+                                && allow_desktop_fallback
+                                && consecutive_failures < MAX_CONSECUTIVE_ACTION_FAILURES
                             {
-                                break_after_cmd = true;
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                let detail = format_step_detail(&cmd);
+                                let msg = format!(
+                                    "FAILED: {detail} -> {} (use a current @eN, semantic \"Label\", coordinates, or open_app)",
+                                    verdict.reason
+                                );
+                                push_bounded_note(&mut run.notes, &msg);
+                                recovery.push_log(msg);
+                                turn_signatures.push(format!("stale:{}", command_signature(&cmd)));
+                                force_vision = true;
+                                return Ok(StepDisposition::BreakTurn);
+                            }
+                            run.status.stop_reason = Some(StopReason::SafetyDenied);
+                            bail!("{}", verdict.reason);
+                        }
+
+                        let mut resolved_cmd = cmd.clone();
+                        let mut resolve_failure: Option<ExecOutcome> = None;
+                        if let Some(target_label) = cmd.target_name() {
+                            let prefer_text = matches!(cmd, ActionCommand::TypeTarget { .. });
+                            match resolve_ax_target(target_label, &tree, prefer_text) {
+                                TargetResolution::Matched { node, .. } => {
+                                    resolved_cmd = match &cmd {
+                                        ActionCommand::ClickTarget { button, count, .. } => {
+                                            ActionCommand::ClickRef {
+                                                target_ref: node.ref_id.clone(),
+                                                button: *button,
+                                                count: *count,
+                                            }
+                                        }
+                                        ActionCommand::TypeTarget { text, .. } => {
+                                            ActionCommand::TypeRef {
+                                                target_ref: node.ref_id.clone(),
+                                                text: text.clone(),
+                                            }
+                                        }
+                                        ActionCommand::FocusTarget { .. } => {
+                                            ActionCommand::FocusRef {
+                                                target_ref: node.ref_id.clone(),
+                                            }
+                                        }
+                                        _ => cmd.clone(),
+                                    };
+                                    let resolved_verdict =
+                                        self.gate.assess(&resolved_cmd, Some(&tree));
+                                    if resolved_verdict.action == SafetyAction::Deny {
+                                        self.emit_for(
+                                            Some(run.owner.clone()),
+                                            SessionEvent::SafetyChecked {
+                                                seq,
+                                                verdict: resolved_verdict.clone(),
+                                            },
+                                        );
+                                        run.status.stop_reason = Some(StopReason::SafetyDenied);
+                                        bail!("{}", resolved_verdict.reason);
+                                    }
+                                    if resolved_verdict.action == SafetyAction::Confirm
+                                        && verdict.action != SafetyAction::Confirm
+                                    {
+                                        verdict = resolved_verdict;
+                                        self.emit_for(
+                                            Some(run.owner.clone()),
+                                            SessionEvent::SafetyChecked {
+                                                seq,
+                                                verdict: verdict.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                                TargetResolution::Ambiguous { candidates } => {
+                                    resolve_failure = Some(ExecOutcome {
+                                        ok: false,
+                                        via: "resolve".into(),
+                                        error: Some(format!(
+                                            "ambiguous target {:?}; candidates: {}",
+                                            target_label,
+                                            format_node_choices(&candidates)
+                                        )),
+                                        ..Default::default()
+                                    });
+                                }
+                                TargetResolution::NotFound { suggestions } => {
+                                    let hint = if suggestions.is_empty() {
+                                        "no interactive AX targets found; use screenshot or coordinates"
+                                            .to_owned()
+                                    } else {
+                                        format!("closest: {}", format_node_choices(&suggestions))
+                                    };
+                                    resolve_failure = Some(ExecOutcome {
+                                        ok: false,
+                                        via: "resolve".into(),
+                                        error: Some(format!(
+                                            "target {:?} not found ({hint})",
+                                            target_label
+                                        )),
+                                        ..Default::default()
+                                    });
+                                }
                             }
                         }
-                        ActionCommand::OpenApp { app } | ActionCommand::FocusApp { app }
-                            if req.mode != InputMode::DryRun =>
+
+                        if resolve_failure.is_none()
+                            && verdict.action == SafetyAction::Confirm
+                            && req.mode != InputMode::DryRun
                         {
-                            if active_target.is_some() {
-                                active_target = Some(app.clone());
-                            }
-                            ui_changed = true;
-                            force_vision = true;
-                            break_after_cmd = true;
-                        }
-                        ActionCommand::OpenUrl { .. } if req.mode != InputMode::DryRun => {
-                            ui_changed = true;
-                            force_vision = true;
-                            break_after_cmd = true;
-                        }
-                        ActionCommand::Shell { .. } if req.mode != InputMode::DryRun => {
-                            ui_changed = true;
-                            if commands.peek().is_some() {
-                                break_after_cmd = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                    run.status.commands_executed += 1;
-                    run.progress.send_replace(run.status.clone());
-                    if !break_after_cmd
-                        && commands.peek().is_some()
-                        && req.mode != InputMode::DryRun
-                        && (cmd.is_mutating() || matches!(cmd, ActionCommand::Wait { .. }))
-                    {
-                        refresh = Some(
-                            self.backend
-                                .capture_tree(active_target.as_deref(), 1500)
-                                .map(normalize_and_hash),
-                        );
-                    }
-                }
-                let turn_cost = std::mem::take(&mut cost);
-                let telemetry = ActionTelemetry {
-                    seq,
-                    command_verb: cmd.verb().into(),
-                    via: outcome.via.clone(),
-                    observe_us: turn_cost.observe_us,
-                    diff_us: turn_cost.diff_us,
-                    infer_us: turn_cost.infer_us,
-                    safety_us: verdict.elapsed_us,
-                    dispatch_us,
-                    settle_us: micros(settle),
-                    tokens_used: turn_cost.tokens_used,
-                    tokens_saved: turn_cost.tokens_saved,
-                };
-                self.emit_for(
-                    Some(run.owner.clone()),
-                    SessionEvent::CommandExecuted {
-                        seq,
-                        ok: outcome.ok,
-                        via: outcome.via,
-                        error: outcome.error.clone(),
-                        observed: outcome.observed,
-                        telemetry,
-                    },
-                );
-                if !outcome.ok {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    let err_text = outcome.error.as_deref().unwrap_or("Action failed");
-                    let fail_msg = format!("FAILED: {detail} -> {err_text}");
-                    push_bounded_note(&mut run.notes, &fail_msg);
-                    recovery.push_log(fail_msg);
-                    force_vision = true;
-                    turn_signatures.push(format!("fail:{}", command_signature(&cmd)));
-                    if gate.is_some() && tracker.can_replan() {
-                        let reason = format!("{} failed: {err_text}", format_step(&cmd));
-                        let state = tracker.fail(reason);
-                        recovery.resume_banner =
-                            Some(format_suffix_replan_prompt(&state, &run.request.task));
-                        recovery.steered = true;
-                        break;
-                    }
-                    if gate.is_none()
-                        && allow_desktop_fallback
-                        && consecutive_failures < MAX_CONSECUTIVE_ACTION_FAILURES
-                    {
-                        break;
-                    }
-                    run.status.stop_reason = Some(StopReason::ActionFailed);
-                    bail!("{err_text}");
-                }
-                if let ActionCommand::Done { summary } = cmd {
-                    run.status.state = RunState::Done;
-                    run.status.stop_reason = Some(StopReason::Completed);
-                    run.status.resumable = Some(false);
-                    run.status.summary = summary;
-                    return Ok(());
-                }
-                if let ActionCommand::Fail { reason } = cmd {
-                    run.status.state = RunState::Failed;
-                    run.status.stop_reason = Some(StopReason::ActionFailed);
-                    run.status.summary = reason.clone();
-                    run.status.error = Some(reason);
-                    return Ok(());
-                }
-                if session.is_none() {
-                    run.status.state = RunState::Done;
-                    run.status.stop_reason = Some(StopReason::Completed);
-                    run.status.resumable = Some(false);
-                    run.status.summary = "Action complete".into();
-                    return Ok(());
-                }
-                if break_after_cmd {
-                    break;
-                }
-                if let Some(live) = refresh {
-                    match live {
-                        Ok(live) if live.app_pid != tree.app_pid => {
-                            ui_changed = true;
-                            force_vision = true;
-                            run.last_tree_hash = Some(live.hash.clone());
-                            recovery.push_log(format!(
-                                "Focus changed to \"{}\" (pid={})",
-                                live.app_name, live.app_pid
-                            ));
-                            break;
-                        }
-                        Ok(live) => {
-                            ui_changed |= live.hash != before_turn_hash;
-                            run.last_tree_hash = Some(live.hash.clone());
-                            if let Some(next_ref) = commands.peek().and_then(|c| c.target_ref())
-                                && let Some(prev) = tree.nodes.iter().find(|n| n.ref_id == next_ref)
-                                && live
-                                    .nodes
-                                    .iter()
-                                    .find(|n| n.ref_id == next_ref)
-                                    .is_none_or(|cur| cur.role != prev.role || cur.name != prev.name)
+                            let Some(broker) = broker else {
+                                run.status.state = RunState::Stopped;
+                                run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
+                                run.status.error = Some(
+                                    "Approval required but no confirmation channel is available"
+                                        .into(),
+                                );
+                                return Ok(StepDisposition::ReturnOk);
+                            };
+                            if !self
+                                .approve(
+                                    &run.owner,
+                                    &mut run.status,
+                                    &run.progress,
+                                    broker,
+                                    &resolved_cmd,
+                                    &verdict,
+                                )
+                                .await
                             {
-                                recovery.push_log(format!(
-                                    "UI refs shifted after {detail} ({next_ref} changed); re-observing"
-                                ));
-                                break;
+                                run.status.state = RunState::Stopped;
+                                run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
+                                run.status.summary = "Confirmation declined or expired".into();
+                                return Ok(StepDisposition::ReturnOk);
                             }
-                            tree = live;
+                            let current = normalize_and_hash(
+                                self.backend.capture_tree(active_target.as_deref(), 1500)?,
+                            );
+                            ensure!(
+                                current.hash == tree.hash,
+                                "Target changed during confirmation"
+                            );
                         }
-                        Err(err) if allow_desktop_fallback => {
-                            ui_changed = true;
+
+                        if let ActionCommand::Done { summary } = &cmd {
+                            if gate.is_none()
+                                && allow_desktop_fallback
+                                && fake_done_rejections < MAX_FAKE_DONE_REJECTIONS
+                                && let DoneCheck::Reject { reason } =
+                                    LocalDecider::check_done(&run.request.task, summary)
+                            {
+                                fake_done_rejections = fake_done_rejections.saturating_add(1);
+                                let msg = format!("REJECTED done: {reason}");
+                                push_bounded_note(&mut run.notes, &msg);
+                                recovery.push_log(msg);
+                                force_vision = true;
+                                return Ok(StepDisposition::BreakTurn);
+                            }
+                            if let Some(gate) = gate {
+                                let evidence = EvidenceBundle {
+                                    before_hash: start_hash.clone(),
+                                    after_hash: tree.hash.clone(),
+                                    tree_text: obs.text.clone(),
+                                    dirty_changed: dirty_seen,
+                                    exit_code: None,
+                                    receipt_summary: None,
+                                    model_summary: summary.clone(),
+                                };
+                                let assessed = self.judge(gate, &run.request.task, evidence).await;
+                                if !assessed.passed {
+                                    let reason =
+                                        format!("Completion rejected: {}", assessed.reason);
+                                    push_bounded_note(&mut run.notes, &reason);
+                                    recovery.push_log(reason.clone());
+                                    if !tracker.can_replan() {
+                                        run.status.stop_reason = Some(StopReason::ActionFailed);
+                                        bail!("{reason}");
+                                    }
+                                    let state = tracker.fail(reason);
+                                    recovery.resume_banner = Some(format_suffix_replan_prompt(
+                                        &state,
+                                        &run.request.task,
+                                    ));
+                                    recovery.steered = true;
+                                    force_vision = true;
+                                    return Ok(StepDisposition::BreakTurn);
+                                }
+                            }
+                        }
+
+                        let dispatch = Instant::now();
+                        let mut extra_note = None;
+                        let mut outcome = if let Some(failed) = resolve_failure {
+                            failed
+                        } else if let ActionCommand::Shell { command } = &resolved_cmd {
+                            if let Some(log) = &audit {
+                                log.intent("shell", Some((turn, attempt, tree.hash.as_str())));
+                            }
+                            let out = if req.mode == InputMode::DryRun {
+                                ExecOutcome {
+                                    ok: true,
+                                    via: "dry_run".into(),
+                                    ..Default::default()
+                                }
+                            } else if let Some(shell) = self.shell.clone() {
+                                let cmd_text = command.clone();
+                                let receipt =
+                                    tokio::task::spawn_blocking(move || shell.run(&cmd_text))
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            Ok(StepReceipt::failure(-1, e.to_string()))
+                                        })
+                                        .unwrap_or_else(|e| {
+                                            StepReceipt::failure(-1, e.to_string())
+                                        });
+                                let clipped: String = receipt
+                                    .output
+                                    .trim()
+                                    .chars()
+                                    .take(INLINE_SHELL_OUTPUT_LIMIT)
+                                    .collect();
+                                if !clipped.is_empty() {
+                                    extra_note = Some(clipped.clone());
+                                }
+                                let mut out = ExecOutcome {
+                                    ok: receipt.ok,
+                                    via: "shell".into(),
+                                    error: (!receipt.ok).then(|| {
+                                        if clipped.is_empty() {
+                                            format!(
+                                                "exit code {}",
+                                                receipt.exit_code.unwrap_or(-1)
+                                            )
+                                        } else {
+                                            clipped
+                                        }
+                                    }),
+                                    ..Default::default()
+                                };
+                                if let Some(code) = receipt.exit_code {
+                                    out.observed.insert("exit_code".into(), code.to_string());
+                                }
+                                out
+                            } else {
+                                ExecOutcome {
+                                    ok: false,
+                                    via: "blocked".into(),
+                                    error: Some(
+                                        "shell executor is not enabled; use open_app or GUI actions"
+                                            .into(),
+                                    ),
+                                    ..Default::default()
+                                }
+                            };
+                            if let Some(log) = &audit {
+                                log.result(&out);
+                            }
+                            out
+                        } else {
+                            let _lock = self.dispatch.lock().unwrap();
+                            if self.is_interrupted() {
+                                return Ok(StepDisposition::ReturnOk);
+                            }
+                            let send = match resolved_cmd {
+                                ActionCommand::Wait { .. } => &ActionCommand::Wait { ms: 0 },
+                                _ => &resolved_cmd,
+                            };
+                            dispatch_action(
+                                send,
+                                Some((turn, attempt, &tree)),
+                                active_target.as_deref(),
+                            )
+                        };
+
+                        if outcome.ok
+                            && let ActionCommand::Inspect { rect } = &cmd
+                            && let Some(hit) = self
+                                .backend
+                                .inspect_point(rect.center(), active_target.as_deref())
+                        {
+                            let mut parts = Vec::new();
+                            if let Some(role) = hit.get("role") {
+                                parts.push(role.clone());
+                            }
+                            if let Some(name) = hit.get("name").filter(|s| !s.is_empty()) {
+                                parts.push(format!("{name:?}"));
+                            }
+                            if let Some(val) = hit.get("value").filter(|s| !s.is_empty()) {
+                                parts.push(format!("={val:?}"));
+                            }
+                            if !parts.is_empty() {
+                                extra_note = Some(format!("AX at center: {}", parts.join(" ")));
+                            }
+                            outcome.observed.extend(hit);
+                        }
+
+                        let dispatch_us = micros(dispatch);
+                        let settle = Instant::now();
+                        let mut break_after_cmd = false;
+                        let detail = format_step_detail(&cmd);
+                        if outcome.ok {
+                            consecutive_failures = 0;
+                            guard.track(&resolved_cmd);
+                            recovery.record(&cmd);
+                            push_bounded_step(&mut run.confirmed_steps, format_step(&cmd));
+                            tracker.record_verified(format_step(&cmd));
+                            let log_entry = match extra_note {
+                                Some(out) => format!("OK: {detail} -> {out}"),
+                                None => format!("OK: {detail}"),
+                            };
+                            recovery.push_log(log_entry);
+                            match &cmd {
+                                ActionCommand::Note { text } | ActionCommand::Say { text } => {
+                                    push_bounded_note(&mut run.notes, text);
+                                }
+                                _ => {}
+                            }
+                            had_inspect |= matches!(
+                                cmd,
+                                ActionCommand::Inspect { .. } | ActionCommand::Screenshot
+                            );
+                            had_mutating |= cmd.is_mutating();
+                            turn_signatures.push(command_signature(&cmd));
+
+                            if let ActionCommand::Wait { ms } = cmd
+                                && req.mode != InputMode::DryRun
+                            {
+                                tokio::time::sleep(Duration::from_millis(ms.into())).await;
+                            }
+                            if let ActionCommand::Say { text } = &cmd {
+                                self.emit_for(
+                                    Some(run.owner.clone()),
+                                    SessionEvent::Say { text: text.clone() },
+                                );
+                            }
+                            match &cmd {
+                                ActionCommand::Inspect { rect } => {
+                                    force_vision = true;
+                                    pending_inspect_crop = Some(*rect);
+                                    if req.mode != InputMode::DryRun {
+                                        break_after_cmd = true;
+                                    }
+                                }
+                                ActionCommand::Screenshot => {
+                                    force_vision = true;
+                                    if req.mode != InputMode::DryRun {
+                                        break_after_cmd = true;
+                                    }
+                                }
+                                ActionCommand::OpenApp { app } | ActionCommand::FocusApp { app }
+                                    if req.mode != InputMode::DryRun =>
+                                {
+                                    if active_target.is_some() {
+                                        active_target = Some(app.clone());
+                                    }
+                                    ui_changed = true;
+                                    force_vision = true;
+                                    break_after_cmd = true;
+                                }
+                                ActionCommand::OpenUrl { .. } if req.mode != InputMode::DryRun => {
+                                    ui_changed = true;
+                                    force_vision = true;
+                                    break_after_cmd = true;
+                                }
+                                ActionCommand::Shell { .. } if req.mode != InputMode::DryRun => {
+                                    ui_changed = true;
+                                    break_after_cmd = true;
+                                }
+                                _ => {}
+                            }
+                            run.status.commands_executed += 1;
+                            run.progress.send_replace(run.status.clone());
+                            if !break_after_cmd
+                                && (cmd.is_mutating() || matches!(cmd, ActionCommand::Wait { .. }))
+                            {
+                                prev_mutated = true;
+                                prev_needed_ax =
+                                    cmd.target_ref().is_some() || cmd.target_name().is_some();
+                                prev_detail = detail.clone();
+                            }
+                        }
+
+                        let turn_cost = std::mem::take(&mut cost);
+                        let telemetry = ActionTelemetry {
+                            seq,
+                            command_verb: cmd.verb().into(),
+                            via: outcome.via.clone(),
+                            observe_us: turn_cost.observe_us,
+                            diff_us: turn_cost.diff_us,
+                            infer_us: turn_cost.infer_us,
+                            safety_us: verdict.elapsed_us,
+                            dispatch_us,
+                            settle_us: micros(settle),
+                            tokens_used: turn_cost.tokens_used,
+                            tokens_saved: turn_cost.tokens_saved,
+                        };
+                        self.emit_for(
+                            Some(run.owner.clone()),
+                            SessionEvent::CommandExecuted {
+                                seq,
+                                ok: outcome.ok,
+                                via: outcome.via,
+                                error: outcome.error.clone(),
+                                observed: outcome.observed,
+                                telemetry,
+                            },
+                        );
+                        if !outcome.ok {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            let err_text = outcome.error.as_deref().unwrap_or("Action failed");
+                            let fail_msg = format!("FAILED: {detail} -> {err_text}");
+                            push_bounded_note(&mut run.notes, &fail_msg);
+                            recovery.push_log(fail_msg);
                             force_vision = true;
-                            recovery.push_log(format!("Window refresh changed ({err}); re-observing"));
-                            break;
+                            turn_signatures.push(format!("fail:{}", command_signature(&cmd)));
+                            if gate.is_some() && tracker.can_replan() {
+                                let reason = format!("{} failed: {err_text}", format_step(&cmd));
+                                let state = tracker.fail(reason);
+                                recovery.resume_banner = Some(format_suffix_replan_prompt(
+                                    &state,
+                                    &run.request.task,
+                                ));
+                                recovery.steered = true;
+                                return Ok(StepDisposition::BreakTurn);
+                            }
+                            if gate.is_none()
+                                && allow_desktop_fallback
+                                && consecutive_failures < MAX_CONSECUTIVE_ACTION_FAILURES
+                            {
+                                return Ok(StepDisposition::BreakTurn);
+                            }
+                            run.status.stop_reason = Some(StopReason::ActionFailed);
+                            bail!("{err_text}");
                         }
-                        Err(err) => return Err(err),
+                        if let ActionCommand::Done { summary } = cmd {
+                            run.status.state = RunState::Done;
+                            run.status.stop_reason = Some(StopReason::Completed);
+                            run.status.resumable = Some(false);
+                            run.status.summary = summary;
+                            return Ok(StepDisposition::ReturnOk);
+                        }
+                        if let ActionCommand::Fail { reason } = cmd {
+                            run.status.state = RunState::Failed;
+                            run.status.stop_reason = Some(StopReason::ActionFailed);
+                            run.status.summary = reason.clone();
+                            run.status.error = Some(reason);
+                            return Ok(StepDisposition::ReturnOk);
+                        }
+                        if !has_session {
+                            run.status.state = RunState::Done;
+                            run.status.stop_reason = Some(StopReason::Completed);
+                            run.status.resumable = Some(false);
+                            run.status.summary = "Action complete".into();
+                            return Ok(StepDisposition::ReturnOk);
+                        }
+                        if break_after_cmd {
+                            return Ok(StepDisposition::BreakTurn);
+                        }
+                    }
+                    Ok(StepDisposition::Continue)
+                };
+
+                    tokio::pin!(plan_fut);
+                    tokio::pin!(consume_fut);
+                    let mut plan_result: Option<Result<()>> = None;
+                    let consume_result = loop {
+                        tokio::select! {
+                            res = &mut consume_fut => break res,
+                            res = &mut plan_fut, if plan_result.is_none() => {
+                                plan_result = Some(res);
+                            }
+                        }
+                    };
+                    let (plan_res, drain_timed_out) = match &consume_result {
+                        Err(_) | Ok(StepDisposition::ReturnOk) => (Ok(()), false),
+                        Ok(StepDisposition::BreakTurn | StepDisposition::Continue) => {
+                            match plan_result {
+                                Some(res) => (res, false),
+                                None => match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    &mut plan_fut,
+                                )
+                                .await
+                                {
+                                    Ok(res) => (res, false),
+                                    Err(_) => (Ok(()), true),
+                                },
+                            }
+                        }
+                    };
+                    (consume_result, plan_res, drain_timed_out)
+                };
+                match consume_result {
+                    Err(err) => return Err(err),
+                    Ok(StepDisposition::ReturnOk) => return Ok(()),
+                    Ok(StepDisposition::BreakTurn | StepDisposition::Continue) => {}
+                }
+                if drain_timed_out
+                    && let (Some(tracked), Some(m)) = (session.as_mut(), manifest)
+                {
+                    let _ = tracked.engine.interrupt().await;
+                    if let Ok(fresh) = EngineSession::new(m, req.model.as_deref()) {
+                        tracked.engine = fresh;
+                    }
+                }
+
+                match plan_res {
+                    Ok(()) => {
+                        recovery.resume_banner = None;
+                        break;
+                    }
+                    Err(err) if had_any_cmd => {
+                        recovery.push_log(format!("Stream ended early ({err}); re-observing"));
+                        force_vision = true;
+                        break;
+                    }
+                    Err(err) => {
+                        let Some(tracked) = session.as_mut() else {
+                            return Err(err);
+                        };
+                        let Some(m) = manifest else {
+                            return Err(err);
+                        };
+                        let handle = recovery
+                            .handle_plan_error(
+                                self,
+                                &mut tracked.engine,
+                                m,
+                                &req,
+                                active_target.as_deref(),
+                                &mut tree,
+                                &mut img_opt,
+                                &mut prompt_text,
+                                dry_run,
+                                err,
+                            )
+                            .await;
+                        if recovery.retry_limit_hit {
+                            *retry_limit_hit = true;
+                        }
+                        handle?;
+                        prompt_override = Some(prompt_text);
+                        image_override = Some(img_opt);
+                        attempt += 1;
                     }
                 }
             }

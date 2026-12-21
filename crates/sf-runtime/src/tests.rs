@@ -3783,5 +3783,155 @@ esac"#,
             assert!(bad_shell.calls().is_empty());
             Ok(())
         }
+
+        #[tokio::test]
+        async fn semantic_target_resolves_live_and_enforces_secure_field_deny() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'type_at \"Search\" \"Jev\"\nclick \"Search button\"\ndone \"found Jev\"'"#,
+            )?;
+            let brain = cli.brain();
+            let status = run(&brain, cli.request("Search Jev in Directory")).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "found Jev");
+            assert_eq!(status.commands_executed, 3);
+
+            let sec = Cli::new(
+                "codex",
+                r#"receive; respond 'type_at \"Password\" \"1234\"'"#,
+            )?;
+            let sec_status = run(&sec.brain(), sec.request("Fill password")).await?;
+            assert_eq!(sec_status.state, RunState::Failed, "{sec_status:?}");
+            assert_eq!(sec_status.stop_reason, Some(StopReason::SafetyDenied));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn fake_done_admission_is_rejected_and_recovers() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'done \"계산기를 열지 못했습니다\"'
+receive
+case "$frame" in
+*"REJECTED done:"*)
+    respond 'open_app \"Calculator\"';;
+*) respond 'fail \"missing fake-done rejection\"';;
+esac
+receive
+case "$frame" in
+*"OK: open_app"*)
+    respond 'done \"계산기 3973 완료\"';;
+*) respond 'fail \"missing open_app ok\"';;
+esac"#,
+            )?;
+            let status = run(&cli.brain(), cli.request("계산기 열고 137 x 29 계산")).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "계산기 3973 완료");
+            assert_eq!(cli.counts()?, (1, 3));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn modal_probe_change_stops_mid_stream_and_inspect_attaches_ax_hit() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'inspect 120 120 80 40'
+receive
+case "$frame" in
+*"ImageBounds:"*"AX at center:"*)
+    respond 'done \"inspected\"';;
+*) respond 'fail \"missing inspect ax or crop bounds\"';;
+esac"#,
+            )?;
+            let mut req = cli.request("Inspect search field");
+            req.mode = InputMode::Drive;
+            let status = run(&cli.brain(), req).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "inspected");
+
+            let backend = Arc::new(MockOsBackend::new());
+            let modal_cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'click 140 130\nclick 700 130\ndone \"should not finish turn 1\"'
+receive
+case "$frame" in
+*"Window or modal state changed mid-stream"*)
+    respond 'done \"re-observed modal\"';;
+*) respond 'fail \"did not detect modal probe change\"';;
+esac"#,
+            )?;
+            struct ModalBackend {
+                inner: Arc<MockOsBackend>,
+                clicks: std::sync::atomic::AtomicUsize,
+            }
+            impl OsBackend for ModalBackend {
+                fn os_name(&self) -> &'static str {
+                    self.inner.os_name()
+                }
+                fn check_permissions(&self, prompt: bool) -> sf_protocol::PermissionState {
+                    self.inner.check_permissions(prompt)
+                }
+                fn displays(&self) -> Result<Vec<sf_protocol::DisplayInfo>> {
+                    self.inner.displays()
+                }
+                fn windows(&self, target_app: Option<&str>) -> Result<Vec<sf_os::WindowInfo>> {
+                    self.inner.windows(target_app)
+                }
+                fn capture_tree(
+                    &self,
+                    target_app: Option<&str>,
+                    max_nodes: usize,
+                ) -> Result<UiTreeSnapshot> {
+                    self.inner.capture_tree(target_app, max_nodes)
+                }
+                fn capture_screen(
+                    &self,
+                    display_id: Option<u32>,
+                    exclude_bundle_ids: &[String],
+                ) -> Result<sf_os::RawFrame> {
+                    self.inner.capture_screen(display_id, exclude_bundle_ids)
+                }
+                fn execute(
+                    &self,
+                    cmd: &ActionCommand,
+                    mode: InputMode,
+                    tree: Option<&UiTreeSnapshot>,
+                    target_app: Option<&str>,
+                ) -> Result<sf_os::ExecOutcome> {
+                    let out = self.inner.execute(cmd, mode, tree, target_app)?;
+                    if matches!(cmd, ActionCommand::Click { .. })
+                        && self.clicks.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        self.inner.set_occluder(true);
+                    }
+                    Ok(out)
+                }
+                fn release_all(&self) -> Result<()> {
+                    self.inner.release_all()
+                }
+                fn fast_window_probe(&self, target_app: Option<&str>) -> Option<sf_os::WindowProbe> {
+                    self.inner.fast_window_probe(target_app)
+                }
+            }
+            let modal_brain = StarfallBrain::with_registry(
+                Arc::new(ModalBackend {
+                    inner: backend,
+                    clicks: std::sync::atomic::AtomicUsize::new(0),
+                }),
+                BrainConfig::default(),
+                modal_cli.registry.clone(),
+            );
+            let mut mreq = modal_cli.request("Click twice safely");
+            mreq.mode = InputMode::Drive;
+            let mstatus = run(&modal_brain, mreq).await?;
+            assert_eq!(mstatus.state, RunState::Done, "{mstatus:?}");
+            assert_eq!(mstatus.summary, "re-observed modal");
+            assert_eq!(modal_cli.counts()?, (1, 2));
+            Ok(())
+        }
     }
 }

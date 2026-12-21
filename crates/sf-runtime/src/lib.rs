@@ -3,6 +3,7 @@ pub mod assessor;
 pub mod bench;
 pub mod brain;
 pub mod constellation;
+pub mod decider;
 pub mod display_lock;
 pub mod mcp;
 pub mod profile;
@@ -25,6 +26,7 @@ pub use constellation::{
     AccessMode, AuditPhase, AuditReceipt, AuthError, ConstellationAuthPolicy, HostAuthorizer,
     MemoryReceiptSink, Principal, ReceiptSink,
 };
+pub use decider::{DoneCheck, LocalDecider};
 pub use display_lock::{DisplayLockGuard, DisplayLockTable};
 pub use profile::{
     BrowserAction, BrowserExecutor, LocalShellExecutor, MockBrowserExecutor, MockShellExecutor,

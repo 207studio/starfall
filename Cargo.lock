@@ -1047,6 +1047,7 @@ dependencies = [
  "serde_json",
  "sf-engine",
  "sf-os",
+ "sf-overlay",
  "sf-protocol",
  "sf-runtime",
  "tokio",
@@ -1075,6 +1076,16 @@ dependencies = [
  "async-trait",
  "core-foundation",
  "core-graphics",
+ "serde",
+ "serde_json",
+ "sf-protocol",
+]
+
+[[package]]
+name = "sf-overlay"
+version = "0.1.0"
+dependencies = [
+ "cc",
  "serde",
  "serde_json",
  "sf-protocol",
@@ -1113,6 +1124,7 @@ dependencies = [
  "serde_json",
  "sf-engine",
  "sf-os",
+ "sf-overlay",
  "sf-perception",
  "sf-protocol",
  "sf-safety",

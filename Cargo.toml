@@ -9,6 +9,8 @@ members = [
     "crates/sf-overlay",
     "crates/sf-runtime",
     "crates/sf-cli",
+    "crates/sf-ui-theme",
+    "crates/sf-hud",
 ]
 
 [profile.dev]

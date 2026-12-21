@@ -4,6 +4,7 @@ pub mod pipeline;
 pub mod resolve;
 pub mod ring;
 pub mod semantic;
+pub mod som;
 pub mod tile;
 
 pub use change_gate::{ChangeGate, DirtyRegion, PixelFormat};
@@ -21,6 +22,7 @@ pub use ring::{AdaptiveCadence, BoundedFrameRing, FrameEntry};
 pub use semantic::{
     ax_coverage, diff_trees, normalize_and_hash, render_delta, render_ir, summarize_delta,
 };
+pub use som::{SomMark, SomOverlayResult, encode_som_overlay, render_som_legend};
 pub use tile::{encode_dirty_tile, encode_full_keyframe, encode_zoomed_crop};
 
 #[cfg(test)]

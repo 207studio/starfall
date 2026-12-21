@@ -92,9 +92,8 @@ pub fn encode_zoomed_crop(
         };
         Rgb([blend(0), blend(1), blend(2)])
     });
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(&image)?;
-    Ok((STANDARD.encode(jpeg), rect, [out_w, out_h]))
+    let b64 = encode_jpeg_b64(&image, quality)?;
+    Ok((b64, rect, [out_w, out_h]))
 }
 
 fn clip_crop(pixels: Pixels<'_>, crop: Rect) -> Result<Rect> {
@@ -117,12 +116,11 @@ fn clip_crop(pixels: Pixels<'_>, crop: Rect) -> Result<Rect> {
     ))
 }
 
-pub(crate) fn encode_sized(
+pub(crate) fn crop_and_downscale(
     pixels: Pixels<'_>,
     crop: Rect,
     max_edge: u32,
-    quality: u8,
-) -> Result<(String, Rect, [u32; 2])> {
+) -> Result<(RgbImage, Rect)> {
     ensure!(max_edge > 0, "max_edge must be positive");
     let rect = clip_crop(pixels, crop)?;
     let edge = rect.w.max(rect.h);
@@ -173,9 +171,25 @@ pub(crate) fn encode_sized(
             ])
         })
     };
+    Ok((image, rect))
+}
+
+pub(crate) fn encode_jpeg_b64(image: &RgbImage, quality: u8) -> Result<String> {
     let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(&image)?;
-    Ok((STANDARD.encode(jpeg), rect, [out_w, out_h]))
+    JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(image)?;
+    Ok(STANDARD.encode(jpeg))
+}
+
+pub(crate) fn encode_sized(
+    pixels: Pixels<'_>,
+    crop: Rect,
+    max_edge: u32,
+    quality: u8,
+) -> Result<(String, Rect, [u32; 2])> {
+    let (image, rect) = crop_and_downscale(pixels, crop, max_edge)?;
+    let size = [image.width(), image.height()];
+    let b64 = encode_jpeg_b64(&image, quality)?;
+    Ok((b64, rect, size))
 }
 
 #[cfg(test)]

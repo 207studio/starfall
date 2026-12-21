@@ -4,20 +4,31 @@ All notable changes to **Starfall** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.1] - 2026-12-22
+
+### Fixed
+- **macOS `Dock` Full-Screen Backdrop Occlusion & Scroll Pointer Routing (`sf-os`)**: Filtered non-occluding system compositor backdrops (`Dock`, `Window Server`, `Wallpaper` at `layer >= 20`, plus `starfall-overlay`) in `blocked`, `blocked_desktop_wide`, and `inspect_point_excluded`—resolving false `target occluded by Dock` failures on coordinate `Scroll`/`Click`/`Drag` and preventing `Dock` from shadowing protected password managers underneath. Added pointer movement to `(x, y)` before posting macOS `CGEventCreateScrollWheelEvent2` events.
+- **Dynamic Web Confirmation TOCTOU Rebinding (`sf-runtime`)**: Replaced brittle full-1500-node AX hash equality after confirmation with `rebind_confirmed_target`, preserving strict PID and target-button identity checks (blocking swaps or hijacks) while tolerating unrelated live-DOM ticks, unread badges, and Floating UI popup flips.
+- **Scroll Sign Polarity & Aether DSL Guard (`sf-engine`)**: Documented `(-DY=down)` directly in the compact planner action spec and tightened `AetherBridge`'s DSL-only system prompt across multi-turn sessions.
+
+### Added
+- **Opt-In Demo Overlay Capture (`sf-overlay`)**: Added `STARFALL_OVERLAY_CAPTURE=1` env toggle (default off → `NSWindowSharingNone`) so live product demos can capture the Gold Starlight border and living eye-tracking Bot Cursor on macOS screen recordings.
+- **Flagship OSS Showcase & Meta-Demo Film**: Added live uncut 1080p capture ([`docs/media/starfall-live-attach.mp4`](./docs/media/starfall-live-attach.mp4)), teaser clip ([`docs/media/starfall-reveal.mp4`](./docs/media/starfall-reveal.mp4)), hero poster, GitHub social preview, light/dark adaptive SVGs, and interactive showcase page ([`docs/index.html`](./docs/index.html)).
+
+## [0.3.0] - 2026-12-22
 
 ### Added
 - **Living Eye-Tracking Bot Cursor (`sf-overlay`)**: Constellation-inspired `byeol` gold star bot cursor with live 30Hz eye tracking toward the owner's cursor or HUD chat composer (`gaze`), natural 4.2s blink cadence, click ripple bursts, and phase expressions.
 - **3-OS Rust + Slint 1.19 HUD (`sf-ui-theme`, `sf-hud`)**: Standalone `starfall-hud` app across macOS, Linux, and Windows featuring floating chat + live mid-run steering, docked persistent Agent Memo drawer, and Constellation Layout A 320px auto-dodging corner screen annotation mode.
 - **Persistent Agent Memo (`sf-runtime::memo`, `starfall memo`)**: Atomic `~/.cache/starfall/memo.json` working memory with pin preservation, secret filtering, automatic `note`/`steer`/`annotation` capture, and delta-hashed prompt injection (`EngineSession::set_memo_context`).
-- **Aether Warp Engine Integration (`sf-engine`, `sf-cli`)**: OAuth-first provider selection in `AetherBridge`, `service_tier="priority"`, `billing_mode="subscription"`, compact 120-node ranked prompts, and `starfall run --fast` auto-routing to Aether (`4.38 s` cold E2E on macOS).
+- **Aether Warp Engine Integration (`sf-engine`, `sf-cli`)**: OAuth-first provider selection in `AetherBridge`, `service_tier="priority"`, `billing_mode="subscription"`, compact 120-node ranked prompts, and `starfall run --fast` auto-routing to Aether (`3.39 s` cold E2E on macOS).
 - **Unified GUI + CLI Default**: Local shell execution enabled out-of-the-box under `SafetyGate` protection (`--no-shell` opt-out) alongside `starfall hud` and `starfall memo` commands.
 - **Open-Source Infrastructure**: Bespoke SVG hero/benchmark/architecture graphics, `LICENSE` (Apache-2.0), `ARCHITECTURE.md`, `SECURITY.md`, `docs/BENCHMARKS.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, GitHub issue/PR templates, 3-OS release workflow, and `scripts/install.{sh,ps1}`.
 
 ## [0.2.0] - 2026-12-22
 
 ### Added
-- **Detached macOS Border HUD (`sf-overlay`, `starfall-overlay`)**: 469 KB CoreAnimation overlay daemon with Constellation Gold (`#E9C46A`) breathing border, active window outline, target action box, top status pill, `NSWindowSharingNone` capture exclusion, `ignoresMouseEvents=YES`, and clean Linux/Windows 3-OS stubs.
+- **Detached macOS Border HUD (`sf-overlay`, `starfall-overlay`)**: CoreAnimation overlay daemon with Constellation Gold (`#E9C46A`) breathing border, active window outline, target action box, top status pill, `NSWindowSharingNone` capture exclusion, `ignoresMouseEvents=YES`, and clean Linux/Windows 3-OS stubs.
 - **CLI Warp Flags (`sf-cli`)**: Live overlay enabled by default in `drive` mode plus `--fast` and `--no-overlay` flags.
 - **Automatic Skill Promotion (`sf-runtime`)**: Promotes uniquely-resolvable `@eN`/`@mN` clicks/inputs (including role-qualified labels) into portable semantic `SkillCache` steps for 0-LLM replay (`0.84 s`).
 

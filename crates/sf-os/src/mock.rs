@@ -245,7 +245,7 @@ impl OsBackend for MockOsBackend {
                 },
             ) if hit == Some(1) => "AXPress",
             (_, FocusRef { .. }) => "AXFocus",
-            (_, TypeRef { .. }) => "AXValue",
+            (_, TypeRef { .. } | PasteRef { .. }) => "AXValue",
             _ => "post_to_pid",
         };
         match cmd {
@@ -255,14 +255,14 @@ impl OsBackend for MockOsBackend {
                     s.searched = true;
                 }
             }
-            TypeRef { text, .. } => {
+            TypeRef { text, .. } | PasteRef { text, .. } => {
                 s.focused = hit;
                 if hit == Some(0) {
                     s.query.clone_from(text);
                     s.searched = false;
                 }
             }
-            Type { text } if s.focused == Some(0) => {
+            Type { text } | Paste { text } if s.focused == Some(0) => {
                 s.query.push_str(text);
                 s.searched = false;
             }
@@ -288,13 +288,8 @@ impl OsBackend for MockOsBackend {
             s.pointer = point;
         }
         let record = match cmd {
-            TypeRef { target_ref, .. } if hit == Some(2) => TypeRef {
-                target_ref: target_ref.clone(),
-                text: "[redacted]".into(),
-            },
-            Type { .. } if s.focused == Some(2) => Type {
-                text: "[redacted]".into(),
-            },
+            TypeRef { .. } | PasteRef { .. } if hit == Some(2) => cmd.redacted(),
+            Type { .. } | Paste { .. } if s.focused == Some(2) => cmd.redacted(),
             Press { .. } if s.focused == Some(2) => Press {
                 keys: vec!["[redacted]".into()],
             },
@@ -438,6 +433,13 @@ mod tests {
             Type {
                 text: secret.into(),
             },
+            PasteRef {
+                target_ref: "@e3".into(),
+                text: secret.into(),
+            },
+            Paste {
+                text: secret.into(),
+            },
         ] {
             let out = os.execute(&cmd, Background, Some(&t), None)?;
             assert!(out.ok && !format!("{out:?}").contains(secret));
@@ -445,6 +447,33 @@ mod tests {
         let after = os.capture_tree(None, 0)?;
         assert!(after.nodes[2].secure && after.nodes[2].value.is_none());
         assert!(!format!("{after:?}{:?}", os.executed_actions()).contains(secret));
+        Ok(())
+    }
+
+    #[test]
+    fn paste_writes_text_like_typing_and_needs_a_text_input() -> Result<()> {
+        let os = MockOsBackend::new();
+        let t = os.capture_tree(None, 0)?;
+        let pasted = PasteRef {
+            target_ref: "@e1".into(),
+            text: "Ada ".into(),
+        };
+        assert!(os.execute(&pasted, Drive, Some(&t), None)?.ok);
+        let t = os.capture_tree(None, 0)?;
+        let more = Paste {
+            text: "Lovelace".into(),
+        };
+        assert!(os.execute(&more, Drive, Some(&t), None)?.ok);
+        assert_eq!(
+            os.capture_tree(None, 0)?.nodes[0].value.as_deref(),
+            Some("Ada Lovelace")
+        );
+        let into_button = PasteRef {
+            target_ref: "@e2".into(),
+            text: "x".into(),
+        };
+        let t = os.capture_tree(None, 0)?;
+        assert!(os.execute(&into_button, Drive, Some(&t), None).is_err());
         Ok(())
     }
 

@@ -3,9 +3,12 @@ use sf_protocol::{
     ActionCommand, DisplayInfo, InputMode, MouseButton, PermissionState, Point, Rect, UiNode,
     UiRole, UiTreeSnapshot, WindowSummary,
 };
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod desktop;
 pub mod mock;
 pub use mock::MockOsBackend;
 #[cfg(target_os = "linux")]
@@ -53,6 +56,16 @@ pub struct ExecOutcome {
     pub local_note: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapabilityProbe {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+    pub ready: bool,
+    pub required: bool,
+    pub install_hint: Option<String>,
+}
+
 #[async_trait::async_trait]
 pub trait OsBackend: Send + Sync {
     fn os_name(&self) -> &'static str;
@@ -73,6 +86,9 @@ pub trait OsBackend: Send + Sync {
         target_app: Option<&str>,
     ) -> Result<ExecOutcome>;
     fn release_all(&self) -> Result<()>;
+    fn capability_probes(&self) -> Vec<CapabilityProbe> {
+        Vec::new()
+    }
     fn fast_window_probe(&self, target_app: Option<&str>) -> Option<WindowProbe> {
         let _ = target_app;
         None
@@ -302,9 +318,24 @@ fn topmost_occluder(windows: &[WindowInfo], point: Point) -> Option<&WindowInfo>
         .find(|w| !is_non_occluding_overlay(w) && contains(w.bounds, point))
 }
 
+fn is_other_starfall_hud(w: &WindowInfo) -> bool {
+    !w.is_own
+        && ["starfall", "starfall-hud"]
+            .iter()
+            .any(|name| w.owner_name.eq_ignore_ascii_case(name))
+}
+
+fn occluded_by_hud(w: &WindowInfo) -> ExecOutcome {
+    ExecOutcome::refused(format!(
+        "target occluded by another Starfall HUD bar ({}, pid {}); move or close that bar",
+        w.owner_name, w.pid
+    ))
+}
+
 fn blocked(windows: &[WindowInfo], pid: u32, point: Point) -> Option<ExecOutcome> {
     match topmost_occluder(windows, point) {
         Some(w) if w.pid == pid => None,
+        Some(w) if is_other_starfall_hud(w) => Some(occluded_by_hud(w)),
         Some(w) => Some(ExecOutcome::refused(format!(
             "target occluded by {}",
             w.owner_name
@@ -324,15 +355,14 @@ fn blocked_desktop_wide(
             point.x, point.y
         )));
     }
-    if let Some(hit) = topmost_occluder(windows, point)
-        && excluded(&hit.owner_name, &[])
-    {
+    let hit = topmost_occluder(windows, point)?;
+    if excluded(&hit.owner_name, &[]) {
         return Some(ExecOutcome::refused(format!(
             "target occluded by protected app {}",
             hit.owner_name
         )));
     }
-    None
+    is_other_starfall_hud(hit).then(|| occluded_by_hud(hit))
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
@@ -380,10 +410,29 @@ fn node_for<'a>(
     ensure!(candidates.next().is_none(), "ambiguous UI reference");
     ensure!(node.enabled, "disabled UI reference");
     ensure!(
-        !matches!(cmd, ActionCommand::TypeRef { .. }) || node.role.is_text_input(),
+        !matches!(
+            cmd,
+            ActionCommand::TypeRef { .. } | ActionCommand::PasteRef { .. }
+        ) || node.role.is_text_input(),
         "reference is not a text input"
     );
     Ok(Some((index, node)))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn keystrokes_for_secure_fields<'a>(
+    cmd: &'a ActionCommand,
+    node: Option<&UiNode>,
+) -> Cow<'a, ActionCommand> {
+    match cmd {
+        ActionCommand::PasteRef { target_ref, text } if node.is_some_and(|n| n.secure) => {
+            Cow::Owned(ActionCommand::TypeRef {
+                target_ref: target_ref.clone(),
+                text: text.clone(),
+            })
+        }
+        _ => Cow::Borrowed(cmd),
+    }
 }
 
 fn center(bounds: Rect) -> Point {
@@ -430,7 +479,7 @@ impl ExecOutcome {
         use ActionCommand::*;
         let mut out = Self::success("local", points(cmd, node).last().copied());
         match cmd {
-            Say { text } | Note { text } | Done { summary: text } | Fail { reason: text } => {
+            Say { text } | Note { text } | Done { summary: text } | Fail { reason: text } | AskUser { prompt: text } => {
                 out.local_note = Some(text.clone())
             }
             Wait { ms } if mode != InputMode::DryRun => {
@@ -561,371 +610,6 @@ fn unicode_key_flags(ch: char, held_flags: u64, char_flags: u64) -> KeyEventPlan
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-mod desktop {
-    use super::*;
-    #[cfg(target_os = "linux")]
-    use crate::linux::command;
-    #[cfg(target_os = "windows")]
-    use crate::windows::command;
-    use serde_json::{Value, json};
-    use std::{
-        io::Write,
-        process::Stdio,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    fn invoke(request: Value) -> Result<Vec<u8>> {
-        let mut child = command()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("desktop bridge unavailable")?;
-        let sent = child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&serde_json::to_vec(&request)?);
-        let output = child.wait_with_output()?;
-        ensure!(
-            output.status.success(),
-            "desktop bridge failed for {} ({})",
-            request["op"],
-            output.status
-        );
-        sent?;
-        Ok(output.stdout)
-    }
-
-    fn read<T: serde::de::DeserializeOwned>(request: Value) -> Result<T> {
-        Ok(serde_json::from_slice(&invoke(request)?)?)
-    }
-
-    fn launch_app(app: &str) -> Result<()> {
-        ensure!(!app.trim().is_empty(), "application name is empty");
-        #[cfg(target_os = "linux")]
-        {
-            if std::process::Command::new("gtk-launch")
-                .arg(app)
-                .status()
-                .is_ok_and(|s| s.success())
-            {
-                return Ok(());
-            }
-            std::process::Command::new(app).spawn()?;
-            Ok(())
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let status = std::process::Command::new("cmd")
-                .args(["/C", "start", "", app])
-                .status()?;
-            ensure!(status.success(), "cmd start exited with {status}");
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    pub struct Desktop {
-        seq: AtomicU64,
-        held: Mutex<Vec<ActionCommand>>,
-    }
-
-    impl Desktop {
-        pub fn new() -> Self {
-            Self::default()
-        }
-
-        fn release(held: &mut Vec<ActionCommand>, index: usize) -> Result<()> {
-            let request = match &held[index] {
-                ActionCommand::HoldMouse { button } => {
-                    json!({"op":"input","action":{"op":"release_mouse","button":button}})
-                }
-                release => json!({"op":"input","action":release}),
-            };
-            let _: String = read(request)?;
-            held.remove(index);
-            Ok(())
-        }
-    }
-
-    impl OsBackend for Desktop {
-        fn os_name(&self) -> &'static str {
-            std::env::consts::OS
-        }
-        fn check_permissions(&self, _: bool) -> PermissionState {
-            read(json!({"op":"permissions"})).unwrap_or_else(|e| PermissionState {
-                accessibility: false,
-                screen_recording: false,
-                input_monitoring: false,
-                tier0_ax_ready: false,
-                note: e.to_string(),
-            })
-        }
-        fn displays(&self) -> Result<Vec<DisplayInfo>> {
-            read(json!({"op":"displays"}))
-        }
-        fn windows(&self, app: Option<&str>) -> Result<Vec<WindowInfo>> {
-            let mut windows: Vec<WindowInfo> = read(json!({"op":"windows"}))?;
-            for w in &mut windows {
-                w.is_own = w.pid == std::process::id();
-                if let Some(name) = app {
-                    w.is_target = !name.is_empty()
-                        && (name.eq_ignore_ascii_case(&w.owner_name)
-                            || name.parse::<u32>() == Ok(w.pid));
-                }
-            }
-            Ok(windows)
-        }
-        fn capture_tree(&self, app: Option<&str>, max_nodes: usize) -> Result<UiTreeSnapshot> {
-            let windows = self.windows(app)?;
-            let w = target(&windows)?;
-            let budget = limit(max_nodes);
-            let mut nodes: Vec<UiNode> =
-                read(json!({"op":"tree","pid":w.pid,"limit":budget,"title":w.title}))?;
-            nodes.truncate(budget);
-            for n in &mut nodes {
-                if n.secure {
-                    n.value = None;
-                }
-            }
-            let displays = self.displays()?;
-            let d = displays
-                .iter()
-                .find(|d| contains(display_rect(d), center(w.bounds)))
-                .or_else(|| displays.first())
-                .context("no display")?;
-            snapshot(
-                w,
-                d.clone(),
-                nodes,
-                self.seq.fetch_add(1, Ordering::Relaxed) + 1,
-                now(),
-            )
-        }
-        fn capture_screen(&self, id: Option<u32>, ids: &[String]) -> Result<RawFrame> {
-            let d = self
-                .displays()?
-                .into_iter()
-                .find(|d| id.is_none_or(|id| id == d.id))
-                .context("unknown display")?;
-            let windows = self.windows(None)?;
-            let data = invoke(json!({"op":"screen","display":d}))?;
-            let mut frame = RawFrame::new(d, data, now())?;
-            for w in windows.into_iter().chain(self.windows(None)?) {
-                if excluded(&w.owner_name, ids) {
-                    frame.fill(w.bounds, [0, 0, 0, 255]);
-                }
-            }
-            Ok(frame)
-        }
-        fn execute(
-            &self,
-            cmd: &ActionCommand,
-            mode: InputMode,
-            tree: Option<&UiTreeSnapshot>,
-            app: Option<&str>,
-        ) -> Result<ExecOutcome> {
-            use ActionCommand::*;
-            let resolved = node_for(cmd, tree)?;
-            let node = resolved.map(|(_, n)| n);
-            if let Some(out) = ExecOutcome::local(cmd, mode, node) {
-                return Ok(out);
-            }
-            match cmd {
-                OpenApp { app } => {
-                    return match launch_app(app) {
-                        Ok(()) => {
-                            let mut out = ExecOutcome::success("open_app", None);
-                            out.observed.insert("app".into(), app.clone());
-                            Ok(out)
-                        }
-                        Err(err) => Ok(ExecOutcome::refused(format!(
-                            "failed to open {app}: {err}"
-                        ))),
-                    };
-                }
-                FocusApp { app } => {
-                    if app.trim().is_empty() {
-                        return Ok(ExecOutcome::refused("application name is empty"));
-                    }
-                    if read::<bool>(json!({"op":"focus_app","app":app})).unwrap_or(false) {
-                        let mut out = ExecOutcome::success("focus_app", None);
-                        out.observed.insert("app".into(), app.clone());
-                        return Ok(out);
-                    }
-                    return match launch_app(app) {
-                        Ok(()) => {
-                            let mut out = ExecOutcome::success("focus_app", None);
-                            out.observed.insert("app".into(), app.clone());
-                            Ok(out)
-                        }
-                        Err(err) => Ok(ExecOutcome::refused(format!(
-                            "failed to focus {app}: {err}"
-                        ))),
-                    };
-                }
-                OpenUrl { url } => {
-                    #[cfg(target_os = "linux")]
-                    let status = std::process::Command::new("xdg-open").arg(url).status();
-                    #[cfg(target_os = "windows")]
-                    let status = std::process::Command::new("cmd")
-                        .args(["/C", "start", "", url])
-                        .status();
-                    return match status {
-                        Ok(s) if s.success() => {
-                            let mut out = ExecOutcome::success("open_url", None);
-                            out.observed.insert("url".into(), url.clone());
-                            Ok(out)
-                        }
-                        Ok(s) => Ok(ExecOutcome::refused(format!("failed to open URL ({s})"))),
-                        Err(err) => Ok(ExecOutcome::refused(format!("failed to open URL: {err}"))),
-                    };
-                }
-                _ => {}
-            }
-            let mut held = self.held.lock().unwrap();
-            if matches!(cmd, Release { .. } | ReleaseMouse) {
-                if let Some(i) = held
-                    .iter()
-                    .position(|x| x == cmd || matches!((x, cmd), (HoldMouse { .. }, ReleaseMouse)))
-                {
-                    Self::release(&mut held, i)?;
-                }
-                return Ok(ExecOutcome::success("release", None));
-            }
-            let desktop_wide = mode == InputMode::Drive && app.is_none();
-            let target_win = if desktop_wide && resolved.is_none() {
-                None
-            } else {
-                let windows = self.windows(app)?;
-                let w = target(&windows)?.clone();
-                if !desktop_wide {
-                    ensure!(
-                        tree.is_none_or(|t| t.app_pid == w.pid),
-                        "target PID changed"
-                    );
-                }
-                Some(w)
-            };
-            let mut path = points(cmd, node);
-            let mut request = json!({
-                "op": "input",
-                "pid": target_win.as_ref().map_or(0, |w| w.pid),
-                "title": target_win.as_ref().map_or("", |w| w.title.as_str()),
-                "action": cmd,
-                "mode": mode,
-            });
-            if let Some((index, n)) = resolved {
-                let w = target_win
-                    .as_ref()
-                    .context("reference requires a visible target window")?;
-                let mut expected = n.clone();
-                expected.value = None;
-                request["node"] = json!(expected);
-                request["limit"] = json!(index + 1);
-                if mode == InputMode::Drive {
-                    let live = self.capture_tree(app, index + 1)?;
-                    ensure!(
-                        live.app_pid == w.pid && live.nodes.last().is_some_and(|v| same_node(v, n)),
-                        "stale reference"
-                    );
-                    ensure!(n.bounds.area() > 0, "reference has no clickable bounds");
-                }
-            }
-            if mode == InputMode::Drive {
-                if matches!(cmd, HoldMouse { .. }) {
-                    path.push(read(json!({"op":"cursor"}))?);
-                }
-                if desktop_wide {
-                    if !path.is_empty() {
-                        let displays = self.displays()?;
-                        let stack = self.windows(None)?;
-                        for &p in &path {
-                            if let Some(out) = blocked_desktop_wide(&displays, &stack, p) {
-                                return Ok(out);
-                            }
-                        }
-                    }
-                } else {
-                    let w = target_win
-                        .as_ref()
-                        .context("target application has no visible window")?;
-                    let stack = self.windows(None)?;
-                    for &p in &path {
-                        if let Some(out) = blocked(&stack, w.pid, p) {
-                            return Ok(out);
-                        }
-                    }
-                    if (path.is_empty() || matches!(cmd, TypeRef { .. }))
-                        && !stack.iter().any(|x| x.pid == w.pid && x.is_target)
-                    {
-                        return Ok(ExecOutcome::refused("keyboard target is not frontmost"));
-                    }
-                }
-            } else if node.is_none() {
-                return Ok(ExecOutcome::refused(
-                    "background input requires an accessible reference",
-                ));
-            }
-            let release = match cmd {
-                Hold { key } => Some(Release { key: key.clone() }),
-                HoldMouse { .. } => Some(cmd.clone()),
-                _ => None,
-            };
-            if let Some(release) = &release {
-                ensure!(
-                    !held.iter().any(|x| x == release
-                        || matches!((x, release), (HoldMouse { .. }, HoldMouse { .. }))),
-                    "input already held"
-                );
-            }
-            let point = path.last().copied();
-            request["point"] = json!(point);
-            let via: String = read(request)?;
-            if let Some(release) = release {
-                held.push(release);
-            }
-            Ok(ExecOutcome::success(&via, point))
-        }
-        fn release_all(&self) -> Result<()> {
-            let mut held = self.held.lock().unwrap();
-            let mut result = Ok(());
-            for i in (0..held.len()).rev() {
-                result = result.and(Self::release(&mut held, i));
-            }
-            result
-        }
-        fn fast_window_probe(&self, _target_app: Option<&str>) -> Option<WindowProbe> {
-            read::<Option<WindowProbe>>(json!({"op":"probe"}))
-                .ok()
-                .flatten()
-        }
-        fn inspect_point(
-            &self,
-            point: Point,
-            target_app: Option<&str>,
-        ) -> Option<BTreeMap<String, String>> {
-            if target_app.is_some_and(|a| excluded(a, &[])) {
-                return None;
-            }
-            let stack = self.windows(target_app).ok()?;
-            if inspect_point_excluded(&stack, point, target_app) {
-                return None;
-            }
-            let node = read::<Option<UiNode>>(json!({
-                "op": "inspect_point",
-                "point": point,
-                "app": target_app,
-            }))
-            .ok()
-            .flatten()?;
-            Some(sanitized_inspect_summary(node))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,6 +639,37 @@ mod tests {
             actions: vec!["AXValue".into()],
             children_count: 0,
         }
+    }
+
+    #[test]
+    fn a_secure_field_is_never_filled_through_the_clipboard() {
+        let node = |secure| UiNode {
+            ref_id: "@e1".into(),
+            role: UiRole::TextField,
+            name: "Field".into(),
+            value: None,
+            bounds: Rect::new(0, 0, 10, 10),
+            enabled: true,
+            focused: false,
+            secure,
+            actions: Vec::new(),
+            children_count: 0,
+        };
+        let paste = ActionCommand::PasteRef {
+            target_ref: "@e1".into(),
+            text: "s3cret".into(),
+        };
+        assert_eq!(
+            keystrokes_for_secure_fields(&paste, Some(&node(true))).as_ref(),
+            &ActionCommand::TypeRef {
+                target_ref: "@e1".into(),
+                text: "s3cret".into(),
+            }
+        );
+        assert_eq!(
+            keystrokes_for_secure_fields(&paste, Some(&node(false))).as_ref(),
+            &paste
+        );
     }
 
     #[test]
@@ -1189,6 +904,74 @@ mod tests {
             Point { x: -500, y: 400 },
             None
         ));
+    }
+
+    #[test]
+    fn starfall_windows_block_only_when_another_processes_bar_would_swallow_the_click() {
+        let window = |pid, owner: &str, bounds, layer, is_own| WindowInfo {
+            pid,
+            owner_name: owner.into(),
+            title: String::new(),
+            bounds,
+            layer,
+            is_target: false,
+            is_own,
+        };
+        let displays = vec![DisplayInfo {
+            id: 0,
+            width_px: 1920,
+            height_px: 1080,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        }];
+        let bar = Rect::new(400, 900, 600, 80);
+        let under_bar = Point { x: 500, y: 940 };
+        let clear = Point { x: 500, y: 400 };
+        let app = window(42, "Notes", Rect::new(0, 0, 1920, 1080), 0, false);
+
+        for stack in [
+            vec![window(7, "Starfall", bar, 25, true), app.clone()],
+            vec![window(8, "starfall-overlay", bar, 101, false), app.clone()],
+        ] {
+            assert_eq!(blocked(&stack, 42, under_bar), None);
+            assert_eq!(blocked_desktop_wide(&displays, &stack, under_bar), None);
+        }
+
+        for owner in ["Starfall", "starfall-hud"] {
+            let stack = vec![window(9, owner, bar, 25, false), app.clone()];
+            assert_eq!(blocked(&stack, 42, clear), None);
+            assert_eq!(blocked_desktop_wide(&displays, &stack, clear), None);
+            for refusal in [
+                blocked(&stack, 42, under_bar),
+                blocked_desktop_wide(&displays, &stack, under_bar),
+            ] {
+                let error = refusal.and_then(|o| o.error).unwrap();
+                assert!(
+                    error.contains("Starfall HUD bar") && error.contains(owner),
+                    "{error}"
+                );
+            }
+            assert_eq!(blocked(&stack, 9, under_bar), None);
+        }
+
+        for vault in ["1Password", "Bitwarden", "Keychain Access"] {
+            let stack = vec![
+                window(7, "Starfall", bar, 25, true),
+                window(99, vault, Rect::new(300, 800, 900, 280), 0, false),
+                app.clone(),
+            ];
+            for refusal in [
+                blocked(&stack, 42, under_bar),
+                blocked_desktop_wide(&displays, &stack, under_bar),
+            ] {
+                let error = refusal.and_then(|o| o.error).unwrap();
+                assert!(error.contains(vault), "{error}");
+            }
+            assert!(inspect_point_excluded(&stack, under_bar, None));
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ use core_foundation::{
     array::CFArray,
     base::{CFType, CFTypeRef as Ref, TCFType},
     boolean::CFBoolean,
+    data::CFData,
     dictionary::CFDictionary,
     number::CFNumber,
     string::CFString,
@@ -16,7 +17,7 @@ use core_graphics::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::c_void,
+    ffi::{c_char, c_void},
     ptr::null,
     sync::{
         OnceLock,
@@ -105,6 +106,165 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     fn proc_pidpath(pid: i32, buffer: *mut c_void, size: u32) -> i32;
+}
+
+type Id = *mut c_void;
+
+#[link(name = "objc", kind = "dylib")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> Id;
+    fn sel_registerName(name: *const c_char) -> Id;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> Id;
+    fn objc_autoreleasePoolPop(pool: Id);
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
+macro_rules! msg {
+    ($returns:ty, $receiver:expr, $selector:literal $(, $arg:expr => $kind:ty)*) => {{
+        let send: unsafe extern "C" fn(Id, Id $(, $kind)*) -> $returns =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send($receiver, sel_registerName($selector.as_ptr()) $(, $arg)*)
+    }};
+}
+
+struct AutoreleasePool(Id);
+
+impl AutoreleasePool {
+    fn new() -> Self {
+        Self(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        unsafe { objc_autoreleasePoolPop(self.0) }
+    }
+}
+
+const PASTE_SETTLE: Duration = Duration::from_millis(500);
+const TEXT_TYPE: &str = "public.utf8-plain-text";
+const PRIVACY_MARKERS: [&str; 2] = [
+    "org.nspasteboard.TransientType",
+    "org.nspasteboard.ConcealedType",
+];
+
+type ClipboardItem = Vec<(String, Vec<u8>)>;
+
+trait Clipboard {
+    fn change_count(&self) -> isize;
+    fn items(&self) -> Vec<ClipboardItem>;
+    fn clear(&self);
+    fn write(&self, items: &[ClipboardItem]) -> Result<()>;
+}
+
+fn paste_via(
+    clipboard: &impl Clipboard,
+    text: &str,
+    post: impl FnOnce() -> Result<()>,
+    settle: impl FnOnce(),
+) -> Result<()> {
+    let saved = clipboard.items();
+    let mut own = vec![(TEXT_TYPE.to_owned(), text.as_bytes().to_vec())];
+    own.extend(PRIVACY_MARKERS.map(|marker| (marker.to_owned(), Vec::new())));
+    clipboard.clear();
+    let written = clipboard.write(&[own]);
+    let ours = clipboard.change_count();
+    let sent = written.and_then(|()| post()).map(|()| settle());
+    if clipboard.change_count() == ours {
+        clipboard.clear();
+        clipboard.write(&saved)?;
+    }
+    sent
+}
+
+struct Pasteboard(Id);
+
+impl Pasteboard {
+    fn general() -> Result<Self> {
+        let board = unsafe {
+            msg!(Id, objc_getClass(c"NSPasteboard".as_ptr()), c"generalPasteboard")
+        };
+        ensure!(!board.is_null(), "clipboard is unavailable");
+        Ok(Self(board))
+    }
+
+    unsafe fn elements(array: Id) -> impl Iterator<Item = Id> {
+        let count = if array.is_null() {
+            0
+        } else {
+            unsafe { msg!(usize, array, c"count") }
+        };
+        (0..count).map(move |i| unsafe { msg!(Id, array, c"objectAtIndex:", i => usize) })
+    }
+}
+
+impl Clipboard for Pasteboard {
+    fn change_count(&self) -> isize {
+        unsafe { msg!(isize, self.0, c"changeCount") }
+    }
+
+    fn items(&self) -> Vec<ClipboardItem> {
+        let _pool = AutoreleasePool::new();
+        unsafe {
+            Self::elements(msg!(Id, self.0, c"pasteboardItems"))
+                .map(|item| {
+                    Self::elements(msg!(Id, item, c"types"))
+                        .filter_map(|kind| {
+                            let data = msg!(Id, item, c"dataForType:", kind => Id);
+                            (!data.is_null()).then(|| {
+                                let name = CFString::wrap_under_get_rule(kind.cast());
+                                let data = CFData::wrap_under_get_rule(data.cast());
+                                (name.to_string(), data.bytes().to_vec())
+                            })
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+    }
+
+    fn clear(&self) {
+        let _pool = AutoreleasePool::new();
+        unsafe {
+            msg!(isize, self.0, c"clearContents");
+        }
+    }
+
+    fn write(&self, items: &[ClipboardItem]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let _pool = AutoreleasePool::new();
+        let mut owned_items = Vec::new();
+        for entry in items {
+            let item = unsafe { msg!(Id, objc_getClass(c"NSPasteboardItem".as_ptr()), c"new") };
+            let item = unsafe { owned(item.cast_const().cast()) }.context("clipboard item")?;
+            for (kind, bytes) in entry {
+                let kind = CFString::new(kind);
+                let data = CFData::from_buffer(bytes);
+                let stored = unsafe {
+                    msg!(
+                        bool,
+                        item.as_CFTypeRef().cast_mut(),
+                        c"setData:forType:",
+                        data.as_CFTypeRef().cast_mut() => Id,
+                        kind.as_CFTypeRef().cast_mut() => Id
+                    )
+                };
+                ensure!(stored, "clipboard rejected an item type");
+            }
+            owned_items.push(item);
+        }
+        let array = CFArray::from_CFTypes(&owned_items);
+        let written = unsafe {
+            msg!(bool, self.0, c"writeObjects:", array.as_CFTypeRef().cast_mut() => Id)
+        };
+        ensure!(written, "clipboard write failed");
+        Ok(())
+    }
 }
 
 unsafe fn owned(raw: Ref) -> Option<CFType> {
@@ -792,7 +952,7 @@ impl Element {
             FocusRef { .. } => {
                 set("AXFocused", CFBoolean::true_value().as_CFTypeRef()).then_some("AXFocus")
             }
-            TypeRef { text, .. } => {
+            TypeRef { text, .. } | PasteRef { text, .. } => {
                 let _ = set("AXFocused", CFBoolean::true_value().as_CFTypeRef());
                 let before = self.value_text("AXValue");
                 if before.as_deref().is_some_and(|s| !s.is_empty())
@@ -1098,6 +1258,21 @@ fn masks(ids: &[String]) -> Result<Vec<Rect>> {
     Ok(masks)
 }
 
+fn reveals_foreign_title(windows: &[WindowInfo]) -> bool {
+    windows.iter().any(|w| {
+        !w.is_own
+            && w.layer == 0
+            && w.bounds.area() > 0
+            && !w.title.is_empty()
+            && !["Dock", "Window Server"].contains(&w.owner_name.as_str())
+    })
+}
+
+fn screen_recording_granted() -> bool {
+    core_graphics::access::ScreenCaptureAccess.preflight()
+        || window_stack(Some("")).is_ok_and(|windows| reveals_foreign_title(&windows))
+}
+
 #[derive(Default)]
 pub struct MacOsBackend {
     seq: AtomicU64,
@@ -1123,7 +1298,7 @@ impl OsBackend for MacOsBackend {
         } else {
             unsafe { AXIsProcessTrusted() }
         };
-        let screen_recording = core_graphics::access::ScreenCaptureAccess.preflight();
+        let screen_recording = screen_recording_granted();
         let input_monitoring = unsafe { CGPreflightListenEventAccess() };
         PermissionState {
             accessibility,
@@ -1231,7 +1406,7 @@ impl OsBackend for MacOsBackend {
     }
     fn capture_screen(&self, id: Option<u32>, ids: &[String]) -> Result<RawFrame> {
         ensure!(
-            core_graphics::access::ScreenCaptureAccess.preflight(),
+            screen_recording_granted(),
             "screen recording permission required"
         );
         let (i, d) = self
@@ -1259,6 +1434,8 @@ impl OsBackend for MacOsBackend {
         if let Some(out) = ExecOutcome::local(cmd, mode, node) {
             return Ok(out);
         }
+        let cmd = keystrokes_for_secure_fields(cmd, node);
+        let cmd = cmd.as_ref();
         match cmd {
             ActionCommand::OpenApp { app: target_name } => return Ok(open_app_macos(target_name)),
             ActionCommand::FocusApp { app: target_name } => return focus_app_macos(target_name),
@@ -1341,6 +1518,16 @@ impl OsBackend for MacOsBackend {
                 }
                 live_element = Some(element);
             }
+            if mode == InputMode::Background
+                && matches!(
+                    cmd,
+                    ActionCommand::Paste { .. } | ActionCommand::PasteRef { .. }
+                )
+            {
+                return Ok(ExecOutcome::refused(
+                    "background mode never touches the clipboard; use paste @eN on an editable field or drive mode",
+                ));
+            }
             if matches!(cmd, ActionCommand::HoldMouse { .. }) {
                 path.push(if mode == InputMode::Background {
                     let fallback_center = self
@@ -1391,7 +1578,11 @@ impl OsBackend for MacOsBackend {
                             return Ok(out);
                         }
                     }
-                    if (path.is_empty() || matches!(cmd, ActionCommand::TypeRef { .. }))
+                    if (path.is_empty()
+                        || matches!(
+                            cmd,
+                            ActionCommand::TypeRef { .. } | ActionCommand::PasteRef { .. }
+                        ))
                         && focused_pid() != Some(pid)
                     {
                         return Ok(ExecOutcome::refused("keyboard target is not frontmost"));
@@ -1764,6 +1955,22 @@ impl Inputs {
             Click { button, count, .. } | ClickRef { button, count, .. } => click(*button, *count)?,
             DoubleClick { .. } => click(MouseButton::Left, 2)?,
             FocusRef { .. } => click(MouseButton::Left, 1)?,
+            Paste { text } | PasteRef { text, .. } => {
+                ensure!(!r.background, "paste needs drive mode");
+                if matches!(cmd, PasteRef { .. }) {
+                    click(MouseButton::Left, 1)?;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let chord = Press {
+                    keys: vec!["cmd".into(), "v".into()],
+                };
+                paste_via(
+                    &Pasteboard::general()?,
+                    text,
+                    || self.dispatch(&chord, r, None),
+                    || std::thread::sleep(PASTE_SETTLE),
+                )?;
+            }
             Type { text } | TypeRef { text, .. } => {
                 if matches!(cmd, TypeRef { .. }) {
                     click(MouseButton::Left, 1)?;
@@ -1865,7 +2072,7 @@ impl Inputs {
                     r.post(&mouse(p, MouseButton::Left, Motion::Move, 0)?, flags);
                 }
                 let event =
-                    unsafe { owned(CGEventCreateScrollWheelEvent2(null(), 0, 2, *dy, *dx, 0)) }
+                    unsafe { owned(CGEventCreateScrollWheelEvent2(null(), 0, 2, *dy, dx.saturating_neg(), 0)) }
                         .context("cannot create scroll event")?;
                 unsafe {
                     CGEventSetLocation(event.as_CFTypeRef(), CGPoint::new(p.x.into(), p.y.into()))
@@ -1949,6 +2156,175 @@ impl Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[derive(Default)]
+    struct FakeClipboard {
+        count: std::cell::Cell<isize>,
+        items: std::cell::RefCell<Vec<ClipboardItem>>,
+        reject_text: bool,
+    }
+
+    impl FakeClipboard {
+        fn holding(items: Vec<ClipboardItem>) -> Self {
+            Self {
+                items: items.into(),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Clipboard for FakeClipboard {
+        fn change_count(&self) -> isize {
+            self.count.get()
+        }
+        fn items(&self) -> Vec<ClipboardItem> {
+            self.items.borrow().clone()
+        }
+        fn clear(&self) {
+            self.count.set(self.count.get() + 1);
+            self.items.borrow_mut().clear();
+        }
+        fn write(&self, items: &[ClipboardItem]) -> Result<()> {
+            let ours = items.iter().flatten().any(|(kind, _)| kind == PRIVACY_MARKERS[0]);
+            ensure!(!(self.reject_text && ours), "rejected");
+            self.items.borrow_mut().extend_from_slice(items);
+            Ok(())
+        }
+    }
+
+    fn user_items() -> Vec<ClipboardItem> {
+        vec![
+            vec![
+                (TEXT_TYPE.into(), b"kept".to_vec()),
+                ("public.html".into(), b"<b>kept</b>".to_vec()),
+            ],
+            vec![("public.png".into(), vec![1, 2, 3])],
+        ]
+    }
+
+    #[test]
+    fn paste_offers_private_text_then_restores_every_saved_item() -> Result<()> {
+        let clipboard = FakeClipboard::holding(user_items());
+        let mut offered = Vec::new();
+        let mut settled = false;
+        paste_via(
+            &clipboard,
+            "붙여넣기 🚀",
+            || {
+                offered = clipboard.items();
+                Ok(())
+            },
+            || settled = true,
+        )?;
+        assert!(settled);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(
+            offered[0][0],
+            (TEXT_TYPE.to_owned(), "붙여넣기 🚀".as_bytes().to_vec())
+        );
+        for marker in PRIVACY_MARKERS {
+            assert!(offered[0].iter().any(|(kind, _)| kind == marker), "{marker}");
+        }
+        assert_eq!(clipboard.items(), user_items());
+        Ok(())
+    }
+
+    #[test]
+    fn paste_never_overwrites_something_copied_in_between() -> Result<()> {
+        let clipboard = FakeClipboard::holding(user_items());
+        let newer = vec![vec![(TEXT_TYPE.to_owned(), b"newer".to_vec())]];
+        paste_via(
+            &clipboard,
+            "ours",
+            || Ok(()),
+            || {
+                clipboard.clear();
+                let _ = clipboard.write(&newer);
+            },
+        )?;
+        assert_eq!(clipboard.items(), newer);
+        Ok(())
+    }
+
+    #[test]
+    fn paste_restores_the_clipboard_when_it_fails() {
+        let clipboard = FakeClipboard::holding(user_items());
+        let mut settled = false;
+        let failed = paste_via(
+            &clipboard,
+            "ours",
+            || bail!("no key event"),
+            || settled = true,
+        );
+        assert!(failed.is_err() && !settled);
+        assert_eq!(clipboard.items(), user_items());
+
+        let rejecting = FakeClipboard {
+            reject_text: true,
+            ..FakeClipboard::holding(user_items())
+        };
+        let mut posted = false;
+        let failed = paste_via(
+            &rejecting,
+            "ours",
+            || {
+                posted = true;
+                Ok(())
+            },
+            || {},
+        );
+        assert!(failed.is_err() && !posted);
+        assert_eq!(rejecting.items(), user_items());
+    }
+
+    #[test]
+    fn private_pasteboard_round_trips_items_and_types() -> Result<()> {
+        let board = unsafe {
+            msg!(Id, objc_getClass(c"NSPasteboard".as_ptr()), c"pasteboardWithUniqueName")
+        };
+        if board.is_null() {
+            return Ok(());
+        }
+        let board = Pasteboard(board);
+        board.clear();
+        board.write(&user_items())?;
+        let before = board.change_count();
+        let saved = board.items();
+        for (saved, wanted) in saved.iter().zip(user_items()) {
+            for entry in wanted {
+                assert!(saved.contains(&entry), "{}", entry.0);
+            }
+        }
+        assert_eq!(saved.len(), 2);
+        paste_via(&board, "temporary", || Ok(()), || {})?;
+        assert!(board.change_count() > before);
+        assert_eq!(board.items(), saved);
+        unsafe {
+            msg!((), board.0, c"releaseGlobally");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_normal_foreign_window_title_proves_screen_recording() {
+        let window = |owner: &str, title: &str, layer, is_own| WindowInfo {
+            pid: 9,
+            owner_name: owner.into(),
+            title: title.into(),
+            bounds: Rect::new(0, 0, 100, 100),
+            layer,
+            is_target: false,
+            is_own,
+        };
+        assert!(reveals_foreign_title(&[window("Notes", "Draft", 0, false)]));
+        assert!(!reveals_foreign_title(&[
+            window("Notes", "", 0, false),
+            window("Starfall", "Starfall", 0, true),
+            window("Dock", "Dock", 0, false),
+            window("Window Server", "Menubar", 24, false),
+            window("Control Center", "Clock", 25, false),
+        ]));
+    }
+
     #[test]
     fn read_only_desktop_probe() -> Result<()> {
         let os = MacOsBackend::default();

@@ -83,9 +83,15 @@ fn parse_query(query: &str) -> (Option<Ordinal>, Vec<String>, Vec<RoleHint>, Vec
         i += 1;
     }
     let (mut hints, mut content) = (Vec::new(), Vec::new());
+    let has_specific_widget_hint = non_ord
+        .iter()
+        .filter_map(|tok| role_hint(tok))
+        .any(|h| h != RoleHint::Search);
     for tok in &non_ord {
         if let Some(h) = role_hint(tok) {
-            if !hints.contains(&h) {
+            if h == RoleHint::Search && has_specific_widget_hint {
+                content.push(tok.clone());
+            } else if !hints.contains(&h) {
                 hints.push(h);
             }
         } else {
@@ -223,9 +229,9 @@ pub fn resolve_ax_target(
                 0.0
             } else {
                 let role_adj = if matched_hints > 0 {
-                    0.06 + 0.02 * (matched_hints - 1).min(2) as f32
+                    0.12 + 0.02 * (matched_hints - 1).min(2) as f32
                 } else if !hints.is_empty() {
-                    -0.08
+                    -0.18
                 } else {
                     0.0
                 };
@@ -487,5 +493,21 @@ mod tests {
         };
         assert_eq!(grp.ref_id, "@e5");
         assert_eq!(score, 1.0);
+    }
+
+    #[test]
+    fn search_button_and_search_field_disambiguate() {
+        let dual = snap(vec![
+            node("@e1", UiRole::SearchField, "Search", 120, 110),
+            node("@e2", UiRole::Button, "Search", 640, 110),
+        ]);
+        assert!(matches!(
+            resolve_ax_target("Search button", &dual, false),
+            TargetResolution::Matched { node, .. } if node.ref_id == "@e2"
+        ));
+        assert!(matches!(
+            resolve_ax_target("Search field", &dual, false),
+            TargetResolution::Matched { node, .. } if node.ref_id == "@e1"
+        ));
     }
 }

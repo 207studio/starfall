@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DEST="${STARFALL_APP_DEST:-/Applications/Starfall.app}"
 BIN_DIR="${STARFALL_BIN_DIR:-$HOME/.local/bin}"
-VERSION="${STARFALL_VERSION:-0.3.1}"
+VERSION="${STARFALL_VERSION:-0.4.0}"
+SIGN_IDENTITY="${STARFALL_CODESIGN_IDENTITY:--}"
 
 for bin in starfall-hud starfall-overlay starfall; do
   if [ ! -x "$BIN_DIR/$bin" ]; then
@@ -63,7 +64,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP"
 
 rm -rf "$APP_DEST"
 mv "$APP" "$APP_DEST"

@@ -591,10 +591,15 @@ impl Element {
                 let before = self.value_text("AXValue");
                 if before.as_deref().is_some_and(|s| !s.is_empty())
                     && self.is_settable("AXSelectedText")
-                    && set("AXSelectedText", CFString::new(text).as_CFTypeRef())
-                    && self.value_text("AXValue") != before
                 {
-                    return Some("AXValue");
+                    let selected = self.value_text("AXSelectedText");
+                    if set("AXSelectedText", CFString::new(text).as_CFTypeRef())
+                        && (self.value_text("AXValue") != before
+                            || selected.as_deref() == Some(text.as_str())
+                            || (text.is_empty() && selected.as_deref().unwrap_or("").is_empty()))
+                    {
+                        return Some("AXValue");
+                    }
                 }
                 set("AXValue", CFString::new(text).as_CFTypeRef()).then_some("AXValue")
             }

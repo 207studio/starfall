@@ -284,6 +284,13 @@ fn risky_label(label: &str) -> bool {
         "submit",
         "publish",
         "terminate",
+        "삭제",
+        "결제",
+        "송금",
+        "이체",
+        "구매",
+        "전송",
+        "게시",
     ]
     .iter()
     .any(|word| name.contains(word))
@@ -743,6 +750,35 @@ mod tests {
                 )
                 .action,
             Deny
+        );
+        for ko in ["영구 삭제", "결제하기", "송금", "이체", "구매", "전송", "게시"] {
+            assert_eq!(
+                SafetyGate
+                    .assess(
+                        &ClickTarget {
+                            target: ko.into(),
+                            button: Default::default(),
+                            count: 1,
+                        },
+                        None
+                    )
+                    .action,
+                Confirm,
+                "{ko}"
+            );
+        }
+        assert_eq!(
+            SafetyGate
+                .assess(
+                    &ClickTarget {
+                        target: "지우기".into(),
+                        button: Default::default(),
+                        count: 1,
+                    },
+                    None
+                )
+                .action,
+            Allow
         );
     }
 }

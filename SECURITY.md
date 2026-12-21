@@ -18,12 +18,17 @@ Before dispatching any command—whether planned by an LLM, replayed from `Skill
 - Before encoding any screenshot or dirty tile, `mask_secure_fields` overwrites the exact scaled bounding boxes of every secure node in the raw BGRA buffer with opaque zero bytes (`0x00`).
 - Visual `@mN` coordinate clicks additionally run `inspect_point` on the live backend and fail closed (`SafetyDenied`) if a secure control sits underneath the point.
 
+### Paste & Human Handoff
+- `paste` text is redacted from audit receipts, events and CLI output. A secure target is typed as keystrokes instead of going through the clipboard shortcut, and the previous clipboard is restored. While a paste is in flight, other apps can read the clipboard, as with any copy and paste.
+- Logins stay with you: the planner is told to call `ask_user` for passwords, one-time codes, passkeys, OAuth consent and CAPTCHAs, and never to solve or bypass them. This is an instruction to the model; `SafetyGate` is the enforced boundary.
+
 ### Input Hygiene & Killswitch (`sf-safety`)
 - **`HeldGuard`**: Tracks every held modifier key and mouse button and releases them in reverse order (mouse before modifiers) automatically on `Drop`, including during task cancellation or panic unwinding.
 - **`KillSwitch` (`Esc×2`)**: Double-tap Escape within the inclusive window immediately interrupts running LLM sessions, cancels pending confirmations, releases held inputs, and hides the overlay HUD.
 
 ### Overlay Isolation (`sf-overlay`)
-- The macOS HUD runs as a separate unprivileged accessory process (`NSWindowSharingNone`, `ignoresMouseEvents = YES`) with non-blocking NDJSON stdin—so Starfall's own UI can never steal keyboard focus, intercept clicks, or leak into captured screenshots.
+- The macOS HUD runs as a separate unprivileged accessory process (`NSWindowSharingNone`, `ignoresMouseEvents = YES`) with non-blocking NDJSON stdin—so the overlay never takes keyboard focus, intercepts clicks, or appears in captured screenshots.
+- The HUD bar does take keyboard focus while you type in it, and hands it back to the app behind it when a run starts or resumes. During a run it is excluded from capture on macOS and Windows, moves away from the click point and lets clicks through. Linux has no capture exclusion, so the bar can appear in screenshots there.
 
 ### Secret Hygiene & Persistence (`sf-runtime`, `sf-engine`)
 - `MemoStore` (`memo.json`) and `SkillCache` (`skills.json`) write atomically via temp-file + rename and reject entries containing password/secret hints or common credential prefixes (`sk-ant-`, `sk-proj-`, `ghp_`, `github_pat_`, `Bearer `, `password=`, `api_key=`).
@@ -38,6 +43,7 @@ Before dispatching any command—whether planned by an LLM, replayed from `Skill
 ## 2. Known Platform Caveats (Honest)
 
 - **Local shell execution**: Inline `shell` commands run with the invoking user's OS privileges filtered by `SafetyGate`'s static denylist—not an OS kernel sandbox. Pass `--no-shell` if you want strict GUI-only execution without shell access, or pair Starfall with a sandboxed harness such as [Aether](https://github.com/207studio-founder/aether) (`--sandbox strict`).
+- **Wayland**: Compositors do not reveal window positions. If a password manager or an excluded app is open, Starfall blacks out the whole captured display, and an open password manager also blocks coordinate clicks.
 - **Accessibility / Screen Recording permissions**: Desktop control inherently requires OS accessibility permissions granted explicitly by the host user. Starfall never attempts to bypass OS permission dialogs or system protections.
 
 ---

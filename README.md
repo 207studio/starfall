@@ -12,7 +12,7 @@
 [![Release](https://img.shields.io/github/v/release/207studio/starfall?style=flat-square&color=e9c46a&labelColor=12213a&label=release)](https://github.com/207studio/starfall/releases/latest)
 ![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange?style=flat-square)
 ![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-236%20Pass-10b981?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-346%20Pass-10b981?style=flat-square)
 ![Cold Run](https://img.shields.io/badge/Cold%203.39s%20%7C%200--LLM%200.84s-e9c46a?style=flat-square&labelColor=12213a)
 ![SoM JPEG](https://img.shields.io/badge/SoM%202.5K%20JPEG-8.54%20ms-38bdf8?style=flat-square)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-3b82f6?style=flat-square)](./LICENSE)
@@ -57,6 +57,7 @@ Most desktop agents stream heavy full-screen screenshots on every turn (slow, br
 | **Repeat workflows** | Re-plans every run | Re-plans every run | **0-LLM `SkillCache` replay (`0.84 s`)** with auto `@eN`/`@mN` → semantic promotion & post-verify |
 | **Agent working memory** | Ephemeral prompt only | Fading floating bubbles | **Persistent Agent Memo panel** (`memo.json`, pinned across turns & runs, secret-filtered) |
 | **Visual screen annotation** | None | None | **Layout A 320px auto-dodging corner annotation** (click=point, drag=region, numbered marks → live steer) |
+| **Logins, 2FA & CAPTCHAs** | Fails or guesses | Fails or guesses | **`ask_user` handoff**: pauses, you sign in, one click resumes with a fresh look at the screen |
 | **Execution presence** | Invisible or steals focus | Overlay bubble | **Detached Gold Border + Living Eye-Tracking Bot Cursor** (`487 KB`, `NSWindowSharingNone`) |
 | **GUI + CLI + IDE bridging** | GUI only | GUI only | **Unified out-of-the-box** (no mode toggle: AX/mouse/keyboard + `SafetyGate`-checked `shell` + Memo) |
 | **Dynamic web safety gate** | None or full-hash flake | None | **Target-preserving TOCTOU rebind** (blocks target swaps/PID hijack, tolerates live badges/popups) |
@@ -166,7 +167,13 @@ starfall mcp
 starfall serve --bind 127.0.0.1:4210
 ```
 
-> **macOS first run:** Grant Accessibility and Screen Recording permissions to your terminal (or host app) when prompted. Run `starfall doctor` to confirm `accessibility=true screen_recording=true tier0_ax_ready=true`.
+### First Launch
+
+`starfall hud` (or `Starfall.app`) opens a setup card the first time. On macOS, press **설정 열기** and drag the Starfall icon from the card into the System Settings list; the badges turn to `✓ 허용됨` by themselves. On Windows and Linux the card shows what is ready and how to install what is missing. Reopen it any time with `starfall-hud --onboarding`.
+
+When a task reaches a login, 2FA prompt or CAPTCHA, Starfall stops and asks. Finish that step yourself, then press **완료 · 계속하기** in the HUD or Enter in the CLI.
+
+> **CLI only on macOS:** Grant Accessibility and Screen Recording permissions to your terminal (or host app) when prompted. Run `starfall doctor` to confirm `accessibility=true screen_recording=true tier0_ax_ready=true`.
 
 ---
 
@@ -198,10 +205,14 @@ starfall serve --bind 127.0.0.1:4210
 | Capability | macOS (`aarch64` / `x86_64`) | Linux (`x86_64` / `aarch64`) | Windows (`x86_64`) |
 | :--- | :--- | :--- | :--- |
 | **3-OS GitHub Actions CI & Prebuilt Releases** | `macos-latest` | `ubuntu-latest` | `windows-latest` |
-| **Native Accessibility Tree** | Full AXUIElement + Chromium Web DOM unlock (`AXEnhancedUserInterface`) | Desktop launcher / probe bridge (native AT-SPI2 stream planned in Phase 2) | Desktop launcher / probe bridge (native UIA stream planned in Phase 2) |
-| **Input Dispatch & Unicode/IME** | `AXPress` / `AXValue` / `CGEventPost` + 16-UTF16 chunked Hangul/Emoji typing | `xdotool` / X11 bridge | Win32 `SendInput` / PowerShell bridge |
+| **Native Accessibility Tree** | Full AXUIElement + Chromium Web DOM unlock (`AXEnhancedUserInterface`) | AT-SPI2 through an embedded `python3` bridge (needs PyGObject; `python-xlib` on X11) | Native UI Automation |
+| **Input Dispatch & Unicode/IME** | `AXPress` / `AXValue` / `CGEventPost` + 16-UTF16 chunked Hangul/Emoji typing | X11: `xdotool` · Wayland: `wtype` / `ydotool` | Native Win32 `SendInput` |
+| **`paste` with Clipboard Restore** | `NSPasteboard` | `xclip` / `xsel` · `wl-clipboard` | Native Win32 clipboard |
+| **First-Run Setup Card** | Drag-and-drop permissions | Readiness checks + install hints | Readiness checks |
+| **HUD Hidden from Screen Capture During Runs** | Yes | No | Yes |
+| **Tested for v0.4.0 On** | Live desktop | X11 (Xvfb + openbox) and headless `sway` in containers; `ydotool`, GNOME and KDE untested | Compiles and lints only; not yet run on a Windows desktop |
 | **Detached Border & Eye-Tracking Bot Cursor (`sf-overlay`)** | Native CoreAnimation (`NSWindowSharingNone`, 120Hz glide, 30Hz gaze) | Clean no-op stub (3-OS Slint overlay planned) | Clean no-op stub (3-OS Slint overlay planned) |
-| **Transparent Conversation Bar, Speech Bubbles & Full-Screen Annotation (`sf-hud`)** | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) |
+| **Transparent Conversation Bar, Speech Bubbles & Full-Screen Annotation (`sf-hud`)** | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) | Same, with software rendering when OpenGL is unusable; transparency needs a compositor | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) |
 | **SafetyGate, SkillCache, MemoStore, MCP & HTTP/WS** | Full | Full | Full |
 
 ---
@@ -212,6 +223,7 @@ starfall serve --bind 127.0.0.1:4210
 - **Secure-field zero-pixel masking**: Password and secure AX nodes are stripped from observations/events and zeroed out in BGRA frame buffers before any JPEG leaves the host.
 - **Bilingual EN/KO `SafetyGate` + TOCTOU Guard**: Irreversible actions (send, post, purchase, delete, transfer, submit, `전송`, `게시`, `결제`, `삭제`, `이체`) pause for explicit user approval via `ConfirmBroker`, then verify PID + target element identity before dispatch (blocking target swaps while tolerating unrelated live-DOM badges).
 - **Deterministic emergency stop**: Double-tap `Esc` (`KillSwitch`) interrupts active LLM streams (`<600 ms`), releases every held key/mouse button via `HeldGuard` even on unwind, and hides the overlay immediately on `Run::drop`.
+- **Logins stay with you**: Passwords, one-time codes, passkeys, OAuth consent and CAPTCHAs go to `ask_user`. Pasted text is never written to receipts or events.
 - **Secret filtering**: `MemoStore` and `SkillCache` reject credentials/API keys/passwords, and engine stderr tails redact split bearer tokens.
 
 See **[SECURITY.md](./SECURITY.md)** for the complete threat model.

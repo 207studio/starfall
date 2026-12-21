@@ -4,12 +4,28 @@ All notable changes to **Starfall** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-22
+
+### Added
+- **First-Run Setup (`sf-hud`)**: A glass setup card opens on first launch and glides into the 560x56 bar when you finish or skip it. On macOS you drag a `Starfall.app` chip from the card into the System Settings list (`NSDraggingSession`, real file URL), and permission badges refresh every 1.2 s. Windows and Linux get a readiness card with checks and one-line install hints. The same card picks the AI engine. State is saved atomically to `~/.cache/starfall/onboarding.json`; reopen it from the bar or with `starfall-hud --onboarding`.
+- **`paste` (`sf-protocol`, `sf-engine`, `sf-os`)**: `paste`, `paste @eN` and `paste_at "Label"` borrow the clipboard, send the paste shortcut and restore the previous contents. Pasted text is redacted from receipts and events, and secure fields never receive it through the clipboard shortcut.
+- **`ask_user` Handoff (`sf-runtime`, `sf-hud`, `sf-cli`)**: For passwords, one-time codes, passkeys, OAuth consent and CAPTCHAs the run pauses in `NeedsHumanInput`. Continue from the HUD's "완료 · 계속하기" button or with Enter in the CLI; Starfall then observes the screen again before acting.
+- **Native Windows Backend (`sf-os`)**: UI Automation, `SendInput`, clipboard, capture and Per-Monitor V2 DPI through the `windows` crate, replacing the PowerShell bridge.
+- **X11 and Wayland Linux Backend (`sf-os`)**: AT-SPI2 trees, input, paste, capture and setup checks for both session types, with install hints for `apt`, `dnf`, `pacman` and `zypper` systems.
 
 ### Changed
+- **The HUD Stays Out of the Way (`sf-hud`, `sf-runtime`)**: During a run the bar is excluded from screen capture on macOS and Windows, moves off the point about to be clicked and lets clicks through, then returns.
+- **Any ADE, Any App (`sf-engine`)**: The planner prompt now covers supervising any ADE, IDE or CLI and operating any desktop or web app.
+- **Session Lock Confirmation (`sf-safety`)**: `Win/Super+L` asks for confirmation on Windows and Linux.
+- **Bundle Signing (`scripts/bundle-macos-app.sh`)**: `STARFALL_CODESIGN_IDENTITY` signs with a stable identity so macOS keeps permission grants across reinstalls. The default is still ad-hoc.
 - **Transparent Floating Conversation Bar (`sf-hud`, `sf-ui-theme`)**: Replaced the titled dock window and memo drawer with a frameless 560x56 glass capsule that floats above other apps. The `byeol` face and its numbered speech bubble expand agent replies, steps, and pinned memos into separate bubbles below the bar, with the live desktop visible between them.
 - **Full-Screen Pencil Annotation (`sf-hud`)**: The pencil button now covers the whole display, menu bar included, so points and regions can be placed anywhere at 1:1 display coordinates. Without screen recording permission it annotates over the live desktop instead of a frozen frame.
-- **HUD Renderer (`sf-hud`)**: Slint now renders with FemtoVG, because the software renderer discards window alpha on macOS. The software renderer remains the fallback.
+- **HUD Renderer (`sf-hud`)**: Slint now renders with FemtoVG, because the software renderer discards window alpha on macOS. On Linux without usable OpenGL it starts with the software renderer instead.
+
+### Fixed
+- **Horizontal Scroll (`sf-os`)**: Positive `DX` now scrolls right on macOS.
+- **Aether Turn Limit (`sf-engine`)**: `AetherBridge` recovers from `exceeded max_turns` instead of failing the run.
+- **Overlay Daemon (`sf-overlay`)**: The Windows/Linux daemon keeps reading its pipe and survives malformed input.
 
 ## [0.3.1] - 2026-12-22
 

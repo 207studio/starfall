@@ -46,6 +46,12 @@ Every crate boundary has a single responsibility:
 - **`sf-ui-theme` & `sf-hud`**: Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) floating conversation bar with live steering, expandable agent speech bubbles, pinned memos, and full-screen Constellation Layout A annotation across macOS, Linux, and Windows.
 - **`sf-cli`**: Unified CLI binary (`starfall`).
 
+### `sf-os` platform layout
+- **macOS** (`macos.rs`): AXUIElement, `CGEvent`, `NSPasteboard`.
+- **Windows** (`windows/`): UI Automation, `SendInput`, delayed-render clipboard, GDI capture and Per-Monitor V2 DPI through the `windows` crate.
+- **Linux** (`linux.rs`): session detection, input tools, clipboard, capture and setup checks in Rust; an embedded `python3` bridge reads AT-SPI2, windows and monitors.
+- **Shared** (`desktop.rs`): Windows and Linux use one implementation for stale-reference, occlusion and secure-field checks.
+
 ---
 
 ## 2. Three-Tier Perception Ladder (`sf-perception` + `sf-os`)
@@ -80,6 +86,13 @@ Inside `StarfallBrain::execute`, actions stream out of `EngineSession::plan_stre
 - **Bounded `<600 ms` turn cancellation**:
   - Breaking a turn mid-stream immediately sends cancel/interrupt (`turn/interrupt`, `session/cancel`, or HTTP abort) and reaps unresponsive child processes cleanly.
 
+- **Borrowed clipboard (`paste`)**:
+  - Saves the clipboard, sets the text, sends the platform paste shortcut and restores the old contents. A secure target falls back to keystrokes.
+- **Human handoff (`ask_user`)**:
+  - `HumanInputBroker` parks the run in `RunState::NeedsHumanInput` and emits `SessionEvent::HumanInputRequired`. Resuming discards old references and observes the screen again. Callers with no answer channel (MCP, `starfall act`) stop with an error instead of waiting.
+- **Dispatch shield**:
+  - Before a pointer action, `DispatchShield` gives the HUD the target points. The bar collapses its bubbles, moves clear, lets clicks through and confirms before the action is sent.
+
 ---
 
 ## 4. Zero-LLM `SkillCache` & Persistent `MemoStore`
@@ -102,6 +115,7 @@ Inside `StarfallBrain::execute`, actions stream out of `EngineSession::plan_stre
   - Renders a breathing Constellation Gold (`#E9C46A`) perimeter border, target window outline, action highlight box, top status pill, and a sculpted **living Starfall Bot Cursor** with smooth 120Hz glide, click ripples, and 30Hz eye-tracking toward either the owner's live mouse cursor (`[NSEvent mouseLocation]`) or the HUD chat composer (`gaze: Option<Point>`).
   - Timers invalidate immediately on `Hide`/`Quit` for 0% idle CPU, and `Run::drop` guarantees cleanup even on cancel or panic.
 - **`starfall-hud`**: Built on pure-Rust **Slint 1.19** (`backend-winit`, `renderer-femtovg`) with zero native C++ toolchain dependencies across macOS, Linux, and Windows:
+  - **First-Run Setup**: A card window that polls permissions every 1.2 s, starts a native drag of `Starfall.app` on macOS, and glides into the bar. `--preview-onboarding` and `--preview-handoff` render sample data without starting an agent.
   - **Floating Chat + Live Steering**: Submit tasks when idle; type into the same composer mid-run to steer without restarting.
   - **Transparent Glass Capsule**: A frameless, always-on-top 560x56 bar whose empty regions show the live desktop; on macOS the desktop is blurred only behind painted capsules.
   - **Expandable Speech Bubbles**: The `byeol` face and message count toggle separate bubbles for replies, steps, and pinned memos; pins sync with `MemoStore`, and `SafetyGate` confirmations appear as their own card.

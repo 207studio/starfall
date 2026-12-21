@@ -8,7 +8,7 @@ Thank you for helping make **Starfall** faster, safer, and rock-solid across mac
 
 - **Rust** stable toolchain (2024 edition, with `clippy` component)
 - **macOS** (for native AX / CoreAnimation `sf-overlay` development): Xcode Command Line Tools (`clang`)
-- **Linux / Windows**: Standard Rust toolchain (`sf-hud` uses pure-Rust Slint `renderer-software` with zero C++ Skia requirement)
+- **Linux / Windows**: Standard Rust toolchain (`sf-hud` uses Slint `renderer-femtovg`, with `renderer-software` as the fallback and no C++ Skia)
 - **Optional (fast multi-worktree builds)**: [Houston (`hstn`)](https://github.com/207studio-oss/houston)
 
 ---

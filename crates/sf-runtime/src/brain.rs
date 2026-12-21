@@ -25,9 +25,9 @@ use sf_perception::{
 };
 use sf_protocol::{
     ActionCommand, ActionTelemetry, AssessmentTier, AssessmentVerdict, DoctorReport,
-    EngineTransport, InputMode, PerceptionPacket, PerceptionTier, Rect, RolePlan, RunCheckpoint,
-    RunState, SafetyAction, SafetyVerdict, SessionEvent, StepProfile, StopReason, TaskRunRequest,
-    TaskRunStatus, UiDelta, UiNode, UiTreeSnapshot, WindowSummary, new_id,
+    EngineTransport, InputMode, PerceptionPacket, PerceptionTier, Point, Rect, RolePlan,
+    RunCheckpoint, RunState, SafetyAction, SafetyVerdict, SessionEvent, StepProfile, StopReason,
+    TaskRunRequest, TaskRunStatus, UiDelta, UiNode, UiTreeSnapshot, WindowSummary, new_id,
 };
 use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate};
 use std::{
@@ -834,6 +834,19 @@ fn probe_changed(base: &Option<WindowProbe>, live: &Option<WindowProbe>) -> bool
         (Some(a), Some(b)) => a != b,
         _ => false,
     }
+}
+
+fn coord_point(cmd: &ActionCommand) -> Option<Point> {
+    match *cmd {
+        ActionCommand::Click { x, y, .. }
+        | ActionCommand::DoubleClick { x, y }
+        | ActionCommand::Scroll { x, y, .. } => Some(Point { x, y }),
+        _ => None,
+    }
+}
+
+fn rect_contains(r: Rect, p: Point) -> bool {
+    p.x >= r.x && p.y >= r.y && p.x.abs_diff(r.x) < r.w && p.y.abs_diff(r.y) < r.h
 }
 
 enum StepDisposition {
@@ -2102,6 +2115,36 @@ impl StarfallBrain {
                                     "Window or modal state changed mid-stream; re-observing".into(),
                                 );
                                 return Ok(StepDisposition::BreakTurn);
+                            }
+                            if let Some(pt) = coord_point(&cmd)
+                                && let Some(hit) = self
+                                    .backend
+                                    .inspect_point(pt, active_target.as_deref())
+                            {
+                                let planned = tree
+                                    .nodes
+                                    .iter()
+                                    .filter(|n| n.bounds.area() > 0 && rect_contains(n.bounds, pt))
+                                    .min_by_key(|n| n.bounds.area());
+                                let hit_secure = hit.get("secure").map(String::as_str) == Some("true");
+                                let hit_name = hit.get("name").map(String::as_str).unwrap_or("");
+                                let hit_role = hit.get("role").map(String::as_str).unwrap_or("");
+                                let changed_control = hit_secure
+                                    || planned.is_some_and(|n| {
+                                        (!n.name.is_empty() && !hit_name.is_empty() && hit_name != n.name)
+                                            || (!hit_role.is_empty()
+                                                && hit_role != n.role.short_tag()
+                                                && !hit_role.eq_ignore_ascii_case(&format!("{:?}", n.role)))
+                                    });
+                                if changed_control {
+                                    ui_changed = true;
+                                    force_vision = true;
+                                    recovery.push_log(format!(
+                                        "Control under ({},{}) changed mid-stream; re-observing",
+                                        pt.x, pt.y
+                                    ));
+                                    return Ok(StepDisposition::BreakTurn);
+                                }
                             }
                             let needs_live_ax = prev_needed_ax
                                 || cmd.target_ref().is_some()

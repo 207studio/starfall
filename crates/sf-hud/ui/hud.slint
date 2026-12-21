@@ -1,0 +1,1203 @@
+import { SfTheme, SfCard, SfPill, SfButton, SfBadge, SfField } from "@sf-ui-theme/theme.slint";
+
+export struct ChatRow {
+    id: string,
+    role: string,
+    text: string,
+    badge: string,
+    status: string,
+    ok: bool,
+    failed: bool,
+}
+
+export struct MemoRow {
+    id: string,
+    kind: string,
+    text: string,
+    pinned: bool,
+    timestamp: string,
+}
+
+export struct MarkRow {
+    id: int,
+    is-region: bool,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    note: string,
+}
+
+component RoundIconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <string> label;
+    callback clicked();
+
+    property <bool> hovered: ta.has-hover && root.enabled;
+
+    width: 30px;
+    height: 30px;
+    border-radius: 15px;
+    opacity: root.enabled ? 1.0 : 0.42;
+    background: root.danger && root.hovered ? SfTheme.danger-tint
+        : root.hovered ? SfTheme.hover
+        : SfTheme.field;
+    border-width: 1px;
+    border-color: root.danger && root.hovered ? SfTheme.danger : SfTheme.line;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.glyph;
+        color: root.danger && root.hovered ? SfTheme.danger : SfTheme.ink;
+        font-size: 13px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component MarkOverlayItem inherits Rectangle {
+    in property <MarkRow> mark;
+    in property <length> stage-w;
+    in property <length> stage-h;
+
+    if !root.mark.is-region : Rectangle {
+        x: root.mark.x * root.stage-w - 16px;
+        y: root.mark.y * root.stage-h - 16px;
+        width: 32px;
+        height: 32px;
+        border-radius: 16px;
+        background: SfTheme.pen-fill;
+        border-width: 2px;
+        border-color: SfTheme.pen;
+
+        SfBadge {
+            x: 4px;
+            y: 4px;
+            number: root.mark.id;
+        }
+    }
+
+    if root.mark.is-region : Rectangle {
+        x: root.mark.x * root.stage-w;
+        y: root.mark.y * root.stage-h;
+        width: max(8px, root.mark.w * root.stage-w);
+        height: max(8px, root.mark.h * root.stage-h);
+        border-width: 2px;
+        border-color: SfTheme.pen;
+        border-radius: 4px;
+        background: SfTheme.pen-fill;
+
+        SfBadge {
+            x: -10px;
+            y: -10px;
+            number: root.mark.id;
+        }
+    }
+}
+
+component MemoDrawer inherits Rectangle {
+    in property <[MemoRow]> memos;
+    in-out property <string> draft-text;
+    in-out property <string> draft-kind: "메모";
+    callback add-memo(string, string);
+    callback toggle-pin(string);
+    callback delete-memo(string);
+
+    width: 320px;
+    background: SfTheme.side;
+
+    Rectangle {
+        x: 0px;
+        width: 1px;
+        height: parent.height;
+        background: SfTheme.line;
+    }
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        VerticalLayout {
+            spacing: 3px;
+
+            Text {
+                text: "에이전트 메모 (" + root.memos.length + ")";
+                color: SfTheme.ink;
+                font-size: 14px;
+                font-weight: 700;
+            }
+
+            Text {
+                text: "단계가 지나도 사라지지 않고 프롬프트에 유지돼요";
+                color: SfTheme.muted;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            height: 26px;
+
+            for kind-label in ["메모", "고정", "발견"] : SfButton {
+                height: 26px;
+                pad-x: 10px;
+                font-size: 11px;
+                label: kind-label;
+                active: root.draft-kind == kind-label;
+                clicked => {
+                    root.draft-kind = kind-label;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            height: 36px;
+
+            SfField {
+                horizontal-stretch: 1;
+                hint: "유지할 규칙·발견 입력...";
+                font-size: 12.5px;
+                value <=> root.draft-text;
+                accepted => {
+                    if (root.draft-text != "") {
+                        root.add-memo(root.draft-text, root.draft-kind);
+                        root.draft-text = "";
+                    }
+                }
+            }
+
+            SfButton {
+                width: 56px;
+                height: 36px;
+                primary: true;
+                label: "저장";
+                enabled: root.draft-text != "";
+                clicked => {
+                    root.add-memo(root.draft-text, root.draft-kind);
+                    root.draft-text = "";
+                }
+            }
+        }
+
+        Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: memo-list.preferred-height;
+
+            memo-list := VerticalLayout {
+                width: parent.width;
+                alignment: start;
+                spacing: 8px;
+
+                if root.memos.length == 0 : SfCard {
+                    height: 82px;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        alignment: center;
+                        spacing: 4px;
+
+                        Text {
+                            text: "저장된 에이전트 메모가 없어요";
+                            color: SfTheme.ink;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: "핵심 조건을 적어두면 실행 내내 유지돼요";
+                            color: SfTheme.muted;
+                            font-size: 11.5px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                for memo in root.memos : SfCard {
+                    pinned: memo.pinned;
+                    height: card-body.preferred-height;
+
+                    card-body := VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                SfPill {
+                                    label: memo.kind;
+                                    fill: memo.pinned ? SfTheme.tint
+                                        : memo.kind == "주석" ? SfTheme.pen-fill
+                                        : memo.kind == "스티어" ? SfTheme.code-tint
+                                        : SfTheme.field;
+                                    ink: memo.pinned ? SfTheme.gold
+                                        : memo.kind == "주석" ? SfTheme.pen
+                                        : memo.kind == "스티어" ? SfTheme.code-mark
+                                        : SfTheme.ink;
+                                    stroke: memo.pinned ? SfTheme.gold : SfTheme.line;
+                                }
+
+                                Text {
+                                    text: memo.timestamp;
+                                    color: SfTheme.muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 4px;
+                                alignment: end;
+
+                                SfButton {
+                                    height: 24px;
+                                    pad-x: 8px;
+                                    font-size: 11px;
+                                    label: memo.pinned ? "고정됨" : "고정";
+                                    active: memo.pinned;
+                                    clicked => {
+                                        root.toggle-pin(memo.id);
+                                    }
+                                }
+
+                                SfButton {
+                                    height: 24px;
+                                    pad-x: 8px;
+                                    font-size: 11px;
+                                    danger: true;
+                                    label: "삭제";
+                                    clicked => {
+                                        root.delete-memo(memo.id);
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: memo.text;
+                            color: SfTheme.ink;
+                            font-size: 12.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component AnnotationStage inherits Rectangle {
+    in property <image> frame;
+    in property <[MarkRow]> marks;
+    in property <int> panel-corner: 0;
+    in property <bool> folded: false;
+    in property <bool> can-undo: false;
+    in property <bool> confirm-close: false;
+    in-out property <string> summary-note;
+
+    callback pointer-up(float, float, float, float, float, float);
+    callback edit-mark-note(int, string);
+    callback delete-mark(int);
+    callback undo();
+    callback toggle-fold();
+    callback request-close();
+    callback discard-close();
+    callback cancel-close();
+    callback send();
+
+    background: #080f1d;
+    border-width: 3px;
+    border-color: SfTheme.gold;
+
+    stage := Rectangle {
+        x: 3px;
+        y: 3px;
+        width: max(1px, parent.width - 6px);
+        height: max(1px, parent.height - 6px);
+        clip: true;
+        background: SfTheme.bg;
+
+        if root.frame.width > 0 : Image {
+            source: root.frame;
+            width: parent.width;
+            height: parent.height;
+            image-fit: contain;
+        }
+
+        if root.frame.width == 0 : VerticalLayout {
+            alignment: center;
+            spacing: 6px;
+
+            Text {
+                text: "✦ 화면 주석 스테이지";
+                color: SfTheme.gold;
+                font-size: 16px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: "가볍게 클릭하면 점(●), 8px 이상 끌면 영역(▢)이 표시돼요";
+                color: SfTheme.muted;
+                font-size: 13px;
+                horizontal-alignment: center;
+            }
+        }
+
+        pen := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: crosshair;
+
+            property <length> x0;
+            property <length> y0;
+            property <length> x1: clamp(self.mouse-x, 0px, self.width);
+            property <length> y1: clamp(self.mouse-y, 0px, self.height);
+            property <float> dx: (self.x1 - self.x0) / 1px;
+            property <float> dy: (self.y1 - self.y0) / 1px;
+            property <bool> is-drag: (self.dx * self.dx + self.dy * self.dy) >= 64.0;
+
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    self.x0 = clamp(self.mouse-x, 0px, self.width);
+                    self.y0 = clamp(self.mouse-y, 0px, self.height);
+                }
+                if (e.kind == PointerEventKind.up) {
+                    root.pointer-up(
+                        self.x0 / 1px,
+                        self.y0 / 1px,
+                        clamp(self.mouse-x, 0px, self.width) / 1px,
+                        clamp(self.mouse-y, 0px, self.height) / 1px,
+                        max(1.0, self.width / 1px),
+                        max(1.0, self.height / 1px),
+                    );
+                }
+            }
+        }
+
+        for m in root.marks : MarkOverlayItem {
+            mark: m;
+            stage-w: stage.width;
+            stage-h: stage.height;
+        }
+
+        if pen.pressed : MarkOverlayItem {
+            stage-w: stage.width;
+            stage-h: stage.height;
+            mark: {
+                id: root.marks.length + 1,
+                is-region: pen.is-drag,
+                x: (pen.is-drag ? min(pen.x0, pen.x1) : pen.x0) / max(1px, stage.width),
+                y: (pen.is-drag ? min(pen.y0, pen.y1) : pen.y0) / max(1px, stage.height),
+                w: pen.is-drag ? abs(pen.x1 - pen.x0) / max(1px, stage.width) : 0.0,
+                h: pen.is-drag ? abs(pen.y1 - pen.y0) / max(1px, stage.height) : 0.0,
+                note: "",
+            };
+        }
+
+        corner-panel := Rectangle {
+            width: root.folded ? 236px : 320px;
+            height: root.folded ? 46px : min(max(160px, stage.height - 32px), panel-body.preferred-height);
+            x: (root.panel-corner == 0 || root.panel-corner == 2)
+                ? max(16px, stage.width - self.width - 16px)
+                : 16px;
+            y: (root.panel-corner == 0 || root.panel-corner == 1)
+                ? max(16px, stage.height - self.height - 16px)
+                : 16px;
+            opacity: pen.pressed && pen.is-drag ? 0.30 : 1.0;
+            background: SfTheme.side;
+            border-radius: root.folded ? 23px : SfTheme.curve-panel;
+            border-width: 1px;
+            border-color: SfTheme.line;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: SfTheme.shade.with-alpha(0.36);
+
+            animate x, y { duration: 180ms; easing: ease-out; }
+            animate opacity { duration: 100ms; easing: ease-out; }
+
+            TouchArea {}
+
+            panel-body := VerticalLayout {
+                if root.folded : HorizontalLayout {
+                    height: 46px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        SfBadge {
+                            number: root.marks.length;
+                        }
+
+                        Text {
+                            text: "표시 " + root.marks.length;
+                            color: SfTheme.ink;
+                            font-size: 13px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        SfButton {
+                            height: 30px;
+                            primary: true;
+                            label: "보내기";
+                            clicked => {
+                                root.send();
+                            }
+                        }
+
+                        RoundIconButton {
+                            glyph: "▴";
+                            label: "패널 펼치기";
+                            clicked => {
+                                root.toggle-fold();
+                            }
+                        }
+                    }
+                }
+
+                if !root.folded : VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        height: 34px;
+                        spacing: 6px;
+                        alignment: space-between;
+
+                        Text {
+                            text: root.marks.length > 0 ? "표시 " + root.marks.length : "표시";
+                            color: SfTheme.ink;
+                            font-size: 13.5px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 4px;
+                            alignment: end;
+
+                            RoundIconButton {
+                                glyph: "↩";
+                                label: "실행 취소";
+                                enabled: root.can-undo;
+                                clicked => {
+                                    root.undo();
+                                }
+                            }
+
+                            RoundIconButton {
+                                glyph: "▾";
+                                label: "패널 접기";
+                                clicked => {
+                                    root.toggle-fold();
+                                }
+                            }
+
+                            RoundIconButton {
+                                glyph: "×";
+                                label: "주석 닫기";
+                                danger: true;
+                                clicked => {
+                                    root.request-close();
+                                }
+                            }
+                        }
+                    }
+
+                    Flickable {
+                        height: min(max(44px, marks-col.preferred-height), max(120px, stage.height - 230px));
+                        content-width: self.width;
+                        content-height: marks-col.preferred-height;
+
+                        marks-col := VerticalLayout {
+                            width: parent.width;
+                            spacing: 6px;
+                            alignment: start;
+
+                            if root.marks.length == 0 : Rectangle {
+                                height: 38px;
+                                border-radius: 12px;
+                                background: SfTheme.field;
+
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    height: parent.height;
+                                    text: "클릭하면 점, 끌면 영역";
+                                    color: SfTheme.muted;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            for mark in root.marks : Rectangle {
+                                height: 40px;
+                                border-radius: 14px;
+                                background: SfTheme.panel;
+                                border-width: 1px;
+                                border-color: SfTheme.line;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+                                    alignment: start;
+
+                                    SfBadge {
+                                        number: mark.id;
+                                    }
+
+                                    Text {
+                                        width: 14px;
+                                        text: mark.is-region ? "▢" : "●";
+                                        color: SfTheme.pen;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 30px;
+                                        border-radius: 10px;
+                                        background: SfTheme.field;
+
+                                        if row-input.text == "" : Text {
+                                            x: 8px;
+                                            width: max(0px, parent.width - 16px);
+                                            height: parent.height;
+                                            text: "무엇을 바꿀까요?";
+                                            color: SfTheme.hint;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        row-input := TextInput {
+                                            x: 8px;
+                                            width: max(0px, parent.width - 16px);
+                                            height: parent.height;
+                                            text: mark.note;
+                                            color: SfTheme.ink;
+                                            font-size: 12.5px;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                            edited => {
+                                                root.edit-mark-note(mark.id, self.text);
+                                            }
+                                        }
+                                    }
+
+                                    RoundIconButton {
+                                        width: 26px;
+                                        height: 26px;
+                                        glyph: "×";
+                                        label: "표시 지우기";
+                                        danger: true;
+                                        clicked => {
+                                            root.delete-mark(mark.id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SfField {
+                        height: 34px;
+                        font-size: 12.5px;
+                        hint: "전체 요청이나 설명 (선택)";
+                        value <=> root.summary-note;
+                        accepted => {
+                            root.send();
+                        }
+                    }
+
+                    if root.confirm-close : VerticalLayout {
+                        spacing: 6px;
+
+                        Text {
+                            text: "표시 " + root.marks.length + "개를 버리고 닫을까요?";
+                            color: SfTheme.danger;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+
+                            SfButton {
+                                height: 30px;
+                                danger: true;
+                                label: "버리기";
+                                clicked => {
+                                    root.discard-close();
+                                }
+                            }
+
+                            SfButton {
+                                height: 30px;
+                                label: "계속 표시";
+                                clicked => {
+                                    root.cancel-close();
+                                }
+                            }
+                        }
+                    }
+
+                    if !root.confirm-close : HorizontalLayout {
+                        height: 36px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Starfall에게";
+                            color: SfTheme.muted;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        SfButton {
+                            height: 32px;
+                            pad-x: 16px;
+                            primary: true;
+                            label: "보내기";
+                            clicked => {
+                                root.send();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component HudWindow inherits Window {
+    in-out property <bool> dark-theme <=> SfTheme.dark;
+    in property <string> phase-label: "Idle";
+    in property <int> phase-tone: 0;
+    in property <bool> is-running: false;
+    in property <string> status-detail: "";
+    in-out property <bool> fast-mode: false;
+    in-out property <bool> memo-open: false;
+    in property <bool> annotate-open: false;
+
+    in property <[ChatRow]> messages;
+    in property <[MemoRow]> memos;
+
+    in property <bool> has-confirmation: false;
+    in property <string> confirm-id: "";
+    in property <string> confirm-title: "";
+    in property <string> confirm-detail: "";
+    in property <string> confirm-risk: "";
+
+    in property <image> annotate-frame;
+    in property <[MarkRow]> annotate-marks;
+    in property <int> annotate-panel-corner: 0;
+    in property <bool> annotate-folded: false;
+    in property <bool> annotate-can-undo: false;
+    in property <bool> annotate-confirm-close: false;
+    in-out property <string> annotate-summary-note: "";
+
+    in-out property <string> composer-text: "";
+    in-out property <string> memo-draft: "";
+
+    callback submit-composer(string);
+    callback composer-edited(string);
+    callback stop-requested();
+    callback toggle-fast();
+    callback toggle-memo-drawer();
+    callback toggle-theme();
+    callback confirm-decision(string, bool);
+    callback add-memo(string, string);
+    callback toggle-pin-memo(string);
+    callback delete-memo(string);
+    callback open-annotate();
+    callback escape-pressed();
+
+    callback annotate-pointer-up(float, float, float, float, float, float);
+    callback annotate-edit-note(int, string);
+    callback annotate-delete-mark(int);
+    callback annotate-undo();
+    callback annotate-toggle-fold();
+    callback annotate-request-close();
+    callback annotate-discard-close();
+    callback annotate-cancel-close();
+    callback annotate-send();
+    callback annotate-escape();
+
+    title: "Starfall HUD";
+    background: SfTheme.bg;
+    preferred-width: root.annotate-open ? 1180px : root.memo-open ? 740px : 420px;
+    preferred-height: root.annotate-open ? 740px : 640px;
+    min-width: 380px;
+    min-height: 480px;
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                if (root.annotate-open) {
+                    root.annotate-escape();
+                } else {
+                    root.escape-pressed();
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        if root.annotate-open : AnnotationStage {
+            width: 100%;
+            height: 100%;
+            frame: root.annotate-frame;
+            marks: root.annotate-marks;
+            panel-corner: root.annotate-panel-corner;
+            folded: root.annotate-folded;
+            can-undo: root.annotate-can-undo;
+            confirm-close: root.annotate-confirm-close;
+            summary-note <=> root.annotate-summary-note;
+
+            pointer-up(x0, y0, x1, y1, sw, sh) => {
+                root.annotate-pointer-up(x0, y0, x1, y1, sw, sh);
+            }
+            edit-mark-note(id, note) => {
+                root.annotate-edit-note(id, note);
+            }
+            delete-mark(id) => {
+                root.annotate-delete-mark(id);
+            }
+            undo => {
+                root.annotate-undo();
+            }
+            toggle-fold => {
+                root.annotate-toggle-fold();
+            }
+            request-close => {
+                root.annotate-request-close();
+            }
+            discard-close => {
+                root.annotate-discard-close();
+            }
+            cancel-close => {
+                root.annotate-cancel-close();
+            }
+            send => {
+                root.annotate-send();
+            }
+        }
+
+        if !root.annotate-open : HorizontalLayout {
+            width: 100%;
+            height: 100%;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 380px;
+                background: SfTheme.bg;
+
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+
+                    Rectangle {
+                        height: 48px;
+                        background: SfTheme.sky;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 12px;
+                            spacing: 8px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
+                                Text {
+                                    text: "✦ STARFALL";
+                                    color: SfTheme.gold;
+                                    font-size: 13.5px;
+                                    font-weight: 800;
+                                    letter-spacing: 0.8px;
+                                    vertical-alignment: center;
+                                }
+
+                                SfPill {
+                                    label: root.phase-label;
+                                    fill: root.phase-tone == 1 ? SfTheme.tint
+                                        : root.phase-tone == 2 ? SfTheme.ok-tint
+                                        : root.phase-tone == 3 ? SfTheme.danger-tint
+                                        : SfTheme.field;
+                                    ink: root.phase-tone == 1 ? SfTheme.gold
+                                        : root.phase-tone == 2 ? SfTheme.ok
+                                        : root.phase-tone == 3 ? SfTheme.danger
+                                        : SfTheme.muted;
+                                    stroke: root.phase-tone == 1 ? SfTheme.gold
+                                        : root.phase-tone == 2 ? SfTheme.ok
+                                        : root.phase-tone == 3 ? SfTheme.danger
+                                        : SfTheme.line;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: end;
+
+                                if root.is-running : SfButton {
+                                    height: 26px;
+                                    pad-x: 10px;
+                                    font-size: 11px;
+                                    danger: true;
+                                    label: "Esc×2 중지";
+                                    clicked => {
+                                        root.stop-requested();
+                                    }
+                                }
+
+                                RoundIconButton {
+                                    width: 28px;
+                                    height: 28px;
+                                    glyph: root.dark-theme ? "☀" : "☾";
+                                    label: "테마 전환";
+                                    clicked => {
+                                        root.toggle-theme();
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            width: parent.width;
+                            height: 1px;
+                            background: SfTheme.line;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 42px;
+                        background: SfTheme.sky;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 6px;
+                            alignment: start;
+
+                            SfButton {
+                                height: 28px;
+                                pad-x: 10px;
+                                font-size: 11.5px;
+                                label: "⚡ Fast";
+                                active: root.fast-mode;
+                                clicked => {
+                                    root.toggle-fast();
+                                }
+                            }
+
+                            SfButton {
+                                height: 28px;
+                                pad-x: 10px;
+                                font-size: 11.5px;
+                                label: "📌 메모 (" + root.memos.length + ")";
+                                active: root.memo-open;
+                                clicked => {
+                                    root.toggle-memo-drawer();
+                                }
+                            }
+
+                            SfButton {
+                                height: 28px;
+                                pad-x: 10px;
+                                font-size: 11.5px;
+                                label: "✏️ 주석";
+                                clicked => {
+                                    root.open-annotate();
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            width: parent.width;
+                            height: 1px;
+                            background: SfTheme.line;
+                        }
+                    }
+
+                    if root.has-confirmation : Rectangle {
+                        height: confirm-box.preferred-height + 16px;
+                        background: SfTheme.bg;
+
+                        confirm-box := SfCard {
+                            x: 12px;
+                            y: 8px;
+                            width: parent.width - 24px;
+                            highlight: true;
+                            fill: SfTheme.panel;
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: space-between;
+
+                                    Text {
+                                        text: "⚠ SafetyGate 확인 필요";
+                                        color: SfTheme.gold;
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                    }
+
+                                    if root.confirm-risk != "" : SfPill {
+                                        label: root.confirm-risk;
+                                        fill: SfTheme.danger-tint;
+                                        ink: SfTheme.danger;
+                                        stroke: SfTheme.danger;
+                                    }
+                                }
+
+                                Text {
+                                    text: root.confirm-title;
+                                    color: SfTheme.ink;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.confirm-detail != "" : Text {
+                                    text: root.confirm-detail;
+                                    color: SfTheme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: end;
+
+                                    SfButton {
+                                        height: 30px;
+                                        danger: true;
+                                        label: "거절";
+                                        clicked => {
+                                            root.confirm-decision(root.confirm-id, false);
+                                        }
+                                    }
+
+                                    SfButton {
+                                        height: 30px;
+                                        primary: true;
+                                        label: "허용";
+                                        clicked => {
+                                            root.confirm-decision(root.confirm-id, true);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: chat-stream.preferred-height;
+
+                        chat-stream := VerticalLayout {
+                            width: parent.width;
+                            padding: 12px;
+                            spacing: 8px;
+                            alignment: start;
+
+                            if root.messages.length == 0 : SfCard {
+                                height: 112px;
+
+                                VerticalLayout {
+                                    padding: 16px;
+                                    alignment: center;
+                                    spacing: 6px;
+
+                                    Text {
+                                        text: "✦ 무엇을 도와드릴까요?";
+                                        color: SfTheme.gold;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: "작업을 입력하거나 ✏️ 주석으로 화면을 표시해 바로 지시하세요";
+                                        color: SfTheme.muted;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            for msg in root.messages : Rectangle {
+                                height: msg-box.preferred-height;
+
+                                msg-box := SfCard {
+                                    width: parent.width;
+                                    highlight: msg.role == "steer";
+                                    fill: msg.role == "user" ? SfTheme.code-tint
+                                        : msg.role == "steer" ? SfTheme.tint
+                                        : SfTheme.panel;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 5px;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: space-between;
+
+                                            Text {
+                                                text: msg.role == "user" ? "나"
+                                                    : msg.role == "steer" ? "↳ 실시간 스티어"
+                                                    : msg.role == "step" ? (msg.badge != "" ? msg.badge : "단계")
+                                                    : "✦ Starfall";
+                                                color: msg.role == "user" ? SfTheme.code-mark
+                                                    : msg.role == "steer" ? SfTheme.gold
+                                                    : msg.role == "assistant" ? SfTheme.gold
+                                                    : SfTheme.muted;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                            }
+
+                                            if msg.status != "" : SfPill {
+                                                label: msg.status;
+                                                fill: msg.failed ? SfTheme.danger-tint
+                                                    : msg.ok ? SfTheme.ok-tint
+                                                    : SfTheme.tint;
+                                                ink: msg.failed ? SfTheme.danger
+                                                    : msg.ok ? SfTheme.ok
+                                                    : SfTheme.gold;
+                                                stroke: msg.failed ? SfTheme.danger
+                                                    : msg.ok ? SfTheme.ok
+                                                    : SfTheme.gold;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: msg.text;
+                                            color: SfTheme.ink;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 62px;
+                        background: SfTheme.sky;
+
+                        Rectangle {
+                            y: 0px;
+                            width: parent.width;
+                            height: 1px;
+                            background: SfTheme.line;
+                        }
+
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            SfField {
+                                horizontal-stretch: 1;
+                                height: 38px;
+                                hint: root.is-running
+                                    ? "실행 중 방향 수정(스티어) 입력..."
+                                    : "작업 입력 후 Enter...";
+                                value <=> root.composer-text;
+                                edited(text) => {
+                                    root.composer-edited(text);
+                                }
+                                accepted => {
+                                    if (root.composer-text != "") {
+                                        root.submit-composer(root.composer-text);
+                                        root.composer-text = "";
+                                        root.composer-edited("");
+                                    }
+                                }
+                            }
+
+                            SfButton {
+                                width: 68px;
+                                height: 38px;
+                                primary: true;
+                                label: root.is-running ? "스티어" : "실행";
+                                enabled: root.composer-text != "";
+                                clicked => {
+                                    root.submit-composer(root.composer-text);
+                                    root.composer-text = "";
+                                    root.composer-edited("");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.memo-open : MemoDrawer {
+                memos: root.memos;
+                draft-text <=> root.memo-draft;
+                add-memo(text, kind) => {
+                    root.add-memo(text, kind);
+                }
+                toggle-pin(id) => {
+                    root.toggle-pin-memo(id);
+                }
+                delete-memo(id) => {
+                    root.delete-memo(id);
+                }
+            }
+        }
+    }
+}

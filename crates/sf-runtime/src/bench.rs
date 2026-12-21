@@ -1,13 +1,14 @@
-use crate::{BrainConfig, StarfallBrain};
+use crate::{BrainConfig, SkillCache, StarfallBrain};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sf_engine::{LineCommandParser, TokenLedger};
 use sf_os::{MockOsBackend, OsBackend, default_backend};
 use sf_perception::{
     BoundedFrameRing, ChangeGate, FREEFALL_TOKENS_PER_TURN, FrameEntry, PerceptionEngine,
-    PixelFormat, encode_dirty_tile, encode_full_keyframe,
+    PixelFormat, TargetResolution, encode_dirty_tile, encode_full_keyframe, encode_som_overlay,
+    resolve_ax_target,
 };
-use sf_protocol::{ActionCommand, InputMode, Rect, SafetyAction, UiTreeSnapshot};
+use sf_protocol::{ActionCommand, InputMode, MouseButton, Rect, SafetyAction, UiTreeSnapshot};
 use sf_safety::SafetyGate;
 use std::{hint::black_box, time::Instant};
 
@@ -58,6 +59,9 @@ pub struct BenchmarkReport {
     pub ring_peak_payload_bytes: usize,
     pub ring_capacity_bytes: usize,
     pub parser_safety_ref_per_command: Timing,
+    pub resolve_cross_lingual_per_query: Timing,
+    pub som_overlay_per_frame: Timing,
+    pub skill_cache_lookup_per_query: Timing,
     pub first_run_clicks: FirstRunClicks,
 }
 
@@ -214,6 +218,65 @@ fn ring_peak() -> Result<usize> {
     Ok(peak)
 }
 
+fn resolve_latency(tree: &UiTreeSnapshot) -> Result<f64> {
+    let start = Instant::now();
+    for _ in 0..500 {
+        let hit = resolve_ax_target(black_box("검색 버튼"), tree, false);
+        ensure!(
+            matches!(hit, TargetResolution::Matched { .. }),
+            "Missing cross-lingual match"
+        );
+    }
+    Ok(start.elapsed().as_secs_f64() * 1e6 / 500.0)
+}
+
+fn som_latency(frame: &[u8], tree: &UiTreeSnapshot) -> Result<f64> {
+    let start = Instant::now();
+    let res = encode_som_overlay(
+        frame,
+        WIDTH,
+        HEIGHT,
+        STRIDE,
+        PixelFormat::Bgra,
+        Rect::new(0, 0, WIDTH, HEIGHT),
+        tree,
+        1280,
+        80,
+        36,
+    )?;
+    ensure!(
+        !res.marks.is_empty() && res.jpeg_b64.starts_with("/9j/"),
+        "Bad SoM overlay"
+    );
+    Ok(start.elapsed().as_secs_f64() * 1e6)
+}
+
+fn skill_cache_latency() -> Result<f64> {
+    let cache = SkillCache::new();
+    cache.record_success(
+        "Open Calculator and compute 619 x 47",
+        "Calculator",
+        &[
+            ActionCommand::OpenApp {
+                app: "Calculator".into(),
+            },
+            ActionCommand::ClickTarget {
+                target: "곱하기".into(),
+                button: MouseButton::Left,
+                count: 1,
+            },
+        ],
+    );
+    let start = Instant::now();
+    for _ in 0..1000 {
+        ensure!(
+            black_box(cache.lookup_exact("Open Calculator and compute 619 x 47")).is_some(),
+            "Missing cached skill"
+        );
+    }
+    Ok(start.elapsed().as_secs_f64() * 1e6 / 1000.0)
+}
+
 pub fn run_benchmarks() -> Result<BenchmarkReport> {
     let frames = retina_frames();
     let tree = MockOsBackend::new().capture_tree(None, 0)?;
@@ -224,10 +287,16 @@ pub fn run_benchmarks() -> Result<BenchmarkReport> {
         "Wrong dirty tile"
     );
     command_latency(&tree)?;
+    resolve_latency(&tree)?;
+    som_latency(&frames[1], &tree)?;
+    skill_cache_latency()?;
     let mut semantic = [0.0; TRIALS];
     let mut total = [0.0; TRIALS];
     let mut gate = [0.0; TRIALS];
     let mut commands = [0.0; TRIALS];
+    let mut resolve = [0.0; TRIALS];
+    let mut som = [0.0; TRIALS];
+    let mut skill_lookup = [0.0; TRIALS];
     for i in 0..TRIALS {
         let (step, workflow_us, ledger) = workflow()?;
         ensure!(
@@ -238,6 +307,9 @@ pub fn run_benchmarks() -> Result<BenchmarkReport> {
         total[i] = workflow_us;
         gate[i] = gate_latency(&frames)?.0;
         commands[i] = command_latency(&tree)?;
+        resolve[i] = resolve_latency(&tree)?;
+        som[i] = som_latency(&frames[1], &tree)?;
+        skill_lookup[i] = skill_cache_latency()?;
     }
     let (tile, bounds) = encode_dirty_tile(
         &frames[1],
@@ -286,6 +358,9 @@ pub fn run_benchmarks() -> Result<BenchmarkReport> {
         ring_peak_payload_bytes: ring_peak()?,
         ring_capacity_bytes: RING_LIMIT,
         parser_safety_ref_per_command: Timing::from(commands),
+        resolve_cross_lingual_per_query: Timing::from(resolve),
+        som_overlay_per_frame: Timing::from(som),
+        skill_cache_lookup_per_query: Timing::from(skill_lookup),
         first_run_clicks: FirstRunClicks {
             starfall_doctor: doctor.first_run_clicks_required,
             freefall_estimate: 3,

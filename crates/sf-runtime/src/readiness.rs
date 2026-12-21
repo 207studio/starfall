@@ -180,10 +180,12 @@ struct CheckSpec<'a> {
     state: ReadinessState,
     label: &'a str,
     value: String,
-    guidance: &'a str,
+    guidance: std::borrow::Cow<'a, str>,
     setting_pane: Option<&'a str>,
     required_before_leaving: bool,
 }
+
+const DEFAULT_HOST_APP: &str = "Constellation";
 
 fn check(spec: CheckSpec<'_>) -> ReadinessCheck {
     ReadinessCheck {
@@ -192,15 +194,42 @@ fn check(spec: CheckSpec<'_>) -> ReadinessCheck {
         state: spec.state,
         label: spec.label.to_owned(),
         value: spec.value,
-        guidance: if spec.state == ReadinessState::Ready { String::new() } else { spec.guidance.to_owned() },
+        guidance: if spec.state == ReadinessState::Ready {
+            String::new()
+        } else {
+            spec.guidance.into_owned()
+        },
         setting_pane: spec.setting_pane.map(str::to_owned),
         required_before_leaving: spec.required_before_leaving,
     }
 }
 
-fn permission_checks(perms: &PermissionState, macos: bool) -> Vec<ReadinessCheck> {
+fn korean_object_particle(word: &str) -> &'static str {
+    let Some(last) = word.trim().chars().last() else {
+        return "을";
+    };
+    let code = last as u32;
+    if (0xAC00..=0xD7A3).contains(&code) {
+        if (code - 0xAC00).is_multiple_of(28) {
+            "를"
+        } else {
+            "을"
+        }
+    } else if matches!(last.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+        "를"
+    } else {
+        "을"
+    }
+}
+
+fn permission_checks(perms: &PermissionState, macos: bool, host_app: &str) -> Vec<ReadinessCheck> {
+    let app = if host_app.trim().is_empty() {
+        DEFAULT_HOST_APP
+    } else {
+        host_app.trim()
+    };
+    let obj = korean_object_particle(app);
     let pane = |id: &'static str| macos.then_some(id);
-    let mac_or = |mac: &'static str, other: &'static str| if macos { mac } else { other };
     vec![
         check(CheckSpec {
             id: "screen_recording",
@@ -208,10 +237,12 @@ fn permission_checks(perms: &PermissionState, macos: bool) -> Vec<ReadinessCheck
             state: if perms.screen_recording { ReadinessState::Ready } else { ReadinessState::Blocked },
             label: "화면 기록",
             value: on_off(perms.screen_recording).into(),
-            guidance: mac_or(
-                "시스템 설정 > 개인정보 보호 및 보안 > 화면 기록에서 Constellation을 켜 주세요.",
-                "운영체제 설정에서 Constellation의 화면 캡처를 허용해 주세요.",
-            ),
+            guidance: if macos {
+                format!("시스템 설정 > 개인정보 보호 및 보안 > 화면 기록에서 {app}{obj} 켜 주세요.")
+            } else {
+                format!("운영체제 설정에서 {app}의 화면 캡처를 허용해 주세요.")
+            }
+            .into(),
             setting_pane: pane("screen_recording"),
             required_before_leaving: true,
         }),
@@ -221,10 +252,12 @@ fn permission_checks(perms: &PermissionState, macos: bool) -> Vec<ReadinessCheck
             state: if perms.accessibility { ReadinessState::Ready } else { ReadinessState::Blocked },
             label: "손쉬운 사용",
             value: on_off(perms.accessibility).into(),
-            guidance: mac_or(
-                "시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Constellation을 켜 주세요.",
-                "운영체제 설정에서 Constellation의 접근성 제어를 허용해 주세요.",
-            ),
+            guidance: if macos {
+                format!("시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 {app}{obj} 켜 주세요.")
+            } else {
+                format!("운영체제 설정에서 {app}의 접근성 제어를 허용해 주세요.")
+            }
+            .into(),
             setting_pane: pane("accessibility"),
             required_before_leaving: true,
         }),
@@ -234,10 +267,12 @@ fn permission_checks(perms: &PermissionState, macos: bool) -> Vec<ReadinessCheck
             state: if perms.input_monitoring { ReadinessState::Ready } else { ReadinessState::Warning },
             label: "입력 모니터링",
             value: on_off(perms.input_monitoring).into(),
-            guidance: mac_or(
-                "시스템 설정 > 개인정보 보호 및 보안 > 입력 모니터링에서 Constellation을 켜 두면 키 입력 제어가 안정적이에요.",
-                "운영체제 설정에서 Constellation의 입력 감지를 허용해 두면 키 입력 제어가 안정적이에요.",
-            ),
+            guidance: if macos {
+                format!("시스템 설정 > 개인정보 보호 및 보안 > 입력 모니터링에서 {app}{obj} 켜 두면 키 입력 제어가 안정적이에요.")
+            } else {
+                format!("운영체제 설정에서 {app}의 입력 감지를 허용해 두면 키 입력 제어가 안정적이에요.")
+            }
+            .into(),
             setting_pane: pane("input_monitoring"),
             required_before_leaving: false,
         }),
@@ -286,7 +321,7 @@ fn keep_awake_check(snap: &HostProbeSnapshot) -> ReadinessCheck {
         state,
         label: "잠자기·화면 잠금",
         value: if parts.is_empty() { "확인 불가".into() } else { parts.join(" · ") },
-        guidance,
+        guidance: guidance.into(),
         setting_pane: Some("lock_screen"),
         required_before_leaving: true,
     })
@@ -312,7 +347,7 @@ fn screen_sharing_check(snap: &HostProbeSnapshot) -> ReadinessCheck {
         state,
         label: "화면 공유",
         value: value.into(),
-        guidance,
+        guidance: guidance.into(),
         setting_pane: Some("screen_sharing"),
         required_before_leaving: false,
     })
@@ -339,7 +374,7 @@ fn remote_access_check(snap: &HostProbeSnapshot) -> ReadinessCheck {
         state,
         label: "원격 접속(Tailscale)",
         value: value.into(),
-        guidance,
+        guidance: guidance.into(),
         setting_pane: Some("tailscale"),
         required_before_leaving: false,
     })
@@ -352,7 +387,7 @@ fn screen_locked_check(locked: bool) -> ReadinessCheck {
         state: if locked { ReadinessState::Blocked } else { ReadinessState::Ready },
         label: "화면 잠금",
         value: if locked { "잠금 화면" } else { "잠금 해제됨" }.into(),
-        guidance: "Mac 잠금을 해제해야 화면을 볼 수 있어요. 외출 전에는 화면을 잠그지 말고 나가 주세요.",
+        guidance: "Mac 잠금을 해제해야 화면을 볼 수 있어요. 외출 전에는 화면을 잠그지 말고 나가 주세요.".into(),
         setting_pane: Some("lock_screen"),
         required_before_leaving: true,
     })
@@ -363,13 +398,21 @@ fn joined_labels<'a>(checks: impl Iterator<Item = &'a ReadinessCheck>) -> String
 }
 
 pub fn evaluate_readiness(perms: &PermissionState, snap: &HostProbeSnapshot) -> StarfallReadiness {
+    evaluate_readiness_for(perms, snap, DEFAULT_HOST_APP)
+}
+
+pub fn evaluate_readiness_for(
+    perms: &PermissionState,
+    snap: &HostProbeSnapshot,
+    host_app: &str,
+) -> StarfallReadiness {
     let macos = snap.platform == "macos";
     let screen_locked = macos && snap.screen_locked;
     let mut checks = Vec::new();
     if macos {
         checks.push(screen_locked_check(screen_locked));
     }
-    checks.extend(permission_checks(perms, macos));
+    checks.extend(permission_checks(perms, macos, host_app));
     if macos {
         checks.push(keep_awake_check(snap));
         checks.push(screen_sharing_check(snap));
@@ -665,6 +708,13 @@ impl ReadinessCache {
     where
         F: std::future::Future<Output = PermissionState>,
     {
+        self.get_for(force, DEFAULT_HOST_APP, permissions).await
+    }
+
+    pub async fn get_for<F>(&self, force: bool, host_app: &str, permissions: F) -> StarfallReadiness
+    where
+        F: std::future::Future<Output = PermissionState>,
+    {
         if !force && let Some(hit) = self.fresh() {
             return hit;
         }
@@ -673,7 +723,7 @@ impl ReadinessCache {
             return hit;
         }
         let (perms, snap) = tokio::join!(permissions, self.snapshot());
-        let readiness = evaluate_readiness(&perms, &snap);
+        let readiness = evaluate_readiness_for(&perms, &snap, host_app);
         *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), readiness.clone()));
         readiness
     }
@@ -706,5 +756,47 @@ impl ReadinessCache {
     #[cfg(any(test, feature = "test-support"))]
     pub fn probe_count(&self) -> usize {
         self.probe_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_readiness_for_uses_custom_host_name_and_preserves_default() {
+        let perms = PermissionState {
+            accessibility: false,
+            screen_recording: false,
+            input_monitoring: false,
+            tier0_ax_ready: false,
+            note: String::new(),
+        };
+        let snap = HostProbeSnapshot::unprobed("macos");
+        let default_r = evaluate_readiness(&perms, &snap);
+        let default_ax = default_r
+            .checks
+            .iter()
+            .find(|c| c.id == "accessibility")
+            .unwrap();
+        assert!(default_ax.guidance.contains("Constellation을"));
+
+        let standalone = evaluate_readiness_for(&perms, &snap, "Starfall");
+        let starfall_ax = standalone
+            .checks
+            .iter()
+            .find(|c| c.id == "accessibility")
+            .unwrap();
+        assert!(starfall_ax.guidance.contains("Starfall을"));
+        assert!(!starfall_ax.guidance.contains("Constellation"));
+
+        let linux_snap = HostProbeSnapshot::unprobed("linux");
+        let linux_r = evaluate_readiness_for(&perms, &linux_snap, "Starfall");
+        let linux_sr = linux_r
+            .checks
+            .iter()
+            .find(|c| c.id == "screen_recording")
+            .unwrap();
+        assert!(linux_sr.guidance.contains("Starfall의"));
     }
 }

@@ -3933,5 +3933,108 @@ esac"#,
             assert_eq!(modal_cli.counts()?, (1, 2));
             Ok(())
         }
+
+        #[tokio::test]
+        async fn som_mark_overlay_resolves_ax_marks_and_recovers_unknown_mark() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'screenshot'
+receive
+case "$frame" in
+*"Grounded:"*"@m1"*"@m2"*)
+    respond 'type @m1 \"Ada\"\nclick @m2\ndone \"som ok\"';;
+*) respond 'fail \"missing som legend\"';;
+esac"#,
+            )?;
+            let mut req = cli.request("Search Ada with visual marks");
+            req.mode = InputMode::Drive;
+            let status = run(&cli.brain(), req).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "som ok");
+            assert_eq!(cli.counts()?, (1, 2));
+
+            let bad_mark = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'click @m99'
+receive
+case "$frame" in
+*"visual mark"*"@m99"*"not found"*)
+    respond 'click \"Search button\"\ndone \"recovered mark\"';;
+*) respond 'fail \"missing unknown mark error\"';;
+esac"#,
+            )?;
+            let mut bad_req = bad_mark.request("Click mark then recover");
+            bad_req.mode = InputMode::Drive;
+            let bad_status = run(&bad_mark.brain(), bad_req).await?;
+            assert_eq!(bad_status.state, RunState::Done, "{bad_status:?}");
+            assert_eq!(bad_status.summary, "recovered mark");
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn skill_cache_replays_with_zero_llm_calls_and_injects_app_hints() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+case "$frame" in
+*"Search Grace"*)
+    case "$frame" in
+    *"AppHints:"*"Directory"*"Search"*)
+        respond 'type_at \"Search\" \"Grace\"\nclick \"Search button\"\ndone \"hinted ok\"';;
+    *) respond 'fail \"missing app hints\"';;
+    esac;;
+*)
+    respond 'type_at \"Search\" \"Ada\"\nclick \"Search button\"\ndone \"first run ok\"';;
+esac"#,
+            )?;
+            let brain = cli.brain();
+            let mut req1 = cli.request("Search Ada in Directory");
+            req1.mode = InputMode::Drive;
+            let status1 = run(&brain, req1).await?;
+            assert_eq!(status1.state, RunState::Done, "{status1:?}");
+            assert_eq!(status1.summary, "first run ok");
+            assert_eq!(cli.counts()?, (1, 1));
+            assert_eq!(brain.skill_cache().skill_count(), 1);
+
+            let mut req2 = cli.request("  Search   Ada in Directory ");
+            req2.mode = InputMode::Drive;
+            let status2 = run(&brain, req2).await?;
+            assert_eq!(status2.state, RunState::Done, "{status2:?}");
+            assert!(status2.summary.contains("Replayed verified skill"), "{status2:?}");
+            assert_eq!(status2.commands_executed, 2);
+            assert_eq!(cli.counts()?, (1, 1));
+
+            let mut req3 = cli.request("Search Grace in Directory");
+            req3.mode = InputMode::Drive;
+            let status3 = run(&brain, req3).await?;
+            assert_eq!(status3.state, RunState::Done, "{status3:?}");
+            assert_eq!(status3.summary, "hinted ok");
+            assert_eq!(cli.counts()?, (2, 2));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn zero_action_done_on_action_task_is_rejected_and_recovers() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'done \"결과는 408입니다\"'
+receive
+case "$frame" in
+*"REJECTED done:"*"zero executed actions"*)
+    respond 'click \"Search button\"\ndone \"executed and verified\"';;
+*) respond 'fail \"missing zero-action rejection\"';;
+esac"#,
+            )?;
+            let mut req = cli.request("계산기 열고 12 x 34 계산");
+            req.mode = InputMode::Drive;
+            let status = run(&cli.brain(), req).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "executed and verified");
+            assert_eq!(cli.counts()?, (1, 2));
+            Ok(())
+        }
     }
 }

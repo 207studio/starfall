@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod profile;
 pub mod readiness;
 pub mod server;
+pub mod skill_cache;
 
 pub use adaptive::{
     ABSOLUTE_MAX_CONTEXT_TOKENS, ABSOLUTE_MAX_TURNS, AdaptiveBudget, BudgetDecision,
@@ -37,6 +38,7 @@ pub use server::{
     RuntimeState, build_app_router, mounted_router, mounted_routes, serve, starfall_router,
     starfall_routes,
 };
+pub use skill_cache::{SkillCache, SkillRecord, normalize_task_key};
 
 #[cfg(test)]
 mod tests;

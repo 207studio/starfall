@@ -286,8 +286,24 @@ fn display_rect(d: &DisplayInfo) -> Rect {
     )
 }
 
+fn is_non_occluding_overlay(w: &WindowInfo) -> bool {
+    if w.is_own || w.owner_name.eq_ignore_ascii_case("starfall-overlay") {
+        return true;
+    }
+    w.layer >= 20
+        && (w.owner_name.eq_ignore_ascii_case("Dock")
+            || w.owner_name.eq_ignore_ascii_case("Window Server")
+            || w.owner_name.eq_ignore_ascii_case("Wallpaper"))
+}
+
+fn topmost_occluder(windows: &[WindowInfo], point: Point) -> Option<&WindowInfo> {
+    windows
+        .iter()
+        .find(|w| !is_non_occluding_overlay(w) && contains(w.bounds, point))
+}
+
 fn blocked(windows: &[WindowInfo], pid: u32, point: Point) -> Option<ExecOutcome> {
-    match windows.iter().find(|w| contains(w.bounds, point)) {
+    match topmost_occluder(windows, point) {
         Some(w) if w.pid == pid => None,
         Some(w) => Some(ExecOutcome::refused(format!(
             "target occluded by {}",
@@ -308,7 +324,7 @@ fn blocked_desktop_wide(
             point.x, point.y
         )));
     }
-    if let Some(hit) = windows.iter().find(|w| contains(w.bounds, point))
+    if let Some(hit) = topmost_occluder(windows, point)
         && excluded(&hit.owner_name, &[])
     {
         return Some(ExecOutcome::refused(format!(
@@ -328,7 +344,7 @@ fn inspect_point_excluded(
     if target_app.is_some_and(|a| excluded(a, &[])) {
         return true;
     }
-    if let Some(hit) = windows.iter().find(|w| contains(w.bounds, point))
+    if let Some(hit) = topmost_occluder(windows, point)
         && excluded(&hit.owner_name, &[])
     {
         return true;
@@ -1173,6 +1189,101 @@ mod tests {
             Point { x: -500, y: 400 },
             None
         ));
+    }
+
+    #[test]
+    fn system_chrome_backdrops_do_not_occlude_or_mask_protected_apps() {
+        let displays = vec![DisplayInfo {
+            id: 0,
+            width_px: 1920,
+            height_px: 1080,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
+        }];
+        let windows = vec![
+            WindowInfo {
+                pid: 1,
+                owner_name: "Window Server".into(),
+                title: "Menubar".into(),
+                bounds: Rect::new(0, 0, 1920, 30),
+                layer: 24,
+                is_target: false,
+                is_own: false,
+            },
+            WindowInfo {
+                pid: 2,
+                owner_name: "Dock".into(),
+                title: "Dock".into(),
+                bounds: Rect::new(0, 0, 1920, 1080),
+                layer: 20,
+                is_target: false,
+                is_own: false,
+            },
+            WindowInfo {
+                pid: 3,
+                owner_name: "starfall-overlay".into(),
+                title: String::new(),
+                bounds: Rect::new(0, 0, 1920, 1080),
+                layer: 101,
+                is_target: false,
+                is_own: false,
+            },
+            WindowInfo {
+                pid: 99,
+                owner_name: "1Password".into(),
+                title: "Vault".into(),
+                bounds: Rect::new(100, 100, 300, 200),
+                layer: 0,
+                is_target: false,
+                is_own: false,
+            },
+            WindowInfo {
+                pid: 42,
+                owner_name: "ego lite".into(),
+                title: "X".into(),
+                bounds: Rect::new(400, 30, 1400, 950),
+                layer: 0,
+                is_target: true,
+                is_own: false,
+            },
+        ];
+
+        assert_eq!(blocked(&windows, 42, Point { x: 1050, y: 700 }), None);
+
+        let protected = blocked_desktop_wide(&displays, &windows, Point { x: 200, y: 200 })
+            .expect("Dock backdrop must not shadow protected app underneath");
+        assert!(
+            protected
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("protected app") && e.contains("1Password"))
+        );
+        assert!(inspect_point_excluded(
+            &windows,
+            Point { x: 200, y: 200 },
+            None
+        ));
+
+        let real_modal = vec![
+            WindowInfo {
+                pid: 77,
+                owner_name: "Overlay".into(),
+                title: "Modal".into(),
+                bounds: Rect::new(500, 200, 400, 300),
+                layer: 1,
+                is_target: false,
+                is_own: false,
+            },
+            windows[4].clone(),
+        ];
+        assert!(
+            blocked(&real_modal, 42, Point { x: 600, y: 300 })
+                .and_then(|o| o.error)
+                .is_some_and(|e| e.contains("occluded by Overlay"))
+        );
     }
 
     #[test]

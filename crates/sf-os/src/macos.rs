@@ -1861,6 +1861,9 @@ impl Inputs {
             }
             Scroll { dx, dy, .. } => {
                 let p = point()?;
+                if !r.background {
+                    r.post(&mouse(p, MouseButton::Left, Motion::Move, 0)?, flags);
+                }
                 let event =
                     unsafe { owned(CGEventCreateScrollWheelEvent2(null(), 0, 2, *dy, *dx, 0)) }
                         .context("cannot create scroll event")?;

@@ -1,6 +1,7 @@
 pub mod change_gate;
 pub mod grounding;
 pub mod pipeline;
+pub mod resolve;
 pub mod ring;
 pub mod semantic;
 pub mod tile;
@@ -8,15 +9,19 @@ pub mod tile;
 pub use change_gate::{ChangeGate, DirtyRegion, PixelFormat};
 pub use grounding::{
     DEFAULT_VISION_AX_THRESHOLD, GroundedTarget, VisionGroundingRequest, build_grounding_request,
-    needs_vision_grounding, parse_grounded_targets, render_grounded_ir,
+    needs_vision_grounding, parse_grounded_targets, parse_grounded_targets_scaled,
+    render_grounded_ir,
 };
 pub use pipeline::{
     FREEFALL_TOKENS_PER_TURN, MIN_AX_COVERAGE, PerceptionEngine, RawFrameInput,
-    SKYDIVE_TOKENS_PER_SECOND,
+    SKYDIVE_TOKENS_PER_SECOND, active_window_crop,
 };
+pub use resolve::{TargetResolution, resolve_ax_target};
 pub use ring::{AdaptiveCadence, BoundedFrameRing, FrameEntry};
-pub use semantic::{ax_coverage, diff_trees, normalize_and_hash, render_delta, render_ir};
-pub use tile::{encode_dirty_tile, encode_full_keyframe};
+pub use semantic::{
+    ax_coverage, diff_trees, normalize_and_hash, render_delta, render_ir, summarize_delta,
+};
+pub use tile::{encode_dirty_tile, encode_full_keyframe, encode_zoomed_crop};
 
 #[cfg(test)]
 mod tests {
@@ -280,5 +285,171 @@ mod tests {
         assert_eq!(full.tier, PerceptionTier::FullKeyframe);
         assert_eq!(full.estimated_tokens, FREEFALL_TOKENS_PER_TURN);
         assert_eq!(full.tile_bounds, Some(Rect::new(0, 0, 256, 160)));
+        assert_eq!(full.tile_encoded_size, Some([256, 160]));
+    }
+
+    #[test]
+    fn direct_blake3_hash_is_stable_domain_separated_and_field_sensitive() {
+        let base = normalize_and_hash(tree(&["@e1"]));
+        assert_eq!(base.hash.len(), 64);
+        assert_eq!(normalize_and_hash(base.clone()).hash, base.hash);
+
+        let mut mod_epoch = base.clone();
+        mod_epoch.epoch += 1;
+        assert_ne!(normalize_and_hash(mod_epoch).hash, base.hash);
+
+        let mut mod_actions_split_a = base.clone();
+        mod_actions_split_a.nodes[0].actions = vec!["a".into(), "b".into()];
+        let mut mod_actions_split_b = base.clone();
+        mod_actions_split_b.nodes[0].actions = vec!["ab".into()];
+        assert_ne!(
+            normalize_and_hash(mod_actions_split_a).hash,
+            normalize_and_hash(mod_actions_split_b).hash
+        );
+
+        let mut mod_boundary_a = base.clone();
+        mod_boundary_a.app_name = "ab".into();
+        mod_boundary_a.window_title = "c".into();
+        let mut mod_boundary_b = base.clone();
+        mod_boundary_b.app_name = "a".into();
+        mod_boundary_b.window_title = "bc".into();
+        assert_ne!(
+            normalize_and_hash(mod_boundary_a).hash,
+            normalize_and_hash(mod_boundary_b).hash
+        );
+
+        let mut mod_children = base.clone();
+        mod_children.nodes[0].children_count = 3;
+        assert_ne!(normalize_and_hash(mod_children).hash, base.hash);
+
+        let mut mod_display = base.clone();
+        mod_display.display.origin_x = 1440;
+        assert_ne!(normalize_and_hash(mod_display).hash, base.hash);
+    }
+
+    #[test]
+    fn metadata_switches_always_emit_full_delta_never_patch() {
+        let base = normalize_and_hash(tree(&["@e1", "@e2", "@e3", "@e4"]));
+
+        let mut pid_changed = base.clone();
+        pid_changed.app_pid += 1;
+        assert!(matches!(
+            diff_trees(&base, &normalize_and_hash(pid_changed)),
+            UiDelta::Full(_)
+        ));
+
+        let mut app_changed = base.clone();
+        app_changed.app_name = "Calculator".into();
+        assert!(matches!(
+            diff_trees(&base, &normalize_and_hash(app_changed)),
+            UiDelta::Full(_)
+        ));
+
+        let mut title_changed = base.clone();
+        title_changed.window_title = "Other Doc".into();
+        assert!(matches!(
+            diff_trees(&base, &normalize_and_hash(title_changed)),
+            UiDelta::Full(_)
+        ));
+
+        let mut display_changed = base.clone();
+        display_changed.display.scale_factor = 2.0;
+        assert!(matches!(
+            diff_trees(&base, &normalize_and_hash(display_changed)),
+            UiDelta::Full(_)
+        ));
+    }
+
+    #[test]
+    fn summarize_delta_formats_compact_one_line_and_redacts_secure() {
+        let unchanged = UiDelta::Unchanged {
+            hash: "h".into(),
+            seq: 1,
+        };
+        assert_eq!(summarize_delta(&unchanged, 5), "");
+
+        let mut field = tree(&["@e69"]).nodes.pop().unwrap();
+        field.role = UiRole::TextField;
+        field.name = "필드\n편집".into();
+        field.value = Some("3,973".into());
+
+        let mut secret = tree(&["@e70"]).nodes.pop().unwrap();
+        secret.role = UiRole::TextField;
+        secret.name = "Password".into();
+        secret.secure = true;
+        secret.value = Some("super-secret-pw".into());
+
+        let mut anon = tree(&["@e71"]).nodes.pop().unwrap();
+        anon.name.clear();
+        anon.value = None;
+
+        let patch = UiDelta::Patch {
+            base_hash: "a".into(),
+            new_hash: "b".into(),
+            seq: 2,
+            added: vec![secret, anon],
+            updated: vec![field],
+            removed: vec!["@e1".into()],
+            focused_ref: None,
+        };
+        let summary = summarize_delta(&patch, 4);
+        assert!(!summary.contains('\n'));
+        assert!(!summary.contains("super-secret-pw"));
+        assert!(summary.contains("~@e69 \"필드 편집\"=\"3,973\""));
+        assert!(summary.contains("+@e70 \"Password\""));
+        assert!(!summary.contains("@e71"));
+
+        let capped = summarize_delta(&patch, 1);
+        assert!(capped.starts_with("~@e69 \"필드 편집\"=\"3,973\""));
+        assert!(capped.contains("(+1 more)"));
+        assert_eq!(summarize_delta(&patch, 0), "");
+
+        let mut full_tree = tree(&["@e1", "@e2"]);
+        full_tree.window_title = "Calc\nMain".into();
+        let full_summary = summarize_delta(&UiDelta::Full(full_tree), 3);
+        assert!(!full_summary.contains('\n'));
+        assert!(full_summary.contains("Editor") && full_summary.contains("Calc Main"));
+    }
+
+    #[test]
+    fn active_window_crop_and_process_with_crop_scale_retina_and_populate_encoded_size() {
+        let mut ui = tree(&["win", "btn"]);
+        ui.display = DisplayInfo {
+            id: 1,
+            width_px: 2880,
+            height_px: 1800,
+            width_pt: 1440.0,
+            height_pt: 900.0,
+            scale_factor: 2.0,
+            origin_x: 1440,
+            origin_y: 0,
+        };
+        ui.nodes[0].role = UiRole::Window;
+        ui.nodes[0].bounds = Rect::new(1540, 100, 300, 400);
+        let crop = active_window_crop(&ui, 2880, 1800).unwrap();
+        assert_eq!(crop, Rect::new(184, 184, 632, 832));
+
+        ui.nodes[0].bounds = Rect::new(1440, 0, 1440, 900);
+        assert_eq!(active_window_crop(&ui, 2880, 1800), None);
+
+        ui.nodes[0].bounds = Rect::new(1440, 0, 100, 100);
+        assert_eq!(active_window_crop(&ui, 0, 1800), None);
+        assert_eq!(active_window_crop(&tree(&["btn"]), 2880, 1800), None);
+
+        let mut engine = PerceptionEngine::new();
+        let bytes = vec![120u8; 256 * 160 * 4];
+        let small_crop = Rect::new(16, 20, 80, 60);
+        let (pkt, _) = engine
+            .process_with_crop(
+                tree(&["a", "b", "c", "d"]),
+                Some(frame(&bytes, 0)),
+                true,
+                Some(small_crop),
+            )
+            .unwrap();
+        assert_eq!(pkt.tier, PerceptionTier::DirtyTileVision);
+        assert_eq!(pkt.tile_bounds, Some(small_crop));
+        assert_eq!(pkt.tile_encoded_size, Some([80, 60]));
+        assert!(pkt.tile_jpeg_b64.is_some());
     }
 }

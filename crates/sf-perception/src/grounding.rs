@@ -66,18 +66,14 @@ fn to_i32(v: f64) -> i32 {
         .clamp(i32::MIN as f64 / 2.0, i32::MAX as f64 / 2.0) as i32
 }
 
-pub fn parse_grounded_targets(
-    raw: &str,
-    crop_bounds: Rect,
-    min_confidence: f32,
-) -> Vec<GroundedTarget> {
+fn parse_raw_targets(raw: &str, min_confidence: f32) -> Vec<(String, [f64; 4], f32)> {
     let Some(slice) = extract_array(raw) else {
         return Vec::new();
     };
     let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(slice) else {
         return Vec::new();
     };
-    let mut out: Vec<GroundedTarget> = items
+    items
         .into_iter()
         .filter_map(|item| serde_json::from_value::<RawTarget>(item).ok())
         .filter_map(|t| {
@@ -90,7 +86,19 @@ pub fn parse_grounded_targets(
             {
                 return None;
             }
-            let [x, y, w, h] = t.bbox;
+            Some((t.element.trim().to_string(), t.bbox, confidence))
+        })
+        .collect()
+}
+
+pub fn parse_grounded_targets(
+    raw: &str,
+    crop_bounds: Rect,
+    min_confidence: f32,
+) -> Vec<GroundedTarget> {
+    let mut out: Vec<GroundedTarget> = parse_raw_targets(raw, min_confidence)
+        .into_iter()
+        .filter_map(|(element, [x, y, w, h], confidence)| {
             let x0 = x.max(0.0).min(crop_bounds.w as f64);
             let y0 = y.max(0.0).min(crop_bounds.h as f64);
             let x1 = (x + w.max(0.0)).max(0.0).min(crop_bounds.w as f64);
@@ -107,7 +115,70 @@ pub fn parse_grounded_targets(
                 bh,
             );
             Some(GroundedTarget {
-                element: t.element.trim().to_string(),
+                element,
+                point: bounds.center(),
+                bounds,
+                confidence,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    out
+}
+
+pub fn parse_grounded_targets_scaled(
+    raw: &str,
+    crop_bounds_px: Rect,
+    encoded_size: [u32; 2],
+    display: &sf_protocol::DisplayInfo,
+    frame_size: [u32; 2],
+    min_confidence: f32,
+) -> Vec<GroundedTarget> {
+    let [enc_w, enc_h] = encoded_size;
+    let [frame_w, frame_h] = frame_size;
+    if crop_bounds_px.w == 0
+        || crop_bounds_px.h == 0
+        || enc_w == 0
+        || enc_h == 0
+        || frame_w == 0
+        || frame_h == 0
+        || !display.width_pt.is_finite()
+        || !display.height_pt.is_finite()
+        || display.width_pt <= 0.0
+        || display.height_pt <= 0.0
+    {
+        return Vec::new();
+    }
+    let jpeg_to_crop_x = crop_bounds_px.w as f64 / enc_w as f64;
+    let jpeg_to_crop_y = crop_bounds_px.h as f64 / enc_h as f64;
+    let px_to_pt_x = display.width_pt as f64 / frame_w as f64;
+    let px_to_pt_y = display.height_pt as f64 / frame_h as f64;
+    let mut out: Vec<GroundedTarget> = parse_raw_targets(raw, min_confidence)
+        .into_iter()
+        .filter_map(|(element, [x, y, w, h], confidence)| {
+            let jx0 = x.max(0.0).min(enc_w as f64);
+            let jy0 = y.max(0.0).min(enc_h as f64);
+            let jx1 = (x + w.max(0.0)).max(0.0).min(enc_w as f64);
+            let jy1 = (y + h.max(0.0)).max(0.0).min(enc_h as f64);
+            if jx1 <= jx0 || jy1 <= jy0 {
+                return None;
+            }
+            let frame_x0 = crop_bounds_px.x as f64 + jx0 * jpeg_to_crop_x;
+            let frame_y0 = crop_bounds_px.y as f64 + jy0 * jpeg_to_crop_y;
+            let frame_x1 = crop_bounds_px.x as f64 + jx1 * jpeg_to_crop_x;
+            let frame_y1 = crop_bounds_px.y as f64 + jy1 * jpeg_to_crop_y;
+            let pt_x0 = display.origin_x as f64 + frame_x0 * px_to_pt_x;
+            let pt_y0 = display.origin_y as f64 + frame_y0 * px_to_pt_y;
+            let pt_x1 = display.origin_x as f64 + frame_x1 * px_to_pt_x;
+            let pt_y1 = display.origin_y as f64 + frame_y1 * px_to_pt_y;
+            let bw = to_i32((pt_x1 - pt_x0).max(0.0)) as u32;
+            let bh = to_i32((pt_y1 - pt_y0).max(0.0)) as u32;
+            if bw == 0 || bh == 0 {
+                return None;
+            }
+            let bounds = Rect::new(to_i32(pt_x0), to_i32(pt_y0), bw, bh);
+            Some(GroundedTarget {
+                element,
                 point: bounds.center(),
                 bounds,
                 confidence,
@@ -229,5 +300,63 @@ mod tests {
             "@v1 \"Exit\" [150,260,20,20] (0.94)\n@v2 \"Play\" [101,202,3,4] (0.50)"
         );
         assert_eq!(render_grounded_ir(&[]), "");
+    }
+
+    #[test]
+    fn scaled_grounding_maps_retina_downscaled_and_zoomed_crops_with_origin() {
+        let display = sf_protocol::DisplayInfo {
+            id: 2,
+            width_px: 2880,
+            height_px: 1800,
+            width_pt: 1440.0,
+            height_pt: 900.0,
+            scale_factor: 2.0,
+            origin_x: -1440,
+            origin_y: 100,
+        };
+        let raw = "[{\"element\":\"Play\",\"bbox\":[100,50,80,40],\"confidence\":0.92},{\"element\":\"Low\",\"bbox\":[10,10,20,20],\"confidence\":0.2}]";
+        let targets = parse_grounded_targets_scaled(
+            raw,
+            Rect::new(200, 400, 1600, 1000),
+            [800, 500],
+            &display,
+            [2880, 1800],
+            0.5,
+        );
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].element, "Play");
+        assert_eq!(targets[0].bounds, Rect::new(-1240, 350, 80, 40));
+        assert_eq!(targets[0].point, Point { x: -1200, y: 370 });
+
+        let zoomed = parse_grounded_targets_scaled(
+            "[{\"element\":\"Icon\",\"bbox\":[40,80,80,40],\"confidence\":0.88}]",
+            Rect::new(400, 200, 100, 100),
+            [400, 400],
+            &display,
+            [2880, 1800],
+            0.5,
+        );
+        assert_eq!(zoomed.len(), 1);
+        assert_eq!(zoomed[0].bounds, Rect::new(-1235, 210, 10, 5));
+    }
+
+    #[test]
+    fn scaled_grounding_guards_zero_and_degenerate_inputs() {
+        let disp = sf_protocol::DisplayInfo::default();
+        let raw = "[{\"element\":\"OK\",\"bbox\":[10,10,20,20],\"confidence\":0.9}]";
+        let crop = Rect::new(0, 0, 200, 200);
+        assert!(parse_grounded_targets_scaled(raw, Rect::new(0, 0, 0, 200), [100, 100], &disp, [1280, 800], 0.5).is_empty());
+        assert!(parse_grounded_targets_scaled(raw, crop, [0, 100], &disp, [1280, 800], 0.5).is_empty());
+        assert!(parse_grounded_targets_scaled(raw, crop, [100, 100], &disp, [0, 800], 0.5).is_empty());
+        let bad_disp = sf_protocol::DisplayInfo {
+            width_pt: 0.0,
+            ..disp.clone()
+        };
+        assert!(parse_grounded_targets_scaled(raw, crop, [100, 100], &bad_disp, [1280, 800], 0.5).is_empty());
+        let nan_disp = sf_protocol::DisplayInfo {
+            height_pt: f32::NAN,
+            ..disp
+        };
+        assert!(parse_grounded_targets_scaled(raw, crop, [100, 100], &nan_disp, [1280, 800], 0.5).is_empty());
     }
 }

@@ -1,5 +1,7 @@
+#[cfg(unix)]
+use crate::AuditPhase;
 use crate::{
-    AuditPhase, BrainConfig, ConfirmBroker, ConstellationAuthPolicy, MemoryReceiptSink, Principal,
+    BrainConfig, ConfirmBroker, ConstellationAuthPolicy, MemoryReceiptSink, Principal,
     RuntimeState, StarfallBrain, mcp, mounted_router, mounted_routes, run_benchmarks,
     starfall_router, starfall_routes,
 };

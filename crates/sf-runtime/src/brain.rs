@@ -1473,12 +1473,12 @@ impl StarfallBrain {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn active_reserved_run_ids(&self) -> usize {
         self.checkpoints.lock().unwrap().active_ids.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn save_checkpoint(&self, owner: Principal, checkpoint: RunCheckpoint) {
         self.save_checkpoint_with_parent(owner, checkpoint, None);
     }
@@ -1541,7 +1541,7 @@ impl StarfallBrain {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn mark_completed_checkpoints(
         &self,
         owner: Principal,

@@ -153,6 +153,7 @@ mod tests {
             dirty_rects: vec![],
             tile_jpeg_b64: tile.then(|| "QUJD".to_string()),
             tile_bounds: tile.then(|| Rect::new(100, 200, 400, 300)),
+            tile_encoded_size: None,
             ax_coverage: coverage,
             estimated_tokens: 0,
             baseline_video_tokens: 0,

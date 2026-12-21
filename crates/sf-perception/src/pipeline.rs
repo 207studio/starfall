@@ -75,6 +75,7 @@ impl PerceptionEngine {
             dirty_rects: Vec::new(),
             tile_jpeg_b64: None,
             tile_bounds: None,
+            tile_encoded_size: None,
             ax_coverage: coverage,
             estimated_tokens: text.len().div_ceil(4),
             baseline_video_tokens: video_tokens.min(usize::MAX as u128) as usize,

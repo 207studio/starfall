@@ -230,6 +230,8 @@ pub struct PerceptionPacket {
     pub tile_jpeg_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_bounds: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_encoded_size: Option<[u32; 2]>,
     pub ax_coverage: f32,
     pub estimated_tokens: usize,
     pub baseline_video_tokens: usize,
@@ -269,6 +271,20 @@ pub enum ActionCommand {
     },
     FocusRef {
         target_ref: String,
+    },
+    ClickTarget {
+        target: String,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        count: u8,
+    },
+    TypeTarget {
+        target: String,
+        text: String,
+    },
+    FocusTarget {
+        target: String,
     },
     Click {
         x: i32,
@@ -359,6 +375,9 @@ impl ActionCommand {
             Self::ClickRef { .. }
                 | Self::TypeRef { .. }
                 | Self::FocusRef { .. }
+                | Self::ClickTarget { .. }
+                | Self::TypeTarget { .. }
+                | Self::FocusTarget { .. }
                 | Self::Click { .. }
                 | Self::DoubleClick { .. }
                 | Self::Drag { .. }
@@ -376,9 +395,9 @@ impl ActionCommand {
 
     pub const fn verb(&self) -> &'static str {
         match self {
-            Self::ClickRef { .. } | Self::Click { .. } => "click",
-            Self::TypeRef { .. } | Self::Type { .. } => "type",
-            Self::FocusRef { .. } => "focus",
+            Self::ClickRef { .. } | Self::ClickTarget { .. } | Self::Click { .. } => "click",
+            Self::TypeRef { .. } | Self::TypeTarget { .. } | Self::Type { .. } => "type",
+            Self::FocusRef { .. } | Self::FocusTarget { .. } => "focus",
             Self::DoubleClick { .. } => "double",
             Self::Move { .. } => "move",
             Self::Drag { .. } => "drag",
@@ -405,6 +424,15 @@ impl ActionCommand {
             Self::ClickRef { target_ref, .. }
             | Self::TypeRef { target_ref, .. }
             | Self::FocusRef { target_ref } => Some(target_ref.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn target_name(&self) -> Option<&str> {
+        match self {
+            Self::ClickTarget { target, .. }
+            | Self::TypeTarget { target, .. }
+            | Self::FocusTarget { target } => Some(target.as_str()),
             _ => None,
         }
     }
@@ -926,6 +954,18 @@ mod tests {
             ActionCommand::Fail {
                 reason: "blocked by login".into(),
             },
+            ActionCommand::ClickTarget {
+                target: "곱하기".into(),
+                button: MouseButton::Left,
+                count: 1,
+            },
+            ActionCommand::TypeTarget {
+                target: "Search".into(),
+                text: "Jev".into(),
+            },
+            ActionCommand::FocusTarget {
+                target: "Address bar".into(),
+            },
         ];
         assert!(commands[0].is_mutating());
         assert_eq!(commands[0].verb(), "open_app");
@@ -936,6 +976,9 @@ mod tests {
         assert_eq!(commands[4].verb(), "screenshot");
         assert!(!commands[5].is_mutating());
         assert_eq!(commands[5].verb(), "fail");
+        assert_eq!(commands[6].target_name(), Some("곱하기"));
+        assert_eq!(commands[7].target_name(), Some("Search"));
+        assert_eq!(commands[8].target_name(), Some("Address bar"));
         for cmd in commands {
             let encoded = serde_json::to_string(&cmd).unwrap();
             let decoded: ActionCommand = serde_json::from_str(&encoded).unwrap();

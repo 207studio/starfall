@@ -76,7 +76,7 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
         cmd.target_ref()
             .map_or(node.focused, |id| id == node.ref_id)
     };
-    let output = match cmd {
+    let outputs: [Option<&str>; 2] = match cmd {
         Type { text }
         | TypeRef { text, .. }
         | Say { text }
@@ -86,11 +86,13 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
         | OpenUrl { url: text }
         | Shell { command: text }
         | Fail { reason: text }
-        | Done { summary: text } => Some(text),
-        _ => None,
+        | Done { summary: text } => [Some(text.as_str()), None],
+        ClickTarget { target, .. } | FocusTarget { target } => [Some(target.as_str()), None],
+        TypeTarget { target, text } => [Some(target.as_str()), Some(text.as_str())],
+        _ => [None, None],
     };
-    if let Some(text) = output
-        && nodes.iter().filter(|node| node.secure).any(|node| {
+    for text in outputs.into_iter().flatten() {
+        if nodes.iter().filter(|node| node.secure).any(|node| {
             node.value
                 .as_deref()
                 .is_some_and(|v| !v.is_empty() && text.contains(v))
@@ -98,9 +100,9 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
                     && text
                         .split(|c: char| !c.is_ascii_alphanumeric() && c != '@')
                         .any(|word| word == node.ref_id))
-        })
-    {
-        return SECURE;
+        }) {
+            return SECURE;
+        }
     }
     match cmd {
         Inspect { rect } if nodes.iter().any(|n| n.secure && overlaps(*rect, n.bounds)) => {
@@ -124,6 +126,36 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
         }
         ClickRef { .. } | FocusRef { .. } if nodes.iter().filter(targeted).any(risky) => {
             return RISKY;
+        }
+        ClickTarget { target, count, .. } => {
+            if target.trim().is_empty() {
+                return (Deny, "target.empty", 1.0, "Target label is required");
+            }
+            if *count == 0 {
+                return (Deny, "click.count", 1.0, "Click count must be positive");
+            }
+            if risky_label(target) {
+                return RISKY;
+            }
+        }
+        FocusTarget { target } => {
+            if target.trim().is_empty() {
+                return (Deny, "target.empty", 1.0, "Target label is required");
+            }
+            if risky_label(target) {
+                return RISKY;
+            }
+        }
+        TypeTarget { target, text } => {
+            if target.trim().is_empty() {
+                return (Deny, "target.empty", 1.0, "Target label is required");
+            }
+            if destructive(text) {
+                return (Deny, "shell.destructive", 1.0, "Destructive shell command");
+            }
+            if risky_label(target) {
+                return RISKY;
+            }
         }
         Click { x, y, .. } | DoubleClick { x, y }
             if nodes
@@ -238,8 +270,8 @@ fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
     DEFAULT
 }
 
-fn risky(node: &UiNode) -> bool {
-    let name = node.name.to_ascii_lowercase();
+fn risky_label(label: &str) -> bool {
+    let name = label.to_ascii_lowercase();
     [
         "send",
         "delete",
@@ -255,6 +287,10 @@ fn risky(node: &UiNode) -> bool {
     ]
     .iter()
     .any(|word| name.contains(word))
+}
+
+fn risky(node: &UiNode) -> bool {
+    risky_label(&node.name)
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
@@ -658,8 +694,55 @@ mod tests {
             OpenUrl { url: "https://example.com/?q=9876".into() },
             Shell { command: "echo 9876".into() },
             Fail { reason: "pin is @e1".into() },
+            ClickTarget {
+                target: "9876".into(),
+                button: Default::default(),
+                count: 1,
+            },
+            TypeTarget {
+                target: "Search".into(),
+                text: "9876".into(),
+            },
         ] {
             assert_eq!(SafetyGate.assess(&cmd, Some(&snapshot)).action, Deny);
         }
+        assert_eq!(
+            SafetyGate
+                .assess(
+                    &ClickTarget {
+                        target: "Delete Account".into(),
+                        button: Default::default(),
+                        count: 1,
+                    },
+                    None
+                )
+                .action,
+            Confirm
+        );
+        assert_eq!(
+            SafetyGate
+                .assess(
+                    &TypeTarget {
+                        target: "Terminal".into(),
+                        text: "rm -rf /".into(),
+                    },
+                    None
+                )
+                .action,
+            Deny
+        );
+        assert_eq!(
+            SafetyGate
+                .assess(
+                    &ClickTarget {
+                        target: "   ".into(),
+                        button: Default::default(),
+                        count: 1,
+                    },
+                    None
+                )
+                .action,
+            Deny
+        );
     }
 }

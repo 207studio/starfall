@@ -229,6 +229,9 @@ pub fn format_step(cmd: &ActionCommand) -> String {
         ActionCommand::OpenApp { app } => format!("open_app {app:?}"),
         ActionCommand::FocusApp { app } => format!("focus_app {app:?}"),
         ActionCommand::OpenUrl { url } => format!("open_url {url:?}"),
+        ActionCommand::ClickTarget { target, .. } => format!("click {target:?}"),
+        ActionCommand::TypeTarget { target, .. } => format!("type_at {target:?}"),
+        ActionCommand::FocusTarget { target } => format!("focus {target:?}"),
         _ => match cmd.target_ref() {
             Some(target) => format!("{} {target}", cmd.verb()),
             None => cmd.verb().into(),
@@ -242,6 +245,14 @@ pub fn format_step_detail(cmd: &ActionCommand) -> String {
         ActionCommand::FocusApp { app } => format!("focus_app {app:?}"),
         ActionCommand::OpenUrl { url } => format!("open_url {url:?}"),
         ActionCommand::Shell { command } => format!("shell ({} chars)", command.chars().count()),
+        ActionCommand::ClickTarget { target, count, .. } if *count > 1 => {
+            format!("click {target:?} x{count}")
+        }
+        ActionCommand::ClickTarget { target, .. } => format!("click {target:?}"),
+        ActionCommand::TypeTarget { target, text } => {
+            format!("type_at {target:?} ({} chars)", text.chars().count())
+        }
+        ActionCommand::FocusTarget { target } => format!("focus {target:?}"),
         ActionCommand::ClickRef { target_ref, count, .. } if *count > 1 => {
             format!("click {target_ref} x{count}")
         }
@@ -294,6 +305,15 @@ pub fn command_signature(cmd: &ActionCommand) -> String {
             format!("type_ref:{target_ref}:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
         }
         ActionCommand::FocusRef { target_ref } => format!("focus_ref:{target_ref}"),
+        ActionCommand::ClickTarget {
+            target,
+            button,
+            count,
+        } => format!("click_target:{target}:{button:?}:{count}"),
+        ActionCommand::TypeTarget { target, text } => {
+            format!("type_target:{target}:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
+        }
+        ActionCommand::FocusTarget { target } => format!("focus_target:{target}"),
         ActionCommand::Click { x, y, button, count } => format!("click:{x},{y}:{button:?}:{count}"),
         ActionCommand::DoubleClick { x, y } => format!("double:{x},{y}"),
         ActionCommand::Move { x, y } => format!("move:{x},{y}"),

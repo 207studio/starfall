@@ -222,17 +222,17 @@ pub(crate) fn resolve_aether_binary() -> Option<PathBuf> {
     } else {
         "aether"
     };
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(bin_name);
-            if executable(&sibling) {
-                return Some(sibling);
-            }
-            if let Some(parent) = dir.parent() {
-                let parent_sibling = parent.join(bin_name);
-                if executable(&parent_sibling) {
-                    return Some(parent_sibling);
-                }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if executable(&sibling) {
+            return Some(sibling);
+        }
+        if let Some(parent) = dir.parent() {
+            let parent_sibling = parent.join(bin_name);
+            if executable(&parent_sibling) {
+                return Some(parent_sibling);
             }
         }
     }
@@ -241,7 +241,7 @@ pub(crate) fn resolve_aether_binary() -> Option<PathBuf> {
         .unwrap_or_default()
         .into_iter()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(&bin_name))
+        .map(|dir| dir.join(bin_name))
         .find(|p| executable(p));
     if path_hit.is_some() {
         return path_hit;

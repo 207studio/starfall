@@ -81,6 +81,11 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
         | TypeRef { text, .. }
         | Say { text }
         | Note { text }
+        | OpenApp { app: text }
+        | FocusApp { app: text }
+        | OpenUrl { url: text }
+        | Shell { command: text }
+        | Fail { reason: text }
         | Done { summary: text } => Some(text),
         _ => None,
     };
@@ -132,6 +137,33 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
             return (Confirm, "input.hold", 0.7, "Confirm held input");
         }
         Press { keys } => return shortcut(keys, nodes),
+        Shell { command } => {
+            if destructive(command) {
+                return (Deny, "shell.destructive", 1.0, "Destructive shell command");
+            }
+        }
+        OpenApp { app } | FocusApp { app } => {
+            if app.trim().is_empty() {
+                return (Deny, "app.empty", 1.0, "Application name is required");
+            }
+            return NAV;
+        }
+        OpenUrl { url } => {
+            let lower = url.trim().to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                return NAV;
+            }
+            if lower.is_empty() || lower.starts_with("javascript:") || lower.starts_with("data:") {
+                return (Deny, "url.unsafe", 1.0, "Unsafe URL scheme");
+            }
+            return (
+                Confirm,
+                "url.scheme",
+                0.7,
+                "Confirm opening non-HTTP URL scheme",
+            );
+        }
+        Screenshot => return NAV,
         _ => {}
     }
     DEFAULT
@@ -558,6 +590,76 @@ mod tests {
             },
         ] {
             assert_eq!(SafetyGate.assess(&cmd, None).action, Confirm);
+        }
+    }
+
+    #[test]
+    fn desktop_autonomy_command_rules() {
+        assert_eq!(
+            SafetyGate
+                .assess(&OpenApp { app: "Calculator".into() }, None)
+                .action,
+            Allow
+        );
+        assert_eq!(
+            SafetyGate
+                .assess(&OpenApp { app: "   ".into() }, None)
+                .action,
+            Deny
+        );
+        assert_eq!(
+            SafetyGate
+                .assess(&FocusApp { app: "Notes".into() }, None)
+                .action,
+            Allow
+        );
+        assert_eq!(
+            SafetyGate
+                .assess(&OpenUrl { url: "https://example.com".into() }, None)
+                .action,
+            Allow
+        );
+        assert_eq!(
+            SafetyGate
+                .assess(&OpenUrl { url: "javascript:alert(1)".into() }, None)
+                .action,
+            Deny
+        );
+        assert_eq!(
+            SafetyGate
+                .assess(&OpenUrl { url: "file:///etc/hosts".into() }, None)
+                .action,
+            Confirm
+        );
+        assert_eq!(SafetyGate.assess(&Screenshot, None).action, Allow);
+        assert_eq!(
+            SafetyGate
+                .assess(&Shell { command: "echo ok".into() }, None)
+                .action,
+            Allow
+        );
+        assert_eq!(
+            SafetyGate
+                .assess(&Shell { command: "rm -rf /tmp/x".into() }, None)
+                .action,
+            Deny
+        );
+        assert_eq!(
+            SafetyGate
+                .assess(&Fail { reason: "cannot reach host".into() }, None)
+                .action,
+            Allow
+        );
+
+        let mut snapshot = tree("PIN", true);
+        snapshot.nodes[0].value = Some("9876".into());
+        for cmd in [
+            OpenApp { app: "9876".into() },
+            OpenUrl { url: "https://example.com/?q=9876".into() },
+            Shell { command: "echo 9876".into() },
+            Fail { reason: "pin is @e1".into() },
+        ] {
+            assert_eq!(SafetyGate.assess(&cmd, Some(&snapshot)).action, Deny);
         }
     }
 }

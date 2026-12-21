@@ -4,8 +4,8 @@ use crate::{
     DEFAULT_STAGNATION_LIMIT, DEFAULT_TRANSIENT_RETRIES, DisplayLockTable, EvidenceBundle,
     PartialReplanTracker, Principal, ProfileStep, ReceiptSink, ShellExecutor, StepReceipt,
     adaptive::{
-        COMPACT_KEEP_STEPS, command_signature, compact_steps, format_step, push_bounded_note,
-        push_bounded_step,
+        COMPACT_KEEP_STEPS, command_signature, compact_steps, format_step, format_step_detail,
+        push_bounded_note, push_bounded_step,
     },
     classify_step_profile, format_suffix_replan_prompt, parse_profile_steps, profile_tool_prompt,
     requires_display_lock,
@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use sf_engine::{
     EngineError, EngineErrorKind, EngineImage, EngineManifest, EngineProbe, EngineRegistry,
-    EngineSession, RoleResolver, TokenLedger, estimate_text_tokens,
+    EngineSession, PlanContext, RoleResolver, TokenLedger, estimate_text_tokens,
 };
 use sf_os::{ExecOutcome, OsBackend, RawFrame};
 use sf_perception::{
@@ -23,7 +23,7 @@ use sf_protocol::{
     ActionCommand, ActionTelemetry, AssessmentTier, AssessmentVerdict, DoctorReport,
     EngineTransport, InputMode, PerceptionPacket, RolePlan, RunCheckpoint, RunState, SafetyAction,
     SafetyVerdict, SessionEvent, StepProfile, StopReason, TaskRunRequest, TaskRunStatus,
-    UiTreeSnapshot, new_id,
+    UiTreeSnapshot, WindowSummary, new_id,
 };
 use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate};
 use std::{
@@ -42,6 +42,9 @@ const MAX_CHECKPOINT_OWNERS_PER_WORKSPACE: usize = 64;
 const MAX_CHECKPOINT_WORKSPACES: usize = 64;
 const DEFAULT_COMPUTER_ID: &str = "local";
 const PROFILE_OUTPUT_LIMIT: usize = 1200;
+const MAX_CONSECUTIVE_ACTION_FAILURES: u32 = 5;
+const MAX_STEP_LOG: usize = 16;
+const INLINE_SHELL_OUTPUT_LIMIT: usize = 500;
 
 #[derive(Clone, Debug)]
 pub struct BrainConfig {
@@ -534,10 +537,12 @@ impl Drop for Run {
 
 struct Observation {
     tree: UiTreeSnapshot,
+    windows: Vec<WindowSummary>,
     packet: PerceptionPacket,
     text: String,
     observe_us: u64,
     diff_us: u64,
+    fallback_note: Option<String>,
 }
 
 #[derive(Default)]
@@ -558,6 +563,7 @@ struct Recovery {
     max_transient_retries: u32,
     retry_limit_hit: bool,
     confirmed: Vec<String>,
+    step_log: Vec<String>,
     mutations: Vec<ActionCommand>,
     resume_banner: Option<String>,
 }
@@ -572,6 +578,7 @@ impl Recovery {
             max_transient_retries,
             retry_limit_hit: false,
             confirmed: run.confirmed_steps.clone(),
+            step_log: Vec::new(),
             mutations: Vec::new(),
             resume_banner: run.resume_banner.clone(),
         }
@@ -584,12 +591,25 @@ impl Recovery {
         }
     }
 
+    fn push_log(&mut self, entry: String) {
+        if self.step_log.last().is_some_and(|last| last == &entry) {
+            return;
+        }
+        self.step_log.push(entry);
+        if self.step_log.len() > MAX_STEP_LOG {
+            let drop_n = self.step_log.len() - MAX_STEP_LOG;
+            self.step_log.drain(..drop_n);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn respawn_session(
         &self,
         brain: &StarfallBrain,
         session: &mut EngineSession,
         manifest: &EngineManifest,
         req: &TaskRunRequest,
+        active_target: Option<&str>,
         tree: &mut UiTreeSnapshot,
         image: &mut Option<EngineImage<'_>>,
         prompt: &mut String,
@@ -598,12 +618,15 @@ impl Recovery {
         let fresh = normalize_and_hash(
             brain
                 .backend
-                .capture_tree(req.target_app.as_deref(), 1500)?,
+                .capture_tree(active_target, 1500)
+                .or_else(|_| brain.backend.capture_tree(None, 1500))?,
         );
-        ensure!(
-            fresh.app_pid == tree.app_pid,
-            "Target changed during recovery"
-        );
+        if active_target.is_some() {
+            ensure!(
+                fresh.app_pid == tree.app_pid,
+                "Target changed during recovery"
+            );
+        }
         *tree = fresh;
         *image = None;
         if !dry_run && !self.confirmed.is_empty() && !prompt.contains("\nDo not repeat already executed actions.") {
@@ -614,14 +637,19 @@ impl Recovery {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn plan(
         &mut self,
         brain: &StarfallBrain,
         session: &mut EngineSession,
         manifest: &EngineManifest,
         req: &TaskRunRequest,
+        active_target: Option<&str>,
         tree: &mut UiTreeSnapshot,
+        windows: &[WindowSummary],
         jpeg: Option<&str>,
+        allow_shell: bool,
+        turn: u32,
     ) -> Result<(Vec<ActionCommand>, u32)> {
         let dry_run = req.mode == InputMode::DryRun;
         let mut image = jpeg
@@ -642,10 +670,18 @@ impl Recovery {
             prompt.push_str(&self.confirmed.join("; "));
         }
         loop {
-            let error = match session
-                .plan_with_context(&prompt, tree, image, dry_run, &self.confirmed)
-                .await
-            {
+            let ctx = PlanContext {
+                task: &prompt,
+                tree,
+                windows,
+                image,
+                dry_run,
+                confirmed: &self.confirmed,
+                step_log: &self.step_log,
+                allow_shell,
+                turn,
+            };
+            let error = match session.plan_with_observation(&ctx).await {
                 Ok(commands) => {
                     self.resume_banner = None;
                     return Ok((commands, attempt));
@@ -669,6 +705,7 @@ impl Recovery {
                         session,
                         manifest,
                         req,
+                        active_target,
                         tree,
                         &mut image,
                         &mut prompt,
@@ -694,6 +731,7 @@ impl Recovery {
                             session,
                             manifest,
                             req,
+                            active_target,
                             tree,
                             &mut image,
                             &mut prompt,
@@ -774,6 +812,7 @@ impl<'a> AuditLog<'a> {
         receipt.timestamp_ms = timestamp_ms();
         receipt.via = match outcome.via.as_str() {
             via @ ("dry_run" | "local" | "blocked" | "release" | "hid" | "post_to_pid"
+            | "open_app" | "focus_app" | "open_url" | "shell"
             | "AXFocus" | "AXValue" | "AXPress" | "CGEventPostToPid" | "CGEventPost"
             | "SendInput" | "PostMessage" | "UIA") => via,
             _ => "backend",
@@ -1021,14 +1060,50 @@ impl StarfallBrain {
         target: Option<&str>,
         force: bool,
     ) -> Result<Observation> {
+        self.capture_for_run(engine, target, force, false)
+    }
+
+    fn capture_for_run(
+        &self,
+        engine: &mut PerceptionEngine,
+        target: Option<&str>,
+        force: bool,
+        allow_desktop_fallback: bool,
+    ) -> Result<Observation> {
         let start = Instant::now();
-        let tree = self.backend.capture_tree(target, 1500)?;
-        let frame = if force || ax_coverage(&tree) < 0.35 {
-            let mut frame = self
+        let mut fallback_note = None;
+        let mut effective_force = force;
+        let tree = match self.backend.capture_tree(target, 1500) {
+            Ok(tree) => tree,
+            Err(err) if allow_desktop_fallback && target.is_some() => {
+                let name = target.unwrap_or_default();
+                fallback_note = Some(format!(
+                    "Target app \"{name}\" has no visible window yet ({err}); use open_app \"{name}\" to launch it."
+                ));
+                effective_force = true;
+                self.backend.capture_tree(None, 1500)?
+            }
+            Err(err) => return Err(err),
+        };
+        let windows = self
+            .backend
+            .windows(target)
+            .or_else(|_| self.backend.windows(None))
+            .map(|list| sf_os::window_summaries(&list))
+            .unwrap_or_default();
+        let needs_vision = effective_force || ax_coverage(&tree) < 0.35 || tree.nodes.is_empty();
+        let frame = if needs_vision {
+            match self
                 .backend
-                .capture_screen(Some(tree.display.id), &self.config.exclude_bundle_ids)?;
-            mask_secure_fields(&mut frame, &tree)?;
-            Some(frame)
+                .capture_screen(Some(tree.display.id), &self.config.exclude_bundle_ids)
+            {
+                Ok(mut frame) => {
+                    mask_secure_fields(&mut frame, &tree)?;
+                    Some(frame)
+                }
+                Err(_) if allow_desktop_fallback => None,
+                Err(err) => return Err(err),
+            }
         } else {
             None
         };
@@ -1042,17 +1117,19 @@ impl StarfallBrain {
             format: PixelFormat::Bgra,
             timestamp_ms: f.timestamp_ms,
         });
-        let (packet, text) = engine.process(tree.clone(), input, force)?;
+        let (packet, text) = engine.process(tree.clone(), input, effective_force)?;
         let tree = match &packet.delta {
             sf_protocol::UiDelta::Full(normalized) => normalized.clone(),
             _ => normalize_and_hash(tree),
         };
         Ok(Observation {
             tree,
+            windows,
             packet,
             text,
             observe_us,
             diff_us: micros(diff),
+            fallback_note,
         })
     }
 
@@ -1578,7 +1655,7 @@ impl StarfallBrain {
         retry_limit_hit: &mut bool,
     ) -> Result<()> {
         let mut req = run.request.clone();
-        let target = req.target_app.as_deref();
+        let mut active_target = req.target_app.clone();
         let manifest = if run.action.is_none() {
             let manifest = self
                 .registry
@@ -1597,6 +1674,12 @@ impl StarfallBrain {
         } else {
             None
         };
+        let is_demo = matches!(
+            manifest.map(|m| &m.transport),
+            Some(EngineTransport::BuiltinDemo)
+        );
+        let allow_desktop_fallback = session.is_some() && !is_demo;
+        let allow_inline_shell = self.shell.is_some();
         let mut perception = Box::<PerceptionEngine>::default();
         let mut ledger = TokenLedger::default();
         let audit = self
@@ -1621,33 +1704,36 @@ impl StarfallBrain {
             .with_prefix(run.confirmed_steps.clone());
         let mut start_hash = None;
         let mut dirty_seen = false;
-        let dispatch_action =
-            |cmd: &ActionCommand, context: Option<(u32, u32, &UiTreeSnapshot)>| {
-                if let Some(log) = &audit {
-                    log.intent(
-                        cmd.verb(),
-                        context.map(|(turn, attempt, tree)| (turn, attempt, tree.hash.as_str())),
-                    );
-                }
-                let outcome = self
-                    .backend
-                    .execute(cmd, req.mode, context.map(|(_, _, tree)| tree), target)
-                    .unwrap_or_else(|e| ExecOutcome {
-                        via: "backend".into(),
-                        error: Some(e.to_string()),
-                        ..Default::default()
-                    });
-                if let Some(log) = &audit {
-                    log.result(&outcome);
-                }
-                outcome
-            };
+        let dispatch_action = |cmd: &ActionCommand,
+                               context: Option<(u32, u32, &UiTreeSnapshot)>,
+                               target: Option<&str>| {
+            if let Some(log) = &audit {
+                log.intent(
+                    cmd.verb(),
+                    context.map(|(turn, attempt, tree)| (turn, attempt, tree.hash.as_str())),
+                );
+            }
+            let outcome = self
+                .backend
+                .execute(cmd, req.mode, context.map(|(_, _, tree)| tree), target)
+                .unwrap_or_else(|e| ExecOutcome {
+                    via: "backend".into(),
+                    error: Some(e.to_string()),
+                    ..Default::default()
+                });
+            if let Some(log) = &audit {
+                log.result(&outcome);
+            }
+            outcome
+        };
         let mut held = HeldState::default();
+        let release_target = req.target_app.clone();
         let mut guard = HeldGuard::new(&mut held, |cmd| {
-            dispatch_action(&cmd, None);
+            dispatch_action(&cmd, None, release_target.as_deref());
         });
         let mut last = Instant::now();
         let mut force_vision = false;
+        let mut consecutive_failures: u32 = 0;
         let mut recovery = Recovery::from_run(run, self.config.max_transient_retries);
         let mut turn: u32 = 0;
         loop {
@@ -1660,8 +1746,16 @@ impl StarfallBrain {
                 .acquire_gui(&computer_id, self.display_id)
                 .await;
             run.status.turn = turn;
-            let obs = self.capture(&mut perception, target, force_vision)?;
+            let obs = self.capture_for_run(
+                &mut perception,
+                active_target.as_deref(),
+                force_vision,
+                allow_desktop_fallback,
+            )?;
             force_vision = false;
+            if let Some(note) = obs.fallback_note {
+                recovery.push_log(note);
+            }
             let packet = obs.packet;
             let used = packet.estimated_tokens;
             let saved = sf_perception::FREEFALL_TOKENS_PER_TURN.saturating_sub(used);
@@ -1710,10 +1804,11 @@ impl StarfallBrain {
             }
 
             let mut tree = obs.tree;
+            let windows = obs.windows;
             while let Ok(note) = run.guidance.try_recv() {
                 push_bounded_note(&mut run.notes, &note);
                 recovery.steered = true;
-                if matches!(manifest.map(|m| &m.transport), Some(EngineTransport::BuiltinDemo)) {
+                if is_demo {
                     req.task = note;
                 } else {
                     req.task.push_str("\n[Live Steering Instruction]\n");
@@ -1729,8 +1824,12 @@ impl StarfallBrain {
                             &mut session.engine,
                             manifest,
                             &req,
+                            active_target.as_deref(),
                             &mut tree,
+                            &windows,
                             packet.tile_jpeg_b64.as_deref(),
+                            allow_inline_shell,
+                            turn,
                         )
                         .await;
                     if recovery.retry_limit_hit {
@@ -1750,7 +1849,7 @@ impl StarfallBrain {
             let mut had_inspect = false;
             let mut had_mutating = false;
             let mut turn_signatures = Vec::new();
-            let mut commands = commands.into_iter();
+            let mut commands = commands.into_iter().peekable();
             while let Some(cmd) = commands.next() {
                 tokio::task::yield_now().await;
                 if self.is_interrupted() {
@@ -1783,6 +1882,22 @@ impl StarfallBrain {
                     },
                 );
                 if verdict.action == SafetyAction::Deny {
+                    if verdict.rule_id == "target.stale"
+                        && allow_desktop_fallback
+                        && consecutive_failures < MAX_CONSECUTIVE_ACTION_FAILURES
+                    {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        let detail = format_step_detail(&cmd);
+                        let msg = format!(
+                            "FAILED: {detail} -> {} (use a current @eN from Elements, coordinates, or open_app)",
+                            verdict.reason
+                        );
+                        push_bounded_note(&mut run.notes, &msg);
+                        recovery.push_log(msg);
+                        turn_signatures.push(format!("stale:{}", command_signature(&cmd)));
+                        force_vision = true;
+                        break;
+                    }
                     run.status.stop_reason = Some(StopReason::SafetyDenied);
                     bail!("{}", verdict.reason);
                 }
@@ -1804,7 +1919,9 @@ impl StarfallBrain {
                         run.status.summary = "Confirmation declined or expired".into();
                         return Ok(());
                     }
-                    let current = normalize_and_hash(self.backend.capture_tree(target, 1500)?);
+                    let current = normalize_and_hash(
+                        self.backend.capture_tree(active_target.as_deref(), 1500)?,
+                    );
                     ensure!(
                         current.hash == tree.hash,
                         "Target changed during confirmation"
@@ -1824,6 +1941,7 @@ impl StarfallBrain {
                     if !assessed.passed {
                         let reason = format!("Completion rejected: {}", assessed.reason);
                         push_bounded_note(&mut run.notes, &reason);
+                        recovery.push_log(reason.clone());
                         if !tracker.can_replan() {
                             run.status.stop_reason = Some(StopReason::ActionFailed);
                             bail!("{reason}");
@@ -1832,11 +1950,68 @@ impl StarfallBrain {
                         recovery.resume_banner =
                             Some(format_suffix_replan_prompt(&state, &run.request.task));
                         recovery.steered = true;
+                        force_vision = true;
                         break;
                     }
                 }
                 let dispatch = Instant::now();
-                let outcome = {
+                let mut shell_output_note = None;
+                let outcome = if let ActionCommand::Shell { command } = &cmd {
+                    if let Some(log) = &audit {
+                        log.intent("shell", Some((turn, attempt, tree.hash.as_str())));
+                    }
+                    let out = if req.mode == InputMode::DryRun {
+                        ExecOutcome {
+                            ok: true,
+                            via: "dry_run".into(),
+                            ..Default::default()
+                        }
+                    } else if let Some(shell) = self.shell.clone() {
+                        let cmd_text = command.clone();
+                        let receipt = tokio::task::spawn_blocking(move || shell.run(&cmd_text))
+                            .await
+                            .unwrap_or_else(|e| Ok(StepReceipt::failure(-1, e.to_string())))
+                            .unwrap_or_else(|e| StepReceipt::failure(-1, e.to_string()));
+                        let clipped: String = receipt
+                            .output
+                            .trim()
+                            .chars()
+                            .take(INLINE_SHELL_OUTPUT_LIMIT)
+                            .collect();
+                        if !clipped.is_empty() {
+                            shell_output_note = Some(clipped.clone());
+                        }
+                        let mut out = ExecOutcome {
+                            ok: receipt.ok,
+                            via: "shell".into(),
+                            error: (!receipt.ok).then(|| {
+                                if clipped.is_empty() {
+                                    format!("exit code {}", receipt.exit_code.unwrap_or(-1))
+                                } else {
+                                    clipped
+                                }
+                            }),
+                            ..Default::default()
+                        };
+                        if let Some(code) = receipt.exit_code {
+                            out.observed.insert("exit_code".into(), code.to_string());
+                        }
+                        out
+                    } else {
+                        ExecOutcome {
+                            ok: false,
+                            via: "blocked".into(),
+                            error: Some(
+                                "shell executor is not enabled; use open_app or GUI actions".into(),
+                            ),
+                            ..Default::default()
+                        }
+                    };
+                    if let Some(log) = &audit {
+                        log.result(&out);
+                    }
+                    out
+                } else {
                     let _lock = self.dispatch.lock().unwrap();
                     if self.is_interrupted() {
                         return Ok(());
@@ -1845,23 +2020,31 @@ impl StarfallBrain {
                         ActionCommand::Wait { .. } => &ActionCommand::Wait { ms: 0 },
                         _ => &cmd,
                     };
-                    dispatch_action(send, Some((turn, attempt, &tree)))
+                    dispatch_action(send, Some((turn, attempt, &tree)), active_target.as_deref())
                 };
                 let dispatch_us = micros(dispatch);
                 let settle = Instant::now();
                 let mut refresh = None;
+                let mut break_after_cmd = false;
+                let detail = format_step_detail(&cmd);
                 if outcome.ok {
+                    consecutive_failures = 0;
                     guard.track(&cmd);
                     recovery.record(&cmd);
                     push_bounded_step(&mut run.confirmed_steps, format_step(&cmd));
                     tracker.record_verified(format_step(&cmd));
+                    let log_entry = match shell_output_note {
+                        Some(out) => format!("OK: {detail} -> {out}"),
+                        None => format!("OK: {detail}"),
+                    };
+                    recovery.push_log(log_entry);
                     match &cmd {
                         ActionCommand::Note { text } | ActionCommand::Say { text } => {
                             push_bounded_note(&mut run.notes, text);
                         }
                         _ => {}
                     }
-                    had_inspect |= matches!(cmd, ActionCommand::Inspect { .. });
+                    had_inspect |= matches!(cmd, ActionCommand::Inspect { .. } | ActionCommand::Screenshot);
                     had_mutating |= cmd.is_mutating();
                     turn_signatures.push(command_signature(&cmd));
 
@@ -1876,33 +2059,65 @@ impl StarfallBrain {
                             SessionEvent::Say { text: text.clone() },
                         );
                     }
-                    force_vision |= matches!(cmd, ActionCommand::Inspect { .. });
+                    match &cmd {
+                        ActionCommand::Inspect { .. } | ActionCommand::Screenshot => {
+                            force_vision = true;
+                            if req.mode != InputMode::DryRun
+                                && matches!(cmd, ActionCommand::Screenshot)
+                            {
+                                break_after_cmd = true;
+                            }
+                        }
+                        ActionCommand::OpenApp { app } | ActionCommand::FocusApp { app }
+                            if req.mode != InputMode::DryRun =>
+                        {
+                            if active_target.is_some() {
+                                active_target = Some(app.clone());
+                            }
+                            ui_changed = true;
+                            force_vision = true;
+                            break_after_cmd = true;
+                        }
+                        ActionCommand::OpenUrl { .. } if req.mode != InputMode::DryRun => {
+                            ui_changed = true;
+                            force_vision = true;
+                            break_after_cmd = true;
+                        }
+                        ActionCommand::Shell { .. } if req.mode != InputMode::DryRun => {
+                            ui_changed = true;
+                            if commands.peek().is_some() {
+                                break_after_cmd = true;
+                            }
+                        }
+                        _ => {}
+                    }
                     run.status.commands_executed += 1;
                     run.progress.send_replace(run.status.clone());
-                    if commands.len() > 0
+                    if !break_after_cmd
+                        && commands.peek().is_some()
                         && req.mode != InputMode::DryRun
                         && (cmd.is_mutating() || matches!(cmd, ActionCommand::Wait { .. }))
                     {
                         refresh = Some(
                             self.backend
-                                .capture_tree(target, 1500)
+                                .capture_tree(active_target.as_deref(), 1500)
                                 .map(normalize_and_hash),
                         );
                     }
                 }
-                let turn = std::mem::take(&mut cost);
+                let turn_cost = std::mem::take(&mut cost);
                 let telemetry = ActionTelemetry {
                     seq,
                     command_verb: cmd.verb().into(),
                     via: outcome.via.clone(),
-                    observe_us: turn.observe_us,
-                    diff_us: turn.diff_us,
-                    infer_us: turn.infer_us,
+                    observe_us: turn_cost.observe_us,
+                    diff_us: turn_cost.diff_us,
+                    infer_us: turn_cost.infer_us,
                     safety_us: verdict.elapsed_us,
                     dispatch_us,
                     settle_us: micros(settle),
-                    tokens_used: turn.tokens_used,
-                    tokens_saved: turn.tokens_saved,
+                    tokens_used: turn_cost.tokens_used,
+                    tokens_saved: turn_cost.tokens_saved,
                 };
                 self.emit_for(
                     Some(run.owner.clone()),
@@ -1915,32 +2130,43 @@ impl StarfallBrain {
                         telemetry,
                     },
                 );
-                if !outcome.ok && gate.is_some() && tracker.can_replan() {
-                    let reason = format!(
-                        "{} failed: {}",
-                        format_step(&cmd),
-                        outcome.error.as_deref().unwrap_or("Action failed")
-                    );
-                    push_bounded_note(&mut run.notes, &reason);
-                    let state = tracker.fail(reason);
-                    recovery.resume_banner =
-                        Some(format_suffix_replan_prompt(&state, &run.request.task));
-                    recovery.steered = true;
-                    break;
-                }
                 if !outcome.ok {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let err_text = outcome.error.as_deref().unwrap_or("Action failed");
+                    let fail_msg = format!("FAILED: {detail} -> {err_text}");
+                    push_bounded_note(&mut run.notes, &fail_msg);
+                    recovery.push_log(fail_msg);
+                    force_vision = true;
+                    turn_signatures.push(format!("fail:{}", command_signature(&cmd)));
+                    if gate.is_some() && tracker.can_replan() {
+                        let reason = format!("{} failed: {err_text}", format_step(&cmd));
+                        let state = tracker.fail(reason);
+                        recovery.resume_banner =
+                            Some(format_suffix_replan_prompt(&state, &run.request.task));
+                        recovery.steered = true;
+                        break;
+                    }
+                    if gate.is_none()
+                        && allow_desktop_fallback
+                        && consecutive_failures < MAX_CONSECUTIVE_ACTION_FAILURES
+                    {
+                        break;
+                    }
                     run.status.stop_reason = Some(StopReason::ActionFailed);
+                    bail!("{err_text}");
                 }
-                ensure!(
-                    outcome.ok,
-                    "{}",
-                    outcome.error.as_deref().unwrap_or("Action failed")
-                );
                 if let ActionCommand::Done { summary } = cmd {
                     run.status.state = RunState::Done;
                     run.status.stop_reason = Some(StopReason::Completed);
                     run.status.resumable = Some(false);
                     run.status.summary = summary;
+                    return Ok(());
+                }
+                if let ActionCommand::Fail { reason } = cmd {
+                    run.status.state = RunState::Failed;
+                    run.status.stop_reason = Some(StopReason::ActionFailed);
+                    run.status.summary = reason.clone();
+                    run.status.error = Some(reason);
                     return Ok(());
                 }
                 if session.is_none() {
@@ -1950,12 +2176,47 @@ impl StarfallBrain {
                     run.status.summary = "Action complete".into();
                     return Ok(());
                 }
+                if break_after_cmd {
+                    break;
+                }
                 if let Some(live) = refresh {
-                    let live = live?;
-                    ensure!(live.app_pid == tree.app_pid, "Target changed");
-                    ui_changed |= live.hash != before_turn_hash;
-                    run.last_tree_hash = Some(live.hash.clone());
-                    tree = live;
+                    match live {
+                        Ok(live) if live.app_pid != tree.app_pid => {
+                            ui_changed = true;
+                            force_vision = true;
+                            run.last_tree_hash = Some(live.hash.clone());
+                            recovery.push_log(format!(
+                                "Focus changed to \"{}\" (pid={})",
+                                live.app_name, live.app_pid
+                            ));
+                            break;
+                        }
+                        Ok(live) => {
+                            ui_changed |= live.hash != before_turn_hash;
+                            run.last_tree_hash = Some(live.hash.clone());
+                            if let Some(next_ref) = commands.peek().and_then(|c| c.target_ref())
+                                && let Some(prev) = tree.nodes.iter().find(|n| n.ref_id == next_ref)
+                                && live
+                                    .nodes
+                                    .iter()
+                                    .find(|n| n.ref_id == next_ref)
+                                    .is_none_or(|cur| cur.role != prev.role || cur.name != prev.name)
+                            {
+                                recovery.push_log(format!(
+                                    "UI refs shifted after {detail} ({next_ref} changed); re-observing"
+                                ));
+                                break;
+                            }
+                            tree = live;
+                        }
+                        Err(err) if allow_desktop_fallback => {
+                            ui_changed = true;
+                            force_vision = true;
+                            recovery.push_log(format!("Window refresh changed ({err}); re-observing"));
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
 

@@ -3523,7 +3523,7 @@ esac"#,
                 assert_eq!(brain.step_profile(&req)?, profile);
                 let status = run(&brain, req).await?;
                 assert_eq!(status.state, RunState::Done, "{status:?}");
-                assert_eq!(*watcher.seen.lock().unwrap(), [holder.clone()]);
+                assert_eq!(*watcher.seen.lock().unwrap(), std::slice::from_ref(&holder));
             }
 
             let brain = Arc::new(
@@ -3551,6 +3551,236 @@ esac"#,
             let status = timeout(Duration::from_secs(10), brain.run_task(other, None)).await??;
             assert_eq!(status.state, RunState::Done, "{status:?}");
             drop(held);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn action_failure_and_stale_ref_feed_back_and_recover() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'click @e99'
+receive
+case "$frame" in
+*"FAILED: click @e99"*)
+    respond 'click @e1';;
+*) respond 'fail \"missing stale feedback\"';;
+esac
+receive
+case "$frame" in
+*"FAILED: click @e1"*"occluded"*)
+    respond 'open_app \"Calculator\"';;
+*) respond 'fail \"missing occluded feedback\"';;
+esac
+receive
+case "$frame" in
+*"OK: open_app"*)
+    respond 'done \"recovered cleanly\"';;
+*) respond 'fail \"missing open_app ok\"';;
+esac"#,
+            )?;
+            let backend = Arc::new(MockOsBackend::new());
+            backend.set_occluder(true);
+            let brain = StarfallBrain::with_registry(
+                backend,
+                BrainConfig::default(),
+                cli.registry.clone(),
+            );
+            let mut req = cli.request("Open Calculator and finish");
+            req.mode = InputMode::Drive;
+            let status = run(&brain, req).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "recovered cleanly");
+            assert_eq!(cli.counts()?, (1, 4));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn fail_command_marks_run_failed_not_done() -> Result<()> {
+            let cli = Cli::new("codex", r#"receive; respond 'fail \"app missing\"'"#)?;
+            let status = run(&cli.brain(), cli.request("Open MissingApp")).await?;
+            assert_eq!(status.state, RunState::Failed, "{status:?}");
+            assert_eq!(status.stop_reason, Some(StopReason::ActionFailed));
+            assert_eq!(status.error.as_deref(), Some("app missing"));
+            Ok(())
+        }
+
+        struct ShiftingBackend {
+            inner: MockOsBackend,
+            launched: std::sync::atomic::AtomicBool,
+            pid: std::sync::atomic::AtomicU32,
+        }
+
+        impl ShiftingBackend {
+            fn new() -> Self {
+                Self {
+                    inner: MockOsBackend::new(),
+                    launched: std::sync::atomic::AtomicBool::new(false),
+                    pid: std::sync::atomic::AtomicU32::new(100),
+                }
+            }
+        }
+
+        impl OsBackend for ShiftingBackend {
+            fn os_name(&self) -> &'static str {
+                self.inner.os_name()
+            }
+            fn check_permissions(&self, prompt: bool) -> sf_protocol::PermissionState {
+                self.inner.check_permissions(prompt)
+            }
+            fn displays(&self) -> Result<Vec<sf_protocol::DisplayInfo>> {
+                self.inner.displays()
+            }
+            fn windows(&self, target_app: Option<&str>) -> Result<Vec<sf_os::WindowInfo>> {
+                let mut wins = self.inner.windows(None)?;
+                let pid = self.pid.load(Ordering::SeqCst);
+                let launched = self.launched.load(Ordering::SeqCst);
+                for w in &mut wins {
+                    if w.is_target {
+                        w.pid = pid;
+                        if launched {
+                            w.owner_name = "Calculator".into();
+                            w.title = "Calculator".into();
+                        }
+                    }
+                    if let Some(app) = target_app {
+                        w.is_target = w.owner_name.eq_ignore_ascii_case(app);
+                    }
+                }
+                Ok(wins)
+            }
+            fn capture_tree(
+                &self,
+                target_app: Option<&str>,
+                max_nodes: usize,
+            ) -> Result<UiTreeSnapshot> {
+                if let Some(app) = target_app
+                    && app.eq_ignore_ascii_case("Calculator")
+                    && !self.launched.load(Ordering::SeqCst)
+                {
+                    anyhow::bail!("target application has no visible window");
+                }
+                let mut tree = self.inner.capture_tree(None, max_nodes)?;
+                tree.app_pid = self.pid.load(Ordering::SeqCst);
+                if self.launched.load(Ordering::SeqCst) {
+                    tree.app_name = "Calculator".into();
+                    tree.window_title = "Calculator".into();
+                }
+                Ok(tree)
+            }
+            fn capture_screen(
+                &self,
+                display_id: Option<u32>,
+                exclude_bundle_ids: &[String],
+            ) -> Result<sf_os::RawFrame> {
+                self.inner.capture_screen(display_id, exclude_bundle_ids)
+            }
+            fn execute(
+                &self,
+                cmd: &ActionCommand,
+                mode: InputMode,
+                tree: Option<&UiTreeSnapshot>,
+                target_app: Option<&str>,
+            ) -> Result<sf_os::ExecOutcome> {
+                match cmd {
+                    ActionCommand::OpenApp { app } if app.eq_ignore_ascii_case("Calculator") => {
+                        self.launched.store(true, Ordering::SeqCst);
+                        self.pid.store(200, Ordering::SeqCst);
+                        Ok(sf_os::ExecOutcome {
+                            ok: true,
+                            via: "open_app".into(),
+                            ..Default::default()
+                        })
+                    }
+                    ActionCommand::ClickRef { .. } => {
+                        self.pid.fetch_add(1, Ordering::SeqCst);
+                        Ok(sf_os::ExecOutcome {
+                            ok: true,
+                            via: "AXPress".into(),
+                            ..Default::default()
+                        })
+                    }
+                    _ => self.inner.execute(cmd, mode, tree, target_app),
+                }
+            }
+            fn release_all(&self) -> Result<()> {
+                self.inner.release_all()
+            }
+        }
+
+        #[tokio::test]
+        async fn missing_target_app_falls_back_launches_and_handles_pid_shift() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+case "$frame" in
+*"Target app"*"Calculator"*"has no visible window yet"*)
+    respond 'open_app \"Calculator\"';;
+*) respond 'fail \"missing fallback hint\"';;
+esac
+receive
+case "$frame" in
+*"ActiveApp:"*"Calculator"*)
+    respond 'click @e1\nclick @e2';;
+*) respond 'fail \"did not switch to Calculator\"';;
+esac
+receive
+case "$frame" in
+*"Focus changed to"*"Calculator"*"pid=201"*)
+    respond 'done \"3973\"';;
+*) respond 'fail \"did not handle pid shift\"';;
+esac"#,
+            )?;
+            let brain = StarfallBrain::with_registry(
+                Arc::new(ShiftingBackend::new()),
+                BrainConfig::default(),
+                cli.registry.clone(),
+            );
+            let mut req = cli.request("Compute 137 x 29");
+            req.mode = InputMode::Drive;
+            req.target_app = Some("Calculator".into());
+            let status = run(&brain, req).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "3973");
+            assert_eq!(cli.counts()?, (1, 3));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn inline_shell_in_gui_loop_executes_and_still_blocks_destructive() -> Result<()> {
+            let cli = Cli::new(
+                "claude-code",
+                r#"receive
+case "$frame" in
+*"shell "*"cmd"*)
+    respond 'shell \"echo 3973\"';;
+*) respond 'fail \"shell not advertised\"';;
+esac
+receive
+case "$frame" in
+*"OK: shell"*"3973"*)
+    respond 'done \"3973\"';;
+*) respond 'fail \"shell output missing\"';;
+esac"#,
+            )?;
+            let shell = Arc::new(MockShellExecutor::new([StepReceipt::success("3973\n")]));
+            let brain = cli.brain().with_shell_executor(shell.clone());
+            let mut req = cli.request("Open Calculator and verify");
+            req.step_profile = Some(StepProfile::Gui);
+            let status = run(&brain, req).await?;
+            assert_eq!(status.state, RunState::Done, "{status:?}");
+            assert_eq!(status.summary, "3973");
+            assert_eq!(shell.calls(), ["echo 3973"]);
+
+            let bad = Cli::new("codex", r#"receive; respond 'shell \"rm -rf /tmp/x\"'"#)?;
+            let bad_shell = Arc::new(MockShellExecutor::default());
+            let bad_brain = bad.brain().with_shell_executor(bad_shell.clone());
+            let mut bad_req = bad.request("Click something");
+            bad_req.step_profile = Some(StepProfile::Gui);
+            let bad_status = run(&bad_brain, bad_req).await?;
+            assert_eq!(bad_status.state, RunState::Failed, "{bad_status:?}");
+            assert_eq!(bad_status.stop_reason, Some(StopReason::SafetyDenied));
+            assert!(bad_shell.calls().is_empty());
             Ok(())
         }
     }

@@ -65,6 +65,28 @@ fn quoted(s: &str) -> Option<String> {
     None
 }
 
+fn quoted_or_bare(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with(['"', '\'', '“', '‘']) {
+        return quoted(trimmed);
+    }
+    Some(trimmed.to_owned())
+}
+
+fn quoted_or_token(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with(['"', '\'', '“', '‘']) {
+        return quoted(trimmed);
+    }
+    (!trimmed.contains(char::is_whitespace)).then(|| trimmed.to_owned())
+}
+
 pub(crate) fn valid_ref(s: &str) -> bool {
     s.strip_prefix("@e")
         .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
@@ -124,6 +146,42 @@ fn key_name(key: &str) -> Option<String> {
                 | "arrowleft"
                 | "arrowright"
                 | "capslock"
+                | "plus"
+                | "minus"
+                | "equal"
+                | "equals"
+                | "multiply"
+                | "times"
+                | "asterisk"
+                | "divide"
+                | "slash"
+                | "backslash"
+                | "period"
+                | "comma"
+                | "clear"
+                | "spacebar"
+                | "kp_add"
+                | "kp_plus"
+                | "kp_sub"
+                | "kp_minus"
+                | "kp_subtract"
+                | "kp_mul"
+                | "kp_multiply"
+                | "kp_div"
+                | "kp_divide"
+                | "kp_equal"
+                | "kp_clear"
+                | "kp_enter"
+                | "numpad0"
+                | "numpad1"
+                | "numpad2"
+                | "numpad3"
+                | "numpad4"
+                | "numpad5"
+                | "numpad6"
+                | "numpad7"
+                | "numpad8"
+                | "numpad9"
         )
         || key
             .strip_prefix('f')
@@ -134,7 +192,19 @@ fn key_name(key: &str) -> Option<String> {
 
 pub fn parse_line(line: &str) -> Option<ActionCommand> {
     use ActionCommand::*;
-    let (verb, rest) = clean(line).split_once(char::is_whitespace)?;
+    let cleaned = clean(line);
+    if cleaned.eq_ignore_ascii_case("screenshot") {
+        return Some(Screenshot);
+    }
+    if cleaned.eq_ignore_ascii_case("release_mouse") {
+        return Some(ReleaseMouse);
+    }
+    if cleaned.eq_ignore_ascii_case("hold_mouse") {
+        return Some(HoldMouse {
+            button: MouseButton::Left,
+        });
+    }
+    let (verb, rest) = cleaned.split_once(char::is_whitespace)?;
     let rest = rest.trim();
     let verb = verb.to_ascii_lowercase();
     Some(match verb.as_str() {
@@ -156,6 +226,21 @@ pub fn parse_line(line: &str) -> Option<ActionCommand> {
         },
         "note" => Note {
             text: quoted(rest)?,
+        },
+        "open_app" => OpenApp {
+            app: quoted_or_bare(rest)?,
+        },
+        "focus_app" => FocusApp {
+            app: quoted_or_bare(rest)?,
+        },
+        "open_url" => OpenUrl {
+            url: quoted_or_token(rest)?,
+        },
+        "shell" => Shell {
+            command: quoted(rest)?,
+        },
+        "fail" => Fail {
+            reason: quoted(rest)?,
         },
         "done" => Done {
             summary: quoted(rest)?,
@@ -196,6 +281,14 @@ pub fn parse_line(line: &str) -> Option<ActionCommand> {
                     x: x.parse().ok()?,
                     y: y.parse().ok()?,
                 },
+                ("move", [x, y]) => Move {
+                    x: x.parse().ok()?,
+                    y: y.parse().ok()?,
+                },
+                ("hold_mouse", [button]) => {
+                    let (button, _) = click_args(&[*button])?;
+                    HoldMouse { button }
+                }
                 ("drag", [x1, y1, x2, y2]) => Drag {
                     x1: x1.parse().ok()?,
                     y1: y1.parse().ok()?,
@@ -331,5 +424,45 @@ mod tests {
         ] {
             assert_eq!(parse_line(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn desktop_autonomy_and_math_keys_parse() {
+        let mut p = LineCommandParser::new();
+        let commands = p.push(
+            "open_app \"Calculator\"\nfocus_app Safari\nopen_url https://example.com/a\nshell \"echo 42\"\nscreenshot\nmove 12 34\nhold_mouse right\nrelease_mouse\npress kp_multiply\npress plus\nfail \"not installed\"\n",
+        );
+        assert_eq!(
+            commands,
+            [
+                OpenApp {
+                    app: "Calculator".into()
+                },
+                FocusApp {
+                    app: "Safari".into()
+                },
+                OpenUrl {
+                    url: "https://example.com/a".into()
+                },
+                Shell {
+                    command: "echo 42".into()
+                },
+                Screenshot,
+                Move { x: 12, y: 34 },
+                HoldMouse {
+                    button: MouseButton::Right
+                },
+                ReleaseMouse,
+                Press {
+                    keys: vec!["kp_multiply".into()]
+                },
+                Press {
+                    keys: vec!["plus".into()]
+                },
+                Fail {
+                    reason: "not installed".into()
+                },
+            ]
+        );
     }
 }

@@ -225,9 +225,52 @@ pub fn push_bounded_note(notes: &mut Vec<String>, note: &str) {
 }
 
 pub fn format_step(cmd: &ActionCommand) -> String {
-    match cmd.target_ref() {
-        Some(target) => format!("{} {target}", cmd.verb()),
-        None => cmd.verb().into(),
+    match cmd {
+        ActionCommand::OpenApp { app } => format!("open_app {app:?}"),
+        ActionCommand::FocusApp { app } => format!("focus_app {app:?}"),
+        ActionCommand::OpenUrl { url } => format!("open_url {url:?}"),
+        _ => match cmd.target_ref() {
+            Some(target) => format!("{} {target}", cmd.verb()),
+            None => cmd.verb().into(),
+        },
+    }
+}
+
+pub fn format_step_detail(cmd: &ActionCommand) -> String {
+    match cmd {
+        ActionCommand::OpenApp { app } => format!("open_app {app:?}"),
+        ActionCommand::FocusApp { app } => format!("focus_app {app:?}"),
+        ActionCommand::OpenUrl { url } => format!("open_url {url:?}"),
+        ActionCommand::Shell { command } => format!("shell ({} chars)", command.chars().count()),
+        ActionCommand::ClickRef { target_ref, count, .. } if *count > 1 => {
+            format!("click {target_ref} x{count}")
+        }
+        ActionCommand::ClickRef { target_ref, .. } => format!("click {target_ref}"),
+        ActionCommand::TypeRef { target_ref, text } => {
+            format!("type {target_ref} ({} chars)", text.chars().count())
+        }
+        ActionCommand::FocusRef { target_ref } => format!("focus {target_ref}"),
+        ActionCommand::Click { x, y, count, .. } if *count > 1 => format!("click {x} {y} x{count}"),
+        ActionCommand::Click { x, y, .. } => format!("click {x} {y}"),
+        ActionCommand::DoubleClick { x, y } => format!("double {x} {y}"),
+        ActionCommand::Move { x, y } => format!("move {x} {y}"),
+        ActionCommand::Drag { x1, y1, x2, y2 } => format!("drag {x1} {y1} {x2} {y2}"),
+        ActionCommand::Scroll { x, y, dx, dy } => format!("scroll {x} {y} {dx} {dy}"),
+        ActionCommand::Type { text } => format!("type ({} chars)", text.chars().count()),
+        ActionCommand::Press { keys } => format!("press {}", keys.join("+")),
+        ActionCommand::Hold { key } => format!("hold {key}"),
+        ActionCommand::Release { key } => format!("release {key}"),
+        ActionCommand::HoldMouse { button } => format!("hold_mouse {button:?}"),
+        ActionCommand::ReleaseMouse => "release_mouse".into(),
+        ActionCommand::Wait { ms } => format!("wait {ms}"),
+        ActionCommand::Inspect { rect } => {
+            format!("inspect {} {} {} {}", rect.x, rect.y, rect.w, rect.h)
+        }
+        ActionCommand::Screenshot => "screenshot".into(),
+        ActionCommand::Say { .. } => "say".into(),
+        ActionCommand::Note { .. } => "note".into(),
+        ActionCommand::Done { .. } => "done".into(),
+        ActionCommand::Fail { .. } => "fail".into(),
     }
 }
 
@@ -268,9 +311,17 @@ pub fn command_signature(cmd: &ActionCommand) -> String {
         ActionCommand::Inspect { rect } => {
             format!("inspect:{},{},{},{}", rect.x, rect.y, rect.w, rect.h)
         }
+        ActionCommand::OpenApp { app } => format!("open_app:{app}"),
+        ActionCommand::FocusApp { app } => format!("focus_app:{app}"),
+        ActionCommand::OpenUrl { url } => format!("open_url:{url}"),
+        ActionCommand::Shell { command } => {
+            format!("shell:{:016x}:{}", fnv1a64(command.as_bytes()), command.len())
+        }
+        ActionCommand::Screenshot => "screenshot".into(),
         ActionCommand::Say { text } => format!("say:{:016x}", fnv1a64(text.as_bytes())),
         ActionCommand::Note { text } => format!("note:{:016x}", fnv1a64(text.as_bytes())),
         ActionCommand::Done { summary } => format!("done:{:016x}", fnv1a64(summary.as_bytes())),
+        ActionCommand::Fail { reason } => format!("fail:{:016x}", fnv1a64(reason.as_bytes())),
     }
 }
 

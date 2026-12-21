@@ -184,6 +184,33 @@ impl OsBackend for MockOsBackend {
         if let Some(out) = ExecOutcome::local(cmd, mode, node) {
             return Ok(out);
         }
+        match cmd {
+            OpenApp { app } => {
+                let mut s = self.state.lock().unwrap();
+                s.history.push(cmd.clone());
+                s.revision += 1;
+                let mut out = ExecOutcome::success("open_app", None);
+                out.observed.insert("app".into(), app.clone());
+                return Ok(out);
+            }
+            FocusApp { app } => {
+                let mut s = self.state.lock().unwrap();
+                s.history.push(cmd.clone());
+                s.revision += 1;
+                let mut out = ExecOutcome::success("focus_app", None);
+                out.observed.insert("app".into(), app.clone());
+                return Ok(out);
+            }
+            OpenUrl { url } => {
+                let mut s = self.state.lock().unwrap();
+                s.history.push(cmd.clone());
+                s.revision += 1;
+                let mut out = ExecOutcome::success("open_url", None);
+                out.observed.insert("url".into(), url.clone());
+                return Ok(out);
+            }
+            _ => {}
+        }
         let mut s = self.state.lock().unwrap();
         let windows = s.windows(app);
         let pid = target(&windows)?.pid;

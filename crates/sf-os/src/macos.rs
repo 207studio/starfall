@@ -109,18 +109,290 @@ fn item(dict: &CFDictionary, key: &str) -> Option<CFType> {
     Some(unsafe { CFType::wrap_under_get_rule(raw) })
 }
 
-fn bundle_id(pid: u32) -> Option<String> {
+fn pid_path(pid: u32) -> Option<String> {
     let mut path = [0u8; 4096];
     let len = unsafe { proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
     if len <= 0 {
         return None;
     }
-    let path = std::str::from_utf8(path.get(..len as usize)?).ok()?;
+    std::str::from_utf8(path.get(..len as usize)?)
+        .ok()
+        .map(str::to_owned)
+}
+
+fn app_bundle_stem(pid: u32) -> Option<String> {
+    let path = pid_path(pid)?;
+    let (app, _) = path.split_once(".app/")?;
+    std::path::Path::new(app)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+}
+
+fn bundle_id(pid: u32) -> Option<String> {
+    let path = pid_path(pid)?;
     let (app, _) = path.split_once(".app/")?;
     let url = CFURL::from_path(format!("{app}.app"), true)?;
     let info = unsafe { owned(CFBundleCopyInfoDictionaryForURL(url.as_CFTypeRef())) }?
         .downcast_into::<CFDictionary>()?;
     string(item(&info, "CFBundleIdentifier")?)
+}
+
+const APP_ALIASES: &[(&str, &str)] = &[
+    ("계산기", "Calculator"),
+    ("메모", "Notes"),
+    ("사파리", "Safari"),
+    ("터미널", "Terminal"),
+    ("파인더", "Finder"),
+    ("시스템 설정", "System Settings"),
+    ("시스템 환경설정", "System Settings"),
+    ("설정", "System Settings"),
+    ("캘린더", "Calendar"),
+    ("미리 알림", "Reminders"),
+    ("메일", "Mail"),
+    ("메시지", "Messages"),
+    ("음악", "Music"),
+    ("사진", "Photos"),
+    ("미리보기", "Preview"),
+    ("텍스트 편집기", "TextEdit"),
+    ("활성 상태 보기", "Activity Monitor"),
+    ("연락처", "Contacts"),
+    ("지도", "Maps"),
+    ("날씨", "Weather"),
+    ("시계", "Clock"),
+    ("단축어", "Shortcuts"),
+    ("음성 메모", "Voice Memos"),
+    ("도서", "Books"),
+    ("팟캐스트", "Podcasts"),
+    ("앱 스토어", "App Store"),
+    ("크롬", "Google Chrome"),
+    ("구글 크롬", "Google Chrome"),
+    ("파이어폭스", "Firefox"),
+    ("슬랙", "Slack"),
+    ("카카오톡", "KakaoTalk"),
+    ("노션", "Notion"),
+    ("디스코드", "Discord"),
+    ("스팟라이트", "Spotlight"),
+    ("코드", "Visual Studio Code"),
+    ("vscode", "Visual Studio Code"),
+    ("vs code", "Visual Studio Code"),
+];
+
+fn canonical_app_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    APP_ALIASES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(trimmed))
+        .map_or(trimmed, |(_, canonical)| *canonical)
+}
+
+fn find_installed_app(query: &str) -> Option<std::path::PathBuf> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut dirs = vec![
+        std::path::PathBuf::from("/System/Applications"),
+        std::path::PathBuf::from("/System/Applications/Utilities"),
+        std::path::PathBuf::from("/Applications"),
+    ];
+    if let Some(home) = std::env::home_dir() {
+        dirs.push(home.join("Applications"));
+    }
+    let mut partial = None;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("app") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = stem.to_ascii_lowercase();
+            if lower == needle {
+                return Some(path);
+            }
+            if partial.is_none() && (lower.contains(&needle) || needle.contains(&lower)) {
+                partial = Some(path);
+            }
+        }
+    }
+    partial
+}
+
+fn activate_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if unsafe { AXIsProcessTrusted() }
+        && let Some(app) =
+            unsafe { owned(AXUIElementCreateApplication(pid as i32)) }.and_then(Element::from)
+    {
+        unsafe {
+            AXUIElementSetAttributeValue(
+                app.raw(),
+                CFString::new("AXFrontmost").as_CFTypeRef(),
+                CFBoolean::true_value().as_CFTypeRef(),
+            );
+        }
+        if let Some(win) = app
+            .get("AXFocusedWindow")
+            .ok()
+            .and_then(Element::from)
+            .or_else(|| app.get("AXMainWindow").ok().and_then(Element::from))
+            .or_else(|| {
+                app.get("AXWindows")
+                    .ok()
+                    .and_then(|v| v.downcast_into::<CFArray>())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .next()
+                            .and_then(|r| Element::from(unsafe { CFType::wrap_under_get_rule(*r) }))
+                    })
+            })
+        {
+            unsafe {
+                AXUIElementPerformAction(win.raw(), CFString::new("AXRaise").as_CFTypeRef());
+            }
+        }
+    }
+    if focused_pid() == Some(pid) {
+        return true;
+    }
+    if let Some(bid) = bundle_id(pid) {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .args(["-b", &bid])
+            .status();
+    } else if let Some(stem) = app_bundle_stem(pid) {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .args(["-a", &stem])
+            .status();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    focused_pid() == Some(pid)
+}
+
+fn launch_app_cmd(args: &[&str]) -> std::result::Result<(), String> {
+    let out = std::process::Command::new("/usr/bin/open")
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run /usr/bin/open: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if stderr.is_empty() {
+            format!("open exited with {}", out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+fn open_app_macos(raw: &str) -> ExecOutcome {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ExecOutcome::refused("application name is empty");
+    }
+    let canonical = canonical_app_name(trimmed);
+    let mut last_err = String::new();
+    let mut launched = false;
+
+    if trimmed.contains('.') && !trimmed.contains(char::is_whitespace) {
+        match launch_app_cmd(&["-b", trimmed]) {
+            Ok(()) => launched = true,
+            Err(e) => last_err = e,
+        }
+    }
+    if !launched {
+        match launch_app_cmd(&["-a", trimmed]) {
+            Ok(()) => launched = true,
+            Err(e) => last_err = e,
+        }
+    }
+    if !launched && !canonical.eq_ignore_ascii_case(trimmed) {
+        match launch_app_cmd(&["-a", canonical]) {
+            Ok(()) => launched = true,
+            Err(e) => last_err = e,
+        }
+    }
+    if !launched {
+        let path = find_installed_app(canonical).or_else(|| find_installed_app(trimmed));
+        if let Some(app_path) = path
+            && let Some(path_str) = app_path.to_str()
+        {
+            match launch_app_cmd(&[path_str]) {
+                Ok(()) => launched = true,
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    if !launched {
+        return ExecOutcome::refused(format!(
+            "could not open application {trimmed:?}: {last_err}"
+        ));
+    }
+
+    let mut matched_pid = None;
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(windows) = window_stack(Some(trimmed))
+            && let Ok(w) = target(&windows)
+        {
+            matched_pid = Some(w.pid);
+            let _ = activate_pid(w.pid);
+            break;
+        }
+        if let Some(fp) = focused_pid()
+            && app_bundle_stem(fp).is_some_and(|s| {
+                s.eq_ignore_ascii_case(trimmed) || s.eq_ignore_ascii_case(canonical)
+            })
+        {
+            matched_pid = Some(fp);
+            break;
+        }
+    }
+    let mut out = ExecOutcome::success("open_app", None);
+    out.observed.insert("app".into(), canonical.to_owned());
+    if let Some(pid) = matched_pid {
+        out.observed.insert("pid".into(), pid.to_string());
+    }
+    out
+}
+
+fn focus_app_macos(raw: &str) -> Result<ExecOutcome> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ExecOutcome::refused("application name is empty"));
+    }
+    let windows = window_stack(Some(trimmed))?;
+    let Ok(w) = target(&windows) else {
+        return Ok(ExecOutcome::refused(format!(
+            "application {trimmed:?} has no visible window; use open_app to launch it"
+        )));
+    };
+    let _ = activate_pid(w.pid);
+    let mut out = ExecOutcome::success("focus_app", None);
+    out.observed.insert("app".into(), w.owner_name.clone());
+    out.observed.insert("pid".into(), w.pid.to_string());
+    Ok(out)
+}
+
+fn open_url_macos(raw: &str) -> ExecOutcome {
+    let trimmed = raw.trim();
+    match launch_app_cmd(&[trimmed]) {
+        Ok(()) => {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let mut out = ExecOutcome::success("open_url", None);
+            out.observed.insert("url".into(), trimmed.to_owned());
+            out
+        }
+        Err(e) => ExecOutcome::refused(format!("could not open url {trimmed:?}: {e}")),
+    }
 }
 
 fn rect(p: CGPoint, s: CGSize) -> Rect {
@@ -177,6 +449,19 @@ impl Element {
     fn text(&self, key: &str) -> Option<String> {
         self.get(key).ok().and_then(string)
     }
+    fn value_text(&self, key: &str) -> Option<String> {
+        let v = self.get(key).ok()?;
+        if let Some(s) = string(v.clone()) {
+            return Some(s);
+        }
+        if let Some(n) = v.downcast_into::<CFNumber>() {
+            return n
+                .to_i64()
+                .map(|i| i.to_string())
+                .or_else(|| n.to_f64().map(|f| f.to_string()));
+        }
+        None
+    }
     fn flag(&self, key: &str, default: bool) -> bool {
         self.get(key)
             .ok()
@@ -226,13 +511,13 @@ impl Element {
             || (subrole.is_none() && matches!(role.as_str(), "AXTextField" | "AXTextArea" | ""));
         let role = match (role.as_str(), subrole.as_deref()) {
             ("AXSearchField", _) | (_, Some("AXSearchField")) => UiRole::SearchField,
-            ("AXWindow", Some("AXDialog")) | ("AXSheet", _) => UiRole::Dialog,
+            ("AXWindow", Some("AXDialog")) | ("AXSheet" | "AXPopover", _) => UiRole::Dialog,
             ("AXWindow", _) => UiRole::Window,
-            ("AXButton", _) => UiRole::Button,
+            ("AXButton" | "AXPopUpButton" | "AXMenuButton", _) => UiRole::Button,
             ("AXTextField" | "AXSecureTextField", _) => UiRole::TextField,
             ("AXTextArea", _) => UiRole::TextArea,
             ("AXLink", _) => UiRole::Link,
-            ("AXMenuItem", _) => UiRole::MenuItem,
+            ("AXMenuItem" | "AXMenuBarItem", _) => UiRole::MenuItem,
             ("AXTab", _) => UiRole::Tab,
             ("AXCheckBox", _) => UiRole::CheckBox,
             ("AXRadioButton", _) => UiRole::RadioButton,
@@ -241,17 +526,17 @@ impl Element {
             ("AXRow" | "AXListItem", _) => UiRole::ListItem,
             ("AXStaticText", _) => UiRole::StaticText,
             ("AXImage", _) => UiRole::Image,
-            ("AXGroup", _) => UiRole::Group,
+            ("AXGroup" | "AXRadioGroup" | "AXSplitGroup" | "AXTabGroup", _) => UiRole::Group,
             ("AXScrollArea", _) => UiRole::ScrollArea,
             ("AXToolbar", _) => UiRole::Toolbar,
             _ => UiRole::Unknown,
         };
-        let name = ["AXTitle", "AXDescription", "AXPlaceholderValue"]
+        let name = ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXHelp"]
             .iter()
             .filter_map(|k| self.text(k))
             .find(|s| !s.is_empty())
             .unwrap_or_default();
-        let value = if secure { None } else { self.text("AXValue") };
+        let value = if secure { None } else { self.value_text("AXValue") };
         UiNode {
             ref_id: format!("@e{index}"),
             role,
@@ -313,6 +598,17 @@ fn walk(pid: u32, budget: usize) -> Result<Vec<(UiNode, Element)>> {
         .get("AXFocusedWindow")
         .ok()
         .and_then(Element::from)
+        .or_else(|| app.get("AXMainWindow").ok().and_then(Element::from))
+        .or_else(|| {
+            app.get("AXWindows")
+                .ok()
+                .and_then(|v| v.downcast_into::<CFArray>())
+                .and_then(|arr| {
+                    arr.iter()
+                        .next()
+                        .and_then(|r| Element::from(unsafe { CFType::wrap_under_get_rule(*r) }))
+                })
+        })
         .unwrap_or(app);
     let mut pending = VecDeque::from([root]);
     let mut result = Vec::new();
@@ -360,6 +656,7 @@ fn window_stack(app: Option<&str>) -> Result<Vec<WindowInfo>> {
     .ok_or(WindowServerUnavailable)?;
     let mut windows = Vec::new();
     let mut bundles = HashMap::new();
+    let mut stems = HashMap::new();
     for raw in list.iter() {
         let d = unsafe { CFType::wrap_under_get_rule(*raw) }
             .downcast_into::<CFDictionary>()
@@ -384,16 +681,28 @@ fn window_stack(app: Option<&str>) -> Result<Vec<WindowInfo>> {
         let title = item(&d, "kCGWindowName")
             .and_then(string)
             .unwrap_or_default();
-        let is_target = app.is_some_and(|name| {
-            !name.trim().is_empty()
-                && (name.eq_ignore_ascii_case(&owner_name)
-                    || name.parse::<u32>() == Ok(pid)
-                    || (name.contains('.')
-                        && bundles
-                            .entry(pid)
-                            .or_insert_with(|| bundle_id(pid))
-                            .as_deref()
-                            .is_some_and(|id| name.eq_ignore_ascii_case(id))))
+        let is_target = app.is_some_and(|raw_name| {
+            let name = raw_name.trim();
+            if name.is_empty() {
+                return false;
+            }
+            let canonical = canonical_app_name(name);
+            name.eq_ignore_ascii_case(&owner_name)
+                || canonical.eq_ignore_ascii_case(&owner_name)
+                || name.parse::<u32>() == Ok(pid)
+                || stems
+                    .entry(pid)
+                    .or_insert_with(|| app_bundle_stem(pid))
+                    .as_deref()
+                    .is_some_and(|stem| {
+                        name.eq_ignore_ascii_case(stem) || canonical.eq_ignore_ascii_case(stem)
+                    })
+                || (name.contains('.')
+                    && bundles
+                        .entry(pid)
+                        .or_insert_with(|| bundle_id(pid))
+                        .as_deref()
+                        .is_some_and(|id| name.eq_ignore_ascii_case(id)))
         });
         windows.push(WindowInfo {
             pid,
@@ -553,12 +862,69 @@ impl OsBackend for MacOsBackend {
         window_stack(app)
     }
     fn capture_tree(&self, app: Option<&str>, max_nodes: usize) -> Result<UiTreeSnapshot> {
+        ensure!(
+            unsafe { AXIsProcessTrusted() },
+            "accessibility permission required"
+        );
         let windows = self.windows(app)?;
-        let w = target(&windows)?;
-        let nodes = walk(w.pid, limit(max_nodes))?
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
+        let (w, nodes) = match target(&windows) {
+            Ok(w) => {
+                let nodes = walk(w.pid, limit(max_nodes))?
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .collect();
+                (w.clone(), nodes)
+            }
+            Err(err) if app.is_some() => return Err(err),
+            Err(_) => {
+                let main_d = display(CGDisplay::main().id);
+                let screen_rect = Rect::new(
+                    main_d.origin_x,
+                    main_d.origin_y,
+                    main_d.width_pt as u32,
+                    main_d.height_pt as u32,
+                );
+                if let Some(pid) = focused_pid() {
+                    let nodes: Vec<UiNode> = walk(pid, limit(max_nodes))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .collect();
+                    let bounds = nodes
+                        .first()
+                        .filter(|n| n.bounds.area() > 0)
+                        .map(|n| n.bounds)
+                        .unwrap_or(screen_rect);
+                    let owner_name = app_bundle_stem(pid).unwrap_or_else(|| format!("pid-{pid}"));
+                    let title = nodes.first().map(|n| n.name.clone()).unwrap_or_default();
+                    (
+                        WindowInfo {
+                            pid,
+                            owner_name,
+                            title,
+                            bounds,
+                            layer: 0,
+                            is_target: true,
+                            is_own: pid == std::process::id(),
+                        },
+                        nodes,
+                    )
+                } else {
+                    (
+                        WindowInfo {
+                            pid: 0,
+                            owner_name: "Desktop".into(),
+                            title: "Desktop".into(),
+                            bounds: screen_rect,
+                            layer: 0,
+                            is_target: true,
+                            is_own: false,
+                        },
+                        Vec::new(),
+                    )
+                }
+            }
+        };
         let d = self
             .displays()?
             .into_iter()
@@ -575,7 +941,7 @@ impl OsBackend for MacOsBackend {
             })
             .unwrap_or_else(|| display(CGDisplay::main().id));
         snapshot(
-            w,
+            &w,
             d,
             nodes,
             self.seq.fetch_add(1, Ordering::Relaxed) + 1,
@@ -612,6 +978,12 @@ impl OsBackend for MacOsBackend {
         if let Some(out) = ExecOutcome::local(cmd, mode, node) {
             return Ok(out);
         }
+        match cmd {
+            ActionCommand::OpenApp { app: target_name } => return Ok(open_app_macos(target_name)),
+            ActionCommand::FocusApp { app: target_name } => return focus_app_macos(target_name),
+            ActionCommand::OpenUrl { url } => return Ok(open_url_macos(url)),
+            _ => {}
+        }
         ensure!(
             unsafe { AXIsProcessTrusted() },
             "accessibility permission required"
@@ -623,44 +995,145 @@ impl OsBackend for MacOsBackend {
         ) {
             return inputs.release(cmd);
         }
-        let windows = self.windows(app)?;
-        let pid = target(&windows)?.pid;
-        ensure!(tree.is_none_or(|t| t.app_pid == pid), "target PID changed");
+
+        let desktop_wide = mode == InputMode::Drive && app.is_none();
+        let pid = if let Some(target_app) = app {
+            let windows = self.windows(Some(target_app))?;
+            target(&windows)?.pid
+        } else if resolved.is_some() {
+            tree.map(|t| t.app_pid)
+                .filter(|&p| p > 0)
+                .or_else(focused_pid)
+                .unwrap_or(0)
+        } else {
+            focused_pid()
+                .or_else(|| {
+                    self.windows(None)
+                        .ok()
+                        .and_then(|ws| target(&ws).ok().map(|w| w.pid))
+                })
+                .unwrap_or(0)
+        };
+        if !desktop_wide {
+            ensure!(pid > 0, "target application has no visible window");
+            ensure!(tree.is_none_or(|t| t.app_pid == pid), "target PID changed");
+        }
+
         let mut path = points(cmd, node);
+        let mut live_element = None;
         if let Some((index, n)) = resolved {
-            let (live, element) = walk(pid, index + 1)?
-                .pop()
-                .context("missing live element")?;
-            ensure!(same_node(&live, n), "stale UI reference");
+            ensure!(pid > 0, "reference requires a running target application");
+            let scan_limit = (index + 48).clamp(128, 1500);
+            let walked = walk(pid, scan_limit)?;
+            let matched = walked
+                .get(index)
+                .filter(|(live, _)| same_node(live, n))
+                .map(|_| index)
+                .or_else(|| {
+                    let mut hits = walked
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (live, _))| matches_node_relaxed(live, n));
+                    let first = hits.next().map(|(i, _)| i)?;
+                    hits.next().is_none().then_some(first)
+                });
+            let Some(pos) = matched else {
+                return Ok(ExecOutcome::refused(
+                    "stale UI reference; re-observe the updated window or use coordinates",
+                ));
+            };
+            let (live, element) = walked.into_iter().nth(pos).context("missing live element")?;
             if mode == InputMode::Background
                 && let Some(via) = element.action(cmd)
             {
                 return Ok(ExecOutcome::success(via, path.last().copied()));
             }
-            ensure!(n.bounds.area() > 0, "reference has no clickable bounds");
+            if live.bounds.area() > 0 {
+                path = vec![center(live.bounds)];
+            } else if let Some(via) = element.action(cmd) {
+                return Ok(ExecOutcome::success(via, None));
+            } else {
+                return Ok(ExecOutcome::refused("reference has no clickable bounds"));
+            }
+            live_element = Some(element);
         }
         if matches!(cmd, ActionCommand::HoldMouse { .. }) {
             path.push(if mode == InputMode::Background {
+                let fallback_center = self
+                    .windows(app)
+                    .ok()
+                    .and_then(|ws| target(&ws).ok().map(|w| center(w.bounds)))
+                    .unwrap_or(Point { x: 0, y: 0 });
                 inputs
                     .pointer
                     .filter(|(owner, _)| *owner == pid)
                     .map(|(_, p)| p)
-                    .unwrap_or(center(target(&windows)?.bounds))
+                    .unwrap_or(fallback_center)
             } else {
                 cursor()?
             });
         }
         if mode == InputMode::Drive {
             let stack = self.windows(None)?;
-            for &p in &path {
-                if let Some(out) = blocked(&stack, pid, p) {
-                    return Ok(out);
+            if desktop_wide {
+                if resolved.is_some() && pid > 0 && focused_pid() != Some(pid) {
+                    let _ = activate_pid(pid);
                 }
-            }
-            if (path.is_empty() || matches!(cmd, ActionCommand::TypeRef { .. }))
-                && focused_pid() != Some(pid)
-            {
-                return Ok(ExecOutcome::refused("keyboard target is not frontmost"));
+                let displays = self.displays()?;
+                for &p in &path {
+                    let on_display = displays.iter().any(|d| {
+                        contains(
+                            Rect::new(
+                                d.origin_x,
+                                d.origin_y,
+                                d.width_pt as u32,
+                                d.height_pt as u32,
+                            ),
+                            p,
+                        )
+                    });
+                    if !on_display {
+                        return Ok(ExecOutcome::refused(format!(
+                            "point ({},{}) is outside active display bounds",
+                            p.x, p.y
+                        )));
+                    }
+                    if let Some(hit) = stack.iter().find(|w| contains(w.bounds, p))
+                        && excluded(&hit.owner_name, &[])
+                    {
+                        return Ok(ExecOutcome::refused(format!(
+                            "target occluded by protected app {}",
+                            hit.owner_name
+                        )));
+                    }
+                }
+                if let Some(element) = &live_element
+                    && let Some(&p) = path.last()
+                    && blocked(&stack, pid, p).is_some()
+                    && let Some(via) = element.action(cmd)
+                {
+                    return Ok(ExecOutcome::success(via, Some(p)));
+                }
+            } else {
+                if focused_pid() != Some(pid) {
+                    let _ = activate_pid(pid);
+                }
+                let stack = self.windows(None)?;
+                for &p in &path {
+                    if let Some(out) = blocked(&stack, pid, p) {
+                        if let Some(element) = &live_element
+                            && let Some(via) = element.action(cmd)
+                        {
+                            return Ok(ExecOutcome::success(via, Some(p)));
+                        }
+                        return Ok(out);
+                    }
+                }
+                if (path.is_empty() || matches!(cmd, ActionCommand::TypeRef { .. }))
+                    && focused_pid() != Some(pid)
+                {
+                    return Ok(ExecOutcome::refused("keyboard target is not frontmost"));
+                }
             }
         }
         let route = Route {
@@ -698,15 +1171,17 @@ fn key_code(key: &str) -> Result<u16> {
         "option" | "alt" => K::OPTION,
         "control" | "ctrl" => K::CONTROL,
         "return" | "enter" => K::RETURN,
+        "kp_enter" => 76,
         "tab" => K::TAB,
-        "space" | " " => K::SPACE,
+        "space" | "spacebar" | " " => K::SPACE,
         "backspace" => K::DELETE,
         "esc" | "escape" => K::ESCAPE,
-        "left" => K::LEFT_ARROW,
-        "right" => K::RIGHT_ARROW,
-        "up" => K::UP_ARROW,
-        "down" => K::DOWN_ARROW,
-        "delete" => K::FORWARD_DELETE,
+        "left" | "arrowleft" => K::LEFT_ARROW,
+        "right" | "arrowright" => K::RIGHT_ARROW,
+        "up" | "arrowup" => K::UP_ARROW,
+        "down" | "arrowdown" => K::DOWN_ARROW,
+        "delete" | "del" => K::FORWARD_DELETE,
+        "clear" | "kp_clear" => 71,
         "home" => K::HOME,
         "end" => K::END,
         "pageup" => K::PAGE_UP,
@@ -759,19 +1234,93 @@ fn key_code(key: &str) -> Result<u16> {
         "7" => K::ANSI_7,
         "8" => K::ANSI_8,
         "9" => K::ANSI_9,
-        "=" => K::ANSI_EQUAL,
-        "-" => K::ANSI_MINUS,
+        "=" | "equal" | "equals" | "kp_equal" => K::ANSI_EQUAL,
+        "-" | "minus" | "kp_sub" | "kp_minus" | "kp_subtract" => K::ANSI_MINUS,
+        "+" | "plus" | "kp_add" | "kp_plus" => 69,
+        "*" | "×" | "multiply" | "times" | "asterisk" | "kp_mul" | "kp_multiply" => 67,
+        "÷" | "divide" | "kp_div" | "kp_divide" => 75,
+        "numpad0" => 82,
+        "numpad1" => 83,
+        "numpad2" => 84,
+        "numpad3" => 85,
+        "numpad4" => 86,
+        "numpad5" => 87,
+        "numpad6" => 88,
+        "numpad7" => 89,
+        "numpad8" => 91,
+        "numpad9" => 92,
         "]" => K::ANSI_RIGHT_BRACKET,
         "[" => K::ANSI_LEFT_BRACKET,
         "'" => K::ANSI_QUOTE,
         ";" => K::ANSI_SEMICOLON,
-        "\\" => K::ANSI_BACKSLASH,
-        "," => K::ANSI_COMMA,
-        "/" => K::ANSI_SLASH,
-        "." => K::ANSI_PERIOD,
+        "\\" | "backslash" => K::ANSI_BACKSLASH,
+        "," | "comma" => K::ANSI_COMMA,
+        "/" | "slash" => K::ANSI_SLASH,
+        "." | "period" => K::ANSI_PERIOD,
         "`" => K::ANSI_GRAVE,
-        _ => bail!("unknown key"),
+        _ => bail!("unknown key: {key}"),
     })
+}
+
+fn ascii_key_code(ch: char) -> Option<(u16, u64)> {
+    use core_graphics::event::{CGEventFlags as Flags, KeyCode as K};
+    let shift = Flags::CGEventFlagShift.bits();
+    let (code, shifted) = match ch {
+        'a' => (K::ANSI_A, false), 'A' => (K::ANSI_A, true),
+        'b' => (K::ANSI_B, false), 'B' => (K::ANSI_B, true),
+        'c' => (K::ANSI_C, false), 'C' => (K::ANSI_C, true),
+        'd' => (K::ANSI_D, false), 'D' => (K::ANSI_D, true),
+        'e' => (K::ANSI_E, false), 'E' => (K::ANSI_E, true),
+        'f' => (K::ANSI_F, false), 'F' => (K::ANSI_F, true),
+        'g' => (K::ANSI_G, false), 'G' => (K::ANSI_G, true),
+        'h' => (K::ANSI_H, false), 'H' => (K::ANSI_H, true),
+        'i' => (K::ANSI_I, false), 'I' => (K::ANSI_I, true),
+        'j' => (K::ANSI_J, false), 'J' => (K::ANSI_J, true),
+        'k' => (K::ANSI_K, false), 'K' => (K::ANSI_K, true),
+        'l' => (K::ANSI_L, false), 'L' => (K::ANSI_L, true),
+        'm' => (K::ANSI_M, false), 'M' => (K::ANSI_M, true),
+        'n' => (K::ANSI_N, false), 'N' => (K::ANSI_N, true),
+        'o' => (K::ANSI_O, false), 'O' => (K::ANSI_O, true),
+        'p' => (K::ANSI_P, false), 'P' => (K::ANSI_P, true),
+        'q' => (K::ANSI_Q, false), 'Q' => (K::ANSI_Q, true),
+        'r' => (K::ANSI_R, false), 'R' => (K::ANSI_R, true),
+        's' => (K::ANSI_S, false), 'S' => (K::ANSI_S, true),
+        't' => (K::ANSI_T, false), 'T' => (K::ANSI_T, true),
+        'u' => (K::ANSI_U, false), 'U' => (K::ANSI_U, true),
+        'v' => (K::ANSI_V, false), 'V' => (K::ANSI_V, true),
+        'w' => (K::ANSI_W, false), 'W' => (K::ANSI_W, true),
+        'x' => (K::ANSI_X, false), 'X' => (K::ANSI_X, true),
+        'y' => (K::ANSI_Y, false), 'Y' => (K::ANSI_Y, true),
+        'z' => (K::ANSI_Z, false), 'Z' => (K::ANSI_Z, true),
+        '0' => (K::ANSI_0, false), ')' => (K::ANSI_0, true),
+        '1' => (K::ANSI_1, false), '!' => (K::ANSI_1, true),
+        '2' => (K::ANSI_2, false), '@' => (K::ANSI_2, true),
+        '3' => (K::ANSI_3, false), '#' => (K::ANSI_3, true),
+        '4' => (K::ANSI_4, false), '$' => (K::ANSI_4, true),
+        '5' => (K::ANSI_5, false), '%' => (K::ANSI_5, true),
+        '6' => (K::ANSI_6, false), '^' => (K::ANSI_6, true),
+        '7' => (K::ANSI_7, false), '&' => (K::ANSI_7, true),
+        '8' => (K::ANSI_8, false),
+        '9' => (K::ANSI_9, false), '(' => (K::ANSI_9, true),
+        '*' => (67, false),
+        '+' => (69, false),
+        '-' => (K::ANSI_MINUS, false), '_' => (K::ANSI_MINUS, true),
+        '=' => (K::ANSI_EQUAL, false),
+        '/' => (K::ANSI_SLASH, false), '?' => (K::ANSI_SLASH, true),
+        '.' => (K::ANSI_PERIOD, false), '>' => (K::ANSI_PERIOD, true),
+        ',' => (K::ANSI_COMMA, false), '<' => (K::ANSI_COMMA, true),
+        ';' => (K::ANSI_SEMICOLON, false), ':' => (K::ANSI_SEMICOLON, true),
+        '\'' => (K::ANSI_QUOTE, false), '"' => (K::ANSI_QUOTE, true),
+        '[' => (K::ANSI_LEFT_BRACKET, false), '{' => (K::ANSI_LEFT_BRACKET, true),
+        ']' => (K::ANSI_RIGHT_BRACKET, false), '}' => (K::ANSI_RIGHT_BRACKET, true),
+        '\\' => (K::ANSI_BACKSLASH, false), '|' => (K::ANSI_BACKSLASH, true),
+        '`' => (K::ANSI_GRAVE, false), '~' => (K::ANSI_GRAVE, true),
+        ' ' => (K::SPACE, false),
+        '\n' | '\r' => (K::RETURN, false),
+        '\t' => (K::TAB, false),
+        _ => return None,
+    };
+    Some((code, if shifted { shift } else { 0 }))
 }
 fn modifier(code: u16) -> u64 {
     use core_graphics::event::{CGEventFlags as Flags, KeyCode as K};
@@ -889,20 +1438,37 @@ impl Inputs {
             Type { text } | TypeRef { text, .. } => {
                 if matches!(cmd, TypeRef { .. }) {
                     click(MouseButton::Left, 1)?;
+                    if !r.background {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
                 }
                 for ch in text.chars() {
+                    let (code, char_flags) = ascii_key_code(ch).unwrap_or((0, 0));
                     let mut buf = [0; 2];
                     let units = ch.encode_utf16(&mut buf);
-                    let pair = [keyboard(0, true)?, keyboard(0, false)?];
-                    for event in pair {
+                    let down = keyboard(code, true)?;
+                    let up = keyboard(code, false)?;
+                    if !matches!(ch, '\n' | '\r' | '\t') {
                         unsafe {
                             CGEventKeyboardSetUnicodeString(
-                                event.as_CFTypeRef(),
+                                down.as_CFTypeRef(),
                                 units.len(),
                                 units.as_ptr(),
-                            )
-                        };
-                        r.post(&event, flags);
+                            );
+                            CGEventKeyboardSetUnicodeString(
+                                up.as_CFTypeRef(),
+                                units.len(),
+                                units.as_ptr(),
+                            );
+                        }
+                    }
+                    r.post(&down, flags | char_flags);
+                    if !r.background {
+                        std::thread::sleep(std::time::Duration::from_millis(6));
+                    }
+                    r.post(&up, flags);
+                    if !r.background {
+                        std::thread::sleep(std::time::Duration::from_millis(12));
                     }
                 }
             }

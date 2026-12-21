@@ -46,6 +46,16 @@ impl Rect {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSummary {
+    pub pid: u32,
+    pub app_name: String,
+    pub title: String,
+    pub bounds: Rect,
+    pub layer: i32,
+    pub is_target: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     pub id: u32,
@@ -317,6 +327,22 @@ pub enum ActionCommand {
     Note {
         text: String,
     },
+    OpenApp {
+        app: String,
+    },
+    FocusApp {
+        app: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    Shell {
+        command: String,
+    },
+    Screenshot,
+    Fail {
+        reason: String,
+    },
     Done {
         summary: String,
     },
@@ -341,6 +367,10 @@ impl ActionCommand {
                 | Self::Press { .. }
                 | Self::Hold { .. }
                 | Self::HoldMouse { .. }
+                | Self::OpenApp { .. }
+                | Self::FocusApp { .. }
+                | Self::OpenUrl { .. }
+                | Self::Shell { .. }
         )
     }
 
@@ -360,6 +390,12 @@ impl ActionCommand {
             Self::Inspect { .. } => "inspect",
             Self::Say { .. } => "say",
             Self::Note { .. } => "note",
+            Self::OpenApp { .. } => "open_app",
+            Self::FocusApp { .. } => "focus_app",
+            Self::OpenUrl { .. } => "open_url",
+            Self::Shell { .. } => "shell",
+            Self::Screenshot => "screenshot",
+            Self::Fail { .. } => "fail",
             Self::Done { .. } => "done",
         }
     }
@@ -868,6 +904,55 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&StepProfile::Shell).unwrap(),
             r#""shell""#
+        );
+    }
+
+    #[test]
+    fn desktop_autonomy_commands_and_window_summary_round_trip() {
+        let commands = [
+            ActionCommand::OpenApp {
+                app: "Calculator".into(),
+            },
+            ActionCommand::FocusApp {
+                app: "Safari".into(),
+            },
+            ActionCommand::OpenUrl {
+                url: "https://example.com".into(),
+            },
+            ActionCommand::Shell {
+                command: "echo ok".into(),
+            },
+            ActionCommand::Screenshot,
+            ActionCommand::Fail {
+                reason: "blocked by login".into(),
+            },
+        ];
+        assert!(commands[0].is_mutating());
+        assert_eq!(commands[0].verb(), "open_app");
+        assert_eq!(commands[1].verb(), "focus_app");
+        assert_eq!(commands[2].verb(), "open_url");
+        assert_eq!(commands[3].verb(), "shell");
+        assert!(!commands[4].is_mutating());
+        assert_eq!(commands[4].verb(), "screenshot");
+        assert!(!commands[5].is_mutating());
+        assert_eq!(commands[5].verb(), "fail");
+        for cmd in commands {
+            let encoded = serde_json::to_string(&cmd).unwrap();
+            let decoded: ActionCommand = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, cmd);
+        }
+        let summary = WindowSummary {
+            app_name: "Calculator".into(),
+            pid: 42,
+            title: "Calculator".into(),
+            bounds: Rect::new(100, 100, 240, 320),
+            layer: 0,
+            is_target: true,
+        };
+        let encoded = serde_json::to_string(&summary).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WindowSummary>(&encoded).unwrap(),
+            summary
         );
     }
 }

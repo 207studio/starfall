@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use sf_protocol::{
     ActionCommand, DisplayInfo, InputMode, MouseButton, PermissionState, Point, Rect, UiNode,
-    UiRole, UiTreeSnapshot,
+    UiRole, UiTreeSnapshot, WindowSummary,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -66,6 +66,21 @@ pub trait OsBackend: Send + Sync {
         target_app: Option<&str>,
     ) -> Result<ExecOutcome>;
     fn release_all(&self) -> Result<()>;
+}
+
+pub fn window_summaries(windows: &[WindowInfo]) -> Vec<WindowSummary> {
+    windows
+        .iter()
+        .filter(|w| w.layer == 0 && w.bounds.area() > 0 && !w.owner_name.is_empty())
+        .map(|w| WindowSummary {
+            app_name: w.owner_name.clone(),
+            pid: w.pid,
+            title: w.title.clone(),
+            bounds: w.bounds,
+            layer: w.layer,
+            is_target: w.is_target,
+        })
+        .collect()
 }
 
 pub fn default_backend() -> Arc<dyn OsBackend> {
@@ -273,13 +288,13 @@ impl ExecOutcome {
         use ActionCommand::*;
         let mut out = Self::success("local", points(cmd, node).last().copied());
         match cmd {
-            Say { text } | Note { text } | Done { summary: text } => {
+            Say { text } | Note { text } | Done { summary: text } | Fail { reason: text } => {
                 out.local_note = Some(text.clone())
             }
             Wait { ms } if mode != InputMode::DryRun => {
                 std::thread::sleep(std::time::Duration::from_millis((*ms).into()))
             }
-            Wait { .. } | Inspect { .. } => {}
+            Wait { .. } | Inspect { .. } | Screenshot => {}
             _ if mode != InputMode::DryRun => return None,
             _ => {}
         }
@@ -302,6 +317,23 @@ fn same_node(a: &UiNode, b: &UiNode) -> bool {
         && a.bounds == b.bounds
         && a.secure == b.secure
         && a.enabled
+}
+
+#[cfg(target_os = "macos")]
+fn near_bounds(a: Rect, b: Rect, tol: i32) -> bool {
+    (a.x - b.x).abs() <= tol
+        && (a.y - b.y).abs() <= tol
+        && a.w.abs_diff(b.w) <= tol as u32
+        && a.h.abs_diff(b.h) <= tol as u32
+}
+
+#[cfg(target_os = "macos")]
+fn matches_node_relaxed(live: &UiNode, expected: &UiNode) -> bool {
+    live.enabled
+        && live.secure == expected.secure
+        && live.role == expected.role
+        && live.name == expected.name
+        && near_bounds(live.bounds, expected.bounds, 12)
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -461,6 +493,50 @@ mod desktop {
             let node = resolved.map(|(_, n)| n);
             if let Some(out) = ExecOutcome::local(cmd, mode, node) {
                 return Ok(out);
+            }
+            match cmd {
+                OpenApp { app } | FocusApp { app } => {
+                    let via = if matches!(cmd, OpenApp { .. }) {
+                        "open_app"
+                    } else {
+                        "focus_app"
+                    };
+                    #[cfg(target_os = "linux")]
+                    let launched = std::process::Command::new("gtk-launch")
+                        .arg(app)
+                        .status()
+                        .or_else(|_| std::process::Command::new(app).spawn().map(|_| std::process::ExitStatus::default()));
+                    #[cfg(target_os = "windows")]
+                    let launched = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", app])
+                        .status();
+                    return match launched {
+                        Ok(_) => {
+                            let mut out = ExecOutcome::success(via, None);
+                            out.observed.insert("app".into(), app.clone());
+                            Ok(out)
+                        }
+                        Err(err) => Ok(ExecOutcome::refused(format!("failed to open {app}: {err}"))),
+                    };
+                }
+                OpenUrl { url } => {
+                    #[cfg(target_os = "linux")]
+                    let status = std::process::Command::new("xdg-open").arg(url).status();
+                    #[cfg(target_os = "windows")]
+                    let status = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", url])
+                        .status();
+                    return match status {
+                        Ok(s) if s.success() => {
+                            let mut out = ExecOutcome::success("open_url", None);
+                            out.observed.insert("url".into(), url.clone());
+                            Ok(out)
+                        }
+                        Ok(s) => Ok(ExecOutcome::refused(format!("failed to open URL ({s})"))),
+                        Err(err) => Ok(ExecOutcome::refused(format!("failed to open URL: {err}"))),
+                    };
+                }
+                _ => {}
             }
             let mut held = self.held.lock().unwrap();
             if matches!(cmd, Release { .. } | ReleaseMouse) {

@@ -15,10 +15,14 @@ use core_graphics::{
     window,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     ptr::null,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -232,43 +236,193 @@ fn find_installed_app(query: &str) -> Option<std::path::PathBuf> {
     partial
 }
 
+const ENHANCED_AX_CACHE_LIMIT: usize = 128;
+
+fn enhanced_ax_pids() -> &'static Mutex<HashSet<u32>> {
+    static PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    PIDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn set_ax_bool(el: &Element, attr: &str, value: bool) -> bool {
+    let val = if value {
+        CFBoolean::true_value()
+    } else {
+        CFBoolean::false_value()
+    };
+    unsafe {
+        AXUIElementSetAttributeValue(
+            el.raw(),
+            CFString::new(attr).as_CFTypeRef(),
+            val.as_CFTypeRef(),
+        ) == 0
+    }
+}
+
+fn ensure_enhanced_ax(app: &Element, pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    {
+        let mut seen = enhanced_ax_pids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&pid) {
+            return false;
+        }
+        if seen.len() >= ENHANCED_AX_CACHE_LIMIT {
+            seen.clear();
+        }
+        seen.insert(pid);
+    }
+    let mut enabled = false;
+    for attr in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
+        if set_ax_bool(app, attr, true) {
+            enabled = true;
+        }
+    }
+    enabled
+}
+
+fn poll_until(timeout: Duration, interval: Duration, mut check: impl FnMut() -> bool) -> bool {
+    if check() {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        std::thread::sleep(interval);
+        if check() {
+            return true;
+        }
+    }
+    false
+}
+
+fn unminimize_and_raise(app: &Element) {
+    let mut first_win: Option<Element> = None;
+    if let Some(arr) = app
+        .get("AXWindows")
+        .ok()
+        .and_then(|v| v.downcast_into::<CFArray>())
+    {
+        for raw in arr.iter() {
+            let Some(win) = Element::from(unsafe { CFType::wrap_under_get_rule(*raw) }) else {
+                continue;
+            };
+            if win.flag("AXMinimized", false) {
+                let _ = set_ax_bool(&win, "AXMinimized", false);
+            }
+            if first_win.is_none() {
+                first_win = Some(win);
+            }
+        }
+    }
+    if let Some(win) = app
+        .get("AXFocusedWindow")
+        .ok()
+        .and_then(Element::from)
+        .or_else(|| app.get("AXMainWindow").ok().and_then(Element::from))
+        .or(first_win)
+    {
+        if win.flag("AXMinimized", false) {
+            let _ = set_ax_bool(&win, "AXMinimized", false);
+        }
+        unsafe {
+            AXUIElementPerformAction(win.raw(), CFString::new("AXRaise").as_CFTypeRef());
+        }
+    }
+}
+
+fn has_visible_layer0_window(pid: u32) -> bool {
+    window_stack(Some("")).ok().is_some_and(|ws| {
+        ws.iter()
+            .any(|w| w.pid == pid && w.layer == 0 && w.bounds.area() > 0)
+    })
+}
+
+fn is_primary_app_process(pid: u32) -> bool {
+    match pid_path(pid) {
+        Some(path) => match path.split_once(".app/") {
+            Some((_, rest)) => !rest.contains(".app/"),
+            None => true,
+        },
+        None => false,
+    }
+}
+
+fn pid_has_ax_windows_or_hidden(pid: u32) -> bool {
+    if !unsafe { AXIsProcessTrusted() } {
+        return false;
+    }
+    let Some(app) =
+        unsafe { owned(AXUIElementCreateApplication(pid as i32)) }.and_then(Element::from)
+    else {
+        return false;
+    };
+    if app.flag("AXHidden", false) {
+        return true;
+    }
+    app.get("AXWindows")
+        .ok()
+        .and_then(|v| v.downcast_into::<CFArray>())
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+fn find_running_app(query: &str) -> Result<Option<(u32, String, bool)>> {
+    let onscreen = window_stack(Some(query))?;
+    if let Ok(w) = target(&onscreen)
+        && w.layer == 0
+        && w.bounds.area() > 0
+    {
+        return Ok(Some((w.pid, w.owner_name.clone(), true)));
+    }
+    let all = window_stack_with_options(
+        Some(query),
+        window::kCGWindowListOptionAll | window::kCGWindowListExcludeDesktopElements,
+    )?;
+    let trimmed = query.trim();
+    let canonical = canonical_app_name(trimmed);
+    let mut by_pid: Vec<(u32, String, bool)> = Vec::new();
+    for w in all.into_iter().filter(|w| w.is_target && w.pid > 0) {
+        if let Some(existing) = by_pid.iter_mut().find(|(pid, _, _)| *pid == w.pid) {
+            if w.layer == 0 {
+                existing.2 = true;
+            }
+        } else {
+            by_pid.push((w.pid, w.owner_name, w.layer == 0));
+        }
+    }
+    by_pid.sort_by_key(|(pid, owner, has_layer0)| {
+        let exact = owner.eq_ignore_ascii_case(trimmed) || owner.eq_ignore_ascii_case(canonical);
+        (!*has_layer0, !exact, !is_primary_app_process(*pid))
+    });
+    let picked = by_pid
+        .into_iter()
+        .find(|(pid, _, _)| is_primary_app_process(*pid) && pid_has_ax_windows_or_hidden(*pid));
+    Ok(picked.map(|(pid, owner, _)| (pid, owner, false)))
+}
+
 fn activate_pid(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    if unsafe { AXIsProcessTrusted() }
-        && let Some(app) =
-            unsafe { owned(AXUIElementCreateApplication(pid as i32)) }.and_then(Element::from)
-    {
-        unsafe {
-            AXUIElementSetAttributeValue(
-                app.raw(),
-                CFString::new("AXFrontmost").as_CFTypeRef(),
-                CFBoolean::true_value().as_CFTypeRef(),
-            );
-        }
-        if let Some(win) = app
-            .get("AXFocusedWindow")
-            .ok()
-            .and_then(Element::from)
-            .or_else(|| app.get("AXMainWindow").ok().and_then(Element::from))
-            .or_else(|| {
-                app.get("AXWindows")
-                    .ok()
-                    .and_then(|v| v.downcast_into::<CFArray>())
-                    .and_then(|arr| {
-                        arr.iter()
-                            .next()
-                            .and_then(|r| Element::from(unsafe { CFType::wrap_under_get_rule(*r) }))
-                    })
-            })
-        {
-            unsafe {
-                AXUIElementPerformAction(win.raw(), CFString::new("AXRaise").as_CFTypeRef());
-            }
-        }
+    let ax_app = if unsafe { AXIsProcessTrusted() } {
+        unsafe { owned(AXUIElementCreateApplication(pid as i32)) }.and_then(Element::from)
+    } else {
+        None
+    };
+    let mut was_hidden = false;
+    if let Some(app) = &ax_app {
+        was_hidden = app.flag("AXHidden", false);
+        let _ = set_ax_bool(app, "AXHidden", false);
+        let _ = set_ax_bool(app, "AXFrontmost", true);
+        unminimize_and_raise(app);
     }
-    if focused_pid() == Some(pid) {
+    if poll_until(Duration::from_millis(40), Duration::from_millis(10), || {
+        focused_pid() == Some(pid)
+    }) {
+        if was_hidden && let Some(app) = &ax_app {
+            unminimize_and_raise(app);
+        }
         return true;
     }
     if let Some(bid) = bundle_id(pid) {
@@ -280,8 +434,13 @@ fn activate_pid(pid: u32) -> bool {
             .args(["-a", &stem])
             .status();
     }
-    std::thread::sleep(std::time::Duration::from_millis(80));
-    focused_pid() == Some(pid)
+    let focused = poll_until(Duration::from_millis(400), Duration::from_millis(20), || {
+        focused_pid() == Some(pid)
+    });
+    if focused && let Some(app) = &ax_app {
+        unminimize_and_raise(app);
+    }
+    focused
 }
 
 fn launch_app_cmd(args: &[&str]) -> std::result::Result<(), String> {
@@ -307,6 +466,21 @@ fn open_app_macos(raw: &str) -> ExecOutcome {
         return ExecOutcome::refused("application name is empty");
     }
     let canonical = canonical_app_name(trimmed);
+
+    if let Ok(Some((pid, _, onscreen))) = find_running_app(trimmed) {
+        let _ = activate_pid(pid);
+        let ready = onscreen
+            || poll_until(Duration::from_millis(300), Duration::from_millis(20), || {
+                has_visible_layer0_window(pid)
+            });
+        if ready {
+            let mut out = ExecOutcome::success("open_app", None);
+            out.observed.insert("app".into(), canonical.to_owned());
+            out.observed.insert("pid".into(), pid.to_string());
+            return out;
+        }
+    }
+
     let mut last_err = String::new();
     let mut launched = false;
 
@@ -345,23 +519,47 @@ fn open_app_macos(raw: &str) -> ExecOutcome {
         ));
     }
 
+    let matches_pid = |fp: u32| {
+        app_bundle_stem(fp)
+            .is_some_and(|s| s.eq_ignore_ascii_case(trimmed) || s.eq_ignore_ascii_case(canonical))
+            || (trimmed.contains('.')
+                && bundle_id(fp).is_some_and(|b| b.eq_ignore_ascii_case(trimmed)))
+    };
+
     let mut matched_pid = None;
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    loop {
         if let Ok(windows) = window_stack(Some(trimmed))
-            && let Ok(w) = target(&windows)
+            && let Some(w) = windows
+                .iter()
+                .find(|w| w.is_target && w.layer == 0 && w.bounds.area() > 0)
         {
             matched_pid = Some(w.pid);
             let _ = activate_pid(w.pid);
             break;
         }
         if let Some(fp) = focused_pid()
-            && app_bundle_stem(fp).is_some_and(|s| {
-                s.eq_ignore_ascii_case(trimmed) || s.eq_ignore_ascii_case(canonical)
-            })
+            && matches_pid(fp)
+            && has_visible_layer0_window(fp)
         {
             matched_pid = Some(fp);
             break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if matched_pid.is_none() {
+        if let Ok(windows) = window_stack(Some(trimmed))
+            && let Ok(w) = target(&windows)
+        {
+            matched_pid = Some(w.pid);
+            let _ = activate_pid(w.pid);
+        } else if let Some(fp) = focused_pid()
+            && matches_pid(fp)
+        {
+            matched_pid = Some(fp);
         }
     }
     let mut out = ExecOutcome::success("open_app", None);
@@ -377,16 +575,24 @@ fn focus_app_macos(raw: &str) -> Result<ExecOutcome> {
     if trimmed.is_empty() {
         return Ok(ExecOutcome::refused("application name is empty"));
     }
-    let windows = window_stack(Some(trimmed))?;
-    let Ok(w) = target(&windows) else {
+    let Some((pid, owner, onscreen)) = find_running_app(trimmed)? else {
         return Ok(ExecOutcome::refused(format!(
             "application {trimmed:?} has no visible window; use open_app to launch it"
         )));
     };
-    let _ = activate_pid(w.pid);
+    let focused = activate_pid(pid);
+    let visible = onscreen
+        || poll_until(Duration::from_millis(400), Duration::from_millis(20), || {
+            has_visible_layer0_window(pid)
+        });
+    if !visible && !focused {
+        return Ok(ExecOutcome::refused(format!(
+            "application {trimmed:?} has no visible window; use open_app to launch it"
+        )));
+    }
     let mut out = ExecOutcome::success("focus_app", None);
-    out.observed.insert("app".into(), w.owner_name.clone());
-    out.observed.insert("pid".into(), w.pid.to_string());
+    out.observed.insert("app".into(), owner);
+    out.observed.insert("pid".into(), pid.to_string());
     Ok(out)
 }
 
@@ -663,6 +869,9 @@ fn walk(pid: u32, budget: usize) -> Result<Vec<(UiNode, Element)>> {
     let app = unsafe { owned(AXUIElementCreateApplication(pid.try_into()?)) }
         .and_then(Element::from)
         .context("AX application unavailable")?;
+    if ensure_enhanced_ax(&app, pid) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let roots = all_windows_for_app(&app);
     let root_clones: Vec<CFType> = if roots.len() > 1 {
         roots.iter().map(|e| e.0.clone()).collect()
@@ -719,11 +928,17 @@ impl std::fmt::Display for WindowServerUnavailable {
 impl std::error::Error for WindowServerUnavailable {}
 
 fn window_stack(app: Option<&str>) -> Result<Vec<WindowInfo>> {
-    let list = window::copy_window_info(
+    window_stack_with_options(
+        app,
         window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
-        0,
     )
-    .ok_or(WindowServerUnavailable)?;
+}
+
+fn window_stack_with_options(
+    app: Option<&str>,
+    options: window::CGWindowListOption,
+) -> Result<Vec<WindowInfo>> {
+    let list = window::copy_window_info(options, 0).ok_or(WindowServerUnavailable)?;
     let mut windows = Vec::new();
     let mut bundles = HashMap::new();
     let mut stems = HashMap::new();
@@ -734,10 +949,11 @@ fn window_stack(app: Option<&str>) -> Result<Vec<WindowInfo>> {
         let number = |key| item(&d, key)?.downcast_into::<CFNumber>()?.to_i32();
         let pid = number("kCGWindowOwnerPID").context("missing window PID")? as u32;
         let layer = number("kCGWindowLayer").context("missing window layer")?;
-        if item(&d, "kCGWindowAlpha")
-            .and_then(|v| v.downcast_into::<CFNumber>())
-            .and_then(|n| n.to_f64())
-            == Some(0.)
+        if options & window::kCGWindowListOptionOnScreenOnly != 0
+            && item(&d, "kCGWindowAlpha")
+                .and_then(|v| v.downcast_into::<CFNumber>())
+                .and_then(|n| n.to_f64())
+                == Some(0.)
         {
             continue;
         }
@@ -1252,6 +1468,9 @@ impl OsBackend for MacOsBackend {
         }
         let app = unsafe { owned(AXUIElementCreateApplication(pid.try_into().ok()?)) }
             .and_then(Element::from)?;
+        if ensure_enhanced_ax(&app, pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let mut raw = null();
         let status = unsafe {
             AXUIElementCopyElementAtPosition(app.raw(), point.x as f32, point.y as f32, &mut raw)
@@ -1549,45 +1768,72 @@ impl Inputs {
                 if matches!(cmd, TypeRef { .. }) {
                     click(MouseButton::Left, 1)?;
                     if !r.background {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                 }
-                for ch in text.chars() {
-                    let (code, char_flags) = if ch.is_ascii() {
-                        ascii_key_code(ch).unwrap_or((0, 0))
-                    } else {
-                        (0, 0)
-                    };
-                    let plan = unicode_key_flags(ch, flags, char_flags);
-                    let mut buf = [0; 2];
-                    let units = ch.encode_utf16(&mut buf);
-                    let down = keyboard(code, true)?;
-                    let up = keyboard(code, false)?;
-                    if plan.unicode_on_down {
-                        unsafe {
-                            CGEventKeyboardSetUnicodeString(
-                                down.as_CFTypeRef(),
-                                units.len(),
-                                units.as_ptr(),
-                            );
+                for segment in chunk_type_segments(text, 16) {
+                    match segment {
+                        TypeSegment::Control(ch) => {
+                            let (code, char_flags) = ascii_key_code(ch).unwrap_or((0, 0));
+                            let plan = unicode_key_flags(ch, flags, char_flags);
+                            let down = keyboard(code, true)?;
+                            let up = keyboard(code, false)?;
+                            r.post(&down, plan.down_flags);
+                            r.post(&up, plan.up_flags);
+                            if !r.background {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
                         }
-                    }
-                    if plan.unicode_on_up {
-                        unsafe {
-                            CGEventKeyboardSetUnicodeString(
-                                up.as_CFTypeRef(),
-                                units.len(),
-                                units.as_ptr(),
-                            );
+                        TypeSegment::SingleAscii(ch) => {
+                            let (code, char_flags) = ascii_key_code(ch).unwrap_or((0, 0));
+                            let plan = unicode_key_flags(ch, flags, char_flags);
+                            let mut buf = [0u16; 2];
+                            let units = ch.encode_utf16(&mut buf);
+                            let down = keyboard(code, true)?;
+                            let up = keyboard(code, false)?;
+                            if plan.unicode_on_down {
+                                unsafe {
+                                    CGEventKeyboardSetUnicodeString(
+                                        down.as_CFTypeRef(),
+                                        units.len(),
+                                        units.as_ptr(),
+                                    );
+                                }
+                            }
+                            if plan.unicode_on_up {
+                                unsafe {
+                                    CGEventKeyboardSetUnicodeString(
+                                        up.as_CFTypeRef(),
+                                        units.len(),
+                                        units.as_ptr(),
+                                    );
+                                }
+                            }
+                            r.post(&down, plan.down_flags);
+                            if !r.background {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            r.post(&up, plan.up_flags);
+                            if !r.background {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
                         }
-                    }
-                    r.post(&down, plan.down_flags);
-                    if !r.background {
-                        std::thread::sleep(std::time::Duration::from_millis(6));
-                    }
-                    r.post(&up, plan.up_flags);
-                    if !r.background {
-                        std::thread::sleep(std::time::Duration::from_millis(12));
+                        TypeSegment::UnicodeChunk(units) => {
+                            let down = keyboard(0, true)?;
+                            let up = keyboard(0, false)?;
+                            unsafe {
+                                CGEventKeyboardSetUnicodeString(
+                                    down.as_CFTypeRef(),
+                                    units.len(),
+                                    units.as_ptr(),
+                                );
+                            }
+                            r.post(&down, 0);
+                            r.post(&up, 0);
+                            if !r.background {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
                     }
                 }
             }

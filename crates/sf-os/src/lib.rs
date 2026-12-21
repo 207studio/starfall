@@ -463,6 +463,55 @@ fn matches_node_relaxed(live: &UiNode, expected: &UiNode) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TypeSegment {
+    Control(char),
+    SingleAscii(char),
+    UnicodeChunk(Vec<u16>),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn chunk_type_segments(text: &str, max_utf16_units: usize) -> Vec<TypeSegment> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if text.len() <= 8 && text.is_ascii() {
+        return text
+            .chars()
+            .map(|ch| {
+                if matches!(ch, '\n' | '\r' | '\t') {
+                    TypeSegment::Control(ch)
+                } else {
+                    TypeSegment::SingleAscii(ch)
+                }
+            })
+            .collect();
+    }
+    let cap = max_utf16_units.max(1);
+    let mut segments = Vec::new();
+    let mut chunk = Vec::new();
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !chunk.is_empty() {
+                segments.push(TypeSegment::UnicodeChunk(std::mem::take(&mut chunk)));
+            }
+            segments.push(TypeSegment::Control(ch));
+            continue;
+        }
+        let units = ch.encode_utf16(&mut buf);
+        if !chunk.is_empty() && chunk.len() + units.len() > cap {
+            segments.push(TypeSegment::UnicodeChunk(std::mem::take(&mut chunk)));
+        }
+        chunk.extend_from_slice(units);
+    }
+    if !chunk.is_empty() {
+        segments.push(TypeSegment::UnicodeChunk(chunk));
+    }
+    segments
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeyEventPlan {
     down_flags: u64,
@@ -1179,5 +1228,127 @@ mod tests {
                 unicode_on_up: false,
             }
         );
+    }
+
+    fn decode_type_segments(segments: &[TypeSegment]) -> String {
+        let mut out = String::new();
+        for seg in segments {
+            match seg {
+                TypeSegment::Control(ch) | TypeSegment::SingleAscii(ch) => out.push(*ch),
+                TypeSegment::UnicodeChunk(units) => {
+                    let text = String::from_utf16(units)
+                        .expect("chunk must contain valid UTF-16 without split surrogates");
+                    out.push_str(&text);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn chunk_type_segments_short_ascii_uses_single_ascii_and_controls() {
+        assert_eq!(chunk_type_segments("", 16), Vec::new());
+
+        let calc = chunk_type_segments("1234*56=", 16);
+        assert_eq!(
+            calc,
+            vec![
+                TypeSegment::SingleAscii('1'),
+                TypeSegment::SingleAscii('2'),
+                TypeSegment::SingleAscii('3'),
+                TypeSegment::SingleAscii('4'),
+                TypeSegment::SingleAscii('*'),
+                TypeSegment::SingleAscii('5'),
+                TypeSegment::SingleAscii('6'),
+                TypeSegment::SingleAscii('='),
+            ]
+        );
+        assert_eq!(decode_type_segments(&calc), "1234*56=");
+
+        let with_ctrl = chunk_type_segments("a\tb\nc\r", 16);
+        assert_eq!(
+            with_ctrl,
+            vec![
+                TypeSegment::SingleAscii('a'),
+                TypeSegment::Control('\t'),
+                TypeSegment::SingleAscii('b'),
+                TypeSegment::Control('\n'),
+                TypeSegment::SingleAscii('c'),
+                TypeSegment::Control('\r'),
+            ]
+        );
+        assert_eq!(decode_type_segments(&with_ctrl), "a\tb\nc\r");
+
+        let nine = chunk_type_segments("123456789", 16);
+        assert!(matches!(nine.as_slice(), [TypeSegment::UnicodeChunk(u)] if u.len() == 9));
+        assert_eq!(decode_type_segments(&nine), "123456789");
+    }
+
+    #[test]
+    fn chunk_type_segments_preserves_surrogate_pairs_and_korean_symbols() {
+        let boundary = "aaaaaaaaaaaaaaa🚀b";
+        let segs = chunk_type_segments(boundary, 16);
+        assert_eq!(segs.len(), 2);
+        match &segs[0] {
+            TypeSegment::UnicodeChunk(u) => assert_eq!(u.len(), 15),
+            other => panic!("expected UnicodeChunk, got {other:?}"),
+        }
+        match &segs[1] {
+            TypeSegment::UnicodeChunk(u) => {
+                assert_eq!(u.len(), 3);
+                assert_eq!(&u[..2], &[0xD83D, 0xDE80]);
+            }
+            other => panic!("expected UnicodeChunk, got {other:?}"),
+        }
+        assert_eq!(decode_type_segments(&segs), boundary);
+
+        let emojis = "🚀🚀🚀🚀🚀🚀🚀🚀🚀";
+        let emoji_segs = chunk_type_segments(emojis, 16);
+        assert_eq!(emoji_segs.len(), 2);
+        assert!(matches!(&emoji_segs[0], TypeSegment::UnicodeChunk(u) if u.len() == 16));
+        assert!(matches!(&emoji_segs[1], TypeSegment::UnicodeChunk(u) if u.len() == 2));
+        assert_eq!(decode_type_segments(&emoji_segs), emojis);
+
+        let tight = "a🚀b🚀c";
+        let tight_segs = chunk_type_segments(tight, 3);
+        for seg in &tight_segs {
+            match seg {
+                TypeSegment::UnicodeChunk(u) => assert!(!u.is_empty() && u.len() <= 3),
+                other => panic!("expected UnicodeChunk, got {other:?}"),
+            }
+        }
+        assert_eq!(decode_type_segments(&tight_segs), tight);
+
+        let rich = "안녕하세요 Starfall Neon Warp 🚀\n• 항목 1: 3×4 → 12µs\t완료!\r\n두 번째 줄도 한글과 emoji 🎉🔥 및 기호 •×→µ 를 포함해서 충분히 길게 테스트합니다 0123456789abcdef 🚀";
+        let rich_segs = chunk_type_segments(rich, 16);
+        let controls: Vec<char> = rich_segs
+            .iter()
+            .filter_map(|s| match s {
+                TypeSegment::Control(ch) => Some(*ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(controls, vec!['\n', '\t', '\r', '\n']);
+        for seg in &rich_segs {
+            if let TypeSegment::UnicodeChunk(u) = seg {
+                assert!(!u.is_empty() && u.len() <= 16);
+                let decoded = String::from_utf16(u).expect("valid UTF-16");
+                assert!(!decoded.contains(['\n', '\r', '\t']));
+            }
+            assert!(!matches!(seg, TypeSegment::SingleAscii(_)));
+        }
+        assert_eq!(decode_type_segments(&rich_segs), rich);
+
+        let edge_controls = "\n\r\t한글\t\r\nlong ascii tail\n";
+        let edge_segs = chunk_type_segments(edge_controls, 16);
+        let edge_ctrls: Vec<char> = edge_segs
+            .iter()
+            .filter_map(|s| match s {
+                TypeSegment::Control(ch) => Some(*ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edge_ctrls, vec!['\n', '\r', '\t', '\t', '\r', '\n', '\n']);
+        assert_eq!(decode_type_segments(&edge_segs), edge_controls);
     }
 }

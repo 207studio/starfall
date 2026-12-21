@@ -4,6 +4,13 @@ All notable changes to **Starfall** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Transparent Floating Conversation Bar (`sf-hud`, `sf-ui-theme`)**: Replaced the titled dock window and memo drawer with a frameless 560x56 glass capsule that floats above other apps. The `byeol` face and its numbered speech bubble expand agent replies, steps, and pinned memos into separate bubbles below the bar, with the live desktop visible between them.
+- **Full-Screen Pencil Annotation (`sf-hud`)**: The pencil button now covers the whole display, menu bar included, so points and regions can be placed anywhere at 1:1 display coordinates. Without screen recording permission it annotates over the live desktop instead of a frozen frame.
+- **HUD Renderer (`sf-hud`)**: Slint now renders with FemtoVG, because the software renderer discards window alpha on macOS. The software renderer remains the fallback.
+
 ## [0.3.1] - 2026-12-22
 
 ### Fixed

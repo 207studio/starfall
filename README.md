@@ -150,7 +150,7 @@ starfall observe --app "ego lite"
 # 3. Run any desktop + CLI task with Gold Border & Living Eye-Tracking Bot Cursor
 starfall run --fast "Open Calculator and compute 234 x 56"
 
-# 4. Launch the 3-OS Slint 1.19 Floating Chat + Persistent Memo + Annotation HUD
+# 4. Launch the 3-OS Slint 1.19 Transparent Conversation Bar + Speech Bubbles + Full-Screen Annotation
 starfall hud
 
 # 5. Record a live demo with the Gold HUD & Bot Cursor visible on screen capture (opt-in)
@@ -189,7 +189,7 @@ starfall serve --bind 127.0.0.1:4210
 | [`crates/sf-runtime`](./crates/sf-runtime) | `StarfallBrain` & `RuntimeState`: streaming dispatch, inline `open_app`/`focus_app` batch continuation, adaptive early-exit `wait`, dynamic confirmation target rebinding, 0-LLM `SkillCache` with `@eN`/`@mN` semantic promotion, persistent `MemoStore`, `LocalDecider`, adaptive budgets, HTTP/WS + MCP servers |
 | [`crates/sf-cli`](./crates/sf-cli) | Standalone `starfall` CLI (`doctor`, `observe`, `run`, `act`, `memo`, `hud`, `bench`, `mcp`, `serve`) |
 | [`crates/sf-ui-theme`](./crates/sf-ui-theme) | Reusable Slint 1.19 Constellation Starlight design system tokens (`#0f1b30`, `#e9c46a`, `#12213a`, `#ff4f2b`) and components (`SfCard`, `SfPill`, `SfButton`, `SfBadge`, `SfField`) |
-| [`crates/sf-hud`](./crates/sf-hud) | Standalone 3-OS Slint 1.19 `starfall-hud` desktop app: floating chat + live mid-run steering, persistent Agent Memo drawer, and Constellation Layout A 320px auto-dodging screen annotation stage |
+| [`crates/sf-hud`](./crates/sf-hud) | Standalone 3-OS Slint 1.19 `starfall-hud` desktop app: transparent floating conversation bar + live mid-run steering, expandable agent speech bubbles with pinned memos, and full-screen Constellation Layout A annotation |
 
 ---
 
@@ -201,7 +201,7 @@ starfall serve --bind 127.0.0.1:4210
 | **Native Accessibility Tree** | Full AXUIElement + Chromium Web DOM unlock (`AXEnhancedUserInterface`) | Desktop launcher / probe bridge (native AT-SPI2 stream planned in Phase 2) | Desktop launcher / probe bridge (native UIA stream planned in Phase 2) |
 | **Input Dispatch & Unicode/IME** | `AXPress` / `AXValue` / `CGEventPost` + 16-UTF16 chunked Hangul/Emoji typing | `xdotool` / X11 bridge | Win32 `SendInput` / PowerShell bridge |
 | **Detached Border & Eye-Tracking Bot Cursor (`sf-overlay`)** | Native CoreAnimation (`NSWindowSharingNone`, 120Hz glide, 30Hz gaze) | Clean no-op stub (3-OS Slint overlay planned) | Clean no-op stub (3-OS Slint overlay planned) |
-| **Floating Chat, Persistent Memo & Layout A Annotation (`sf-hud`)** | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-software`) | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-software`) | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-software`) |
+| **Transparent Conversation Bar, Speech Bubbles & Full-Screen Annotation (`sf-hud`)** | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) |
 | **SafetyGate, SkillCache, MemoStore, MCP & HTTP/WS** | Full | Full | Full |
 
 ---

@@ -17,7 +17,8 @@ fn usage() -> &'static str {
   starfall observe [--app <name>] [--vision] [--json]
   starfall run <task> [--mode drive|background|dry_run] [--engine <id>] [--model <id>]
                       [--app <name>] [--max-turns N] [--hard-max-turns N]
-                      [--profile gui|auto|shell|browser] [--shell] [--no-skill-cache] [--yes] [--json]
+                      [--profile gui|auto|shell|browser] [--shell] [--fast] [--no-overlay]
+                      [--no-skill-cache] [--yes] [--json]
   starfall act <action-line> [--mode drive|background|dry_run] [--app <name>] [--json]
   starfall bench [--json]
   starfall mcp [--mode drive|background|dry_run] [--shell]
@@ -43,7 +44,12 @@ fn parse_profile(value: &str) -> Result<Option<StepProfile>> {
     }
 }
 
-fn build_brain(mode: InputMode, enable_shell: bool, use_skill_cache: bool) -> Arc<StarfallBrain> {
+fn build_brain(
+    mode: InputMode,
+    enable_shell: bool,
+    use_skill_cache: bool,
+    enable_overlay: bool,
+) -> Arc<StarfallBrain> {
     let config = BrainConfig {
         mode,
         ..BrainConfig::default()
@@ -55,6 +61,9 @@ fn build_brain(mode: InputMode, enable_shell: bool, use_skill_cache: bool) -> Ar
     if use_skill_cache && let Some(path) = SkillCache::default_cache_path() {
         brain = brain.with_skill_cache(SkillCache::with_path(path));
     }
+    if enable_overlay && mode == InputMode::Drive {
+        brain = brain.with_overlay(sf_runtime::OverlayHandle::spawn());
+    }
     Arc::new(brain)
 }
 
@@ -65,7 +74,7 @@ fn next_arg(args: &mut std::vec::IntoIter<String>, flag: &str) -> Result<String>
 
 async fn cmd_doctor(args: Vec<String>) -> Result<()> {
     let json_out = args.iter().any(|a| a == "--json");
-    let brain = build_brain(InputMode::Drive, false, false);
+    let brain = build_brain(InputMode::Drive, false, false, false);
     let report = brain.doctor_report();
     let snap = probe_host_snapshot().await;
     let readiness = evaluate_readiness_for(&report.permissions, &snap, "Starfall");
@@ -132,7 +141,7 @@ async fn cmd_observe(args: Vec<String>) -> Result<()> {
             other => bail!("unknown flag for observe: {other}"),
         }
     }
-    let brain = build_brain(InputMode::Drive, false, false);
+    let brain = build_brain(InputMode::Drive, false, false, false);
     let (tree, packet, text) = brain.observe(app.as_deref(), vision)?;
     if json_out {
         println!(
@@ -185,7 +194,7 @@ async fn cmd_act(args: Vec<String>) -> Result<()> {
     let line = parts.join(" ");
     let cmd = sf_engine::parse_line(&line)
         .with_context(|| format!("invalid action syntax: {line:?}"))?;
-    let brain = build_brain(mode, true, false);
+    let brain = build_brain(mode, true, false, false);
     let status = brain.act(cmd, mode, app, None).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&status)?);
@@ -211,6 +220,8 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
     let mut profile: Option<StepProfile> = Some(StepProfile::Gui);
     let mut enable_shell = false;
     let mut use_skill_cache = true;
+    let mut fast = false;
+    let mut no_overlay = false;
     let mut auto_confirm = false;
     let mut json_out = false;
     let mut task_parts = Vec::new();
@@ -235,6 +246,8 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
             }
             "--profile" => profile = parse_profile(&next_arg(&mut it, "--profile")?)?,
             "--shell" => enable_shell = true,
+            "--fast" => fast = true,
+            "--no-overlay" => no_overlay = true,
             "--no-skill-cache" => use_skill_cache = false,
             "--yes" | "-y" => auto_confirm = true,
             "--json" => json_out = true,
@@ -246,7 +259,16 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
     if task.is_empty() {
         bail!("task text is required\n\n{}", usage());
     }
-    let brain = build_brain(mode, enable_shell, use_skill_cache);
+    let brain = build_brain(mode, enable_shell, use_skill_cache, !no_overlay);
+    if fast && model.is_none() {
+        let chosen = engine.as_deref().unwrap_or("auto");
+        let is_codex = chosen == "codex"
+            || (chosen == "auto"
+                && brain.doctor_report().recommended_engine.as_deref() == Some("codex"));
+        if is_codex {
+            model = Some("gpt-6.2-sol".into());
+        }
+    }
     let broker = ConfirmBroker::new();
     let mut events = brain.subscribe();
     let broker_for_events = broker.clone();
@@ -445,7 +467,12 @@ async fn cmd_mcp(args: Vec<String>) -> Result<()> {
             other => bail!("unknown flag for mcp: {other}"),
         }
     }
-    let state = Arc::new(RuntimeState::new(build_brain(mode, enable_shell, true)));
+    let state = Arc::new(RuntimeState::new(build_brain(
+        mode,
+        enable_shell,
+        true,
+        false,
+    )));
     sf_runtime::mcp::run_stdio(state).await
 }
 
@@ -462,7 +489,12 @@ async fn cmd_serve(args: Vec<String>) -> Result<()> {
             other => bail!("unknown flag for serve: {other}"),
         }
     }
-    let state = Arc::new(RuntimeState::new(build_brain(mode, enable_shell, true)));
+    let state = Arc::new(RuntimeState::new(build_brain(
+        mode,
+        enable_shell,
+        true,
+        false,
+    )));
     sf_runtime::serve(state, bind, None).await
 }
 

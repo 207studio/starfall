@@ -13,6 +13,7 @@ anyhow = "1.0"
 serde_json = "1.0"
 sf-engine = { path = "../sf-engine" }
 sf-os = { path = "../sf-os" }
+sf-overlay = { path = "../sf-overlay" }
 sf-protocol = { path = "../sf-protocol" }
 sf-runtime = { path = "../sf-runtime" }
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "signal", "sync"] }

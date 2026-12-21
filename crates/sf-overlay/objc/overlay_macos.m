@@ -6,6 +6,8 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef struct {
     double x;
@@ -550,7 +552,9 @@ static void sf_ensure_window(void) {
     [g_window setBackgroundColor:[NSColor clearColor]];
     [g_window setIgnoresMouseEvents:YES];
     [g_window setHasShadow:NO];
-    [g_window setSharingType:NSWindowSharingNone];
+    const char *capture_env = getenv("STARFALL_OVERLAY_CAPTURE");
+    BOOL allow_capture = capture_env != NULL && strcmp(capture_env, "1") == 0;
+    [g_window setSharingType:allow_capture ? NSWindowSharingReadOnly : NSWindowSharingNone];
     [g_window setLevel:(NSWindowLevel)(CGWindowLevelForKey(kCGFloatingWindowLevelKey) + 5)];
     [g_window setAnimationBehavior:NSWindowAnimationBehaviorNone];
     [g_window setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |

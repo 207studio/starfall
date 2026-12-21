@@ -1,7 +1,7 @@
 use crate::change_gate::{PixelFormat, Pixels};
 use crate::tile;
 use anyhow::{Context, Result};
-use image::{Rgb, RgbImage};
+use image::RgbImage;
 use sf_protocol::{Point, Rect, UiNode, UiRole, UiTreeSnapshot};
 use std::fmt::Write;
 
@@ -113,9 +113,13 @@ fn glyph(ch: char) -> Option<[u8; 7]> {
     }
 }
 
-fn put_px(img: &mut RgbImage, x: u32, y: u32, rgb: [u8; 3]) {
-    if x < img.width() && y < img.height() {
-        img.put_pixel(x, y, Rgb(rgb));
+fn put_px(buf: &mut [u8], w: usize, h: usize, x: u32, y: u32, rgb: [u8; 3]) {
+    let (xi, yi) = (x as usize, y as usize);
+    if xi < w && yi < h {
+        let off = (yi * w + xi) * 3;
+        buf[off] = rgb[0];
+        buf[off + 1] = rgb[1];
+        buf[off + 2] = rgb[2];
     }
 }
 
@@ -123,15 +127,17 @@ fn draw_box_outline(img: &mut RgbImage, b: EncBox, color: [u8; 3]) {
     if b.x1 <= b.x0 || b.y1 <= b.y0 {
         return;
     }
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let buf = img.as_mut();
     let last_x = b.x1 - 1;
     let last_y = b.y1 - 1;
     for x in b.x0..b.x1 {
-        put_px(img, x, b.y0, color);
-        put_px(img, x, last_y, color);
+        put_px(buf, w, h, x, b.y0, color);
+        put_px(buf, w, h, x, last_y, color);
     }
     for y in b.y0..b.y1 {
-        put_px(img, b.x0, y, color);
-        put_px(img, last_x, y, color);
+        put_px(buf, w, h, b.x0, y, color);
+        put_px(buf, w, h, last_x, y, color);
     }
 }
 
@@ -153,13 +159,15 @@ fn clamp_pill(x: u32, y: u32, pw: u32, ph: u32, out_w: u32, out_h: u32) -> (u32,
 }
 
 fn draw_pill(img: &mut RgbImage, x0: u32, y0: u32, label: &str, border: [u8; 3]) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let buf = img.as_mut();
     let (pw, ph) = pill_size(label);
     let x1 = x0.saturating_add(pw);
     let y1 = y0.saturating_add(ph);
     for y in y0..y1 {
         for x in x0..x1 {
             let is_border = x == x0 || x + 1 == x1 || y == y0 || y + 1 == y1;
-            put_px(img, x, y, if is_border { border } else { BADGE_BG });
+            put_px(buf, w, h, x, y, if is_border { border } else { BADGE_BG });
         }
     }
     let mut cx = x0 + 3;
@@ -169,7 +177,7 @@ fn draw_pill(img: &mut RgbImage, x0: u32, y0: u32, label: &str, border: [u8; 3])
             for (dy, bits) in rows.iter().enumerate() {
                 for dx in 0..GLYPH_W {
                     if (bits >> (GLYPH_W - 1 - dx)) & 1 == 1 {
-                        put_px(img, cx + dx, cy + dy as u32, BADGE_FG);
+                        put_px(buf, w, h, cx + dx, cy + dy as u32, BADGE_FG);
                     }
                 }
             }
@@ -180,6 +188,8 @@ fn draw_pill(img: &mut RgbImage, x0: u32, y0: u32, label: &str, border: [u8; 3])
 
 fn draw_grid_dividers(img: &mut RgbImage) {
     let (w, h) = (img.width(), img.height());
+    let (wu, hu) = (w as usize, h as usize);
+    let buf = img.as_mut();
     for col in 1..GRID_COLS {
         let x = (col as u64 * w as u64 / GRID_COLS as u64) as u32;
         for y in 0..h {
@@ -189,7 +199,7 @@ fn draw_grid_dividers(img: &mut RgbImage) {
                 } else {
                     GRID_DARK
                 };
-                put_px(img, x, y, color);
+                put_px(buf, wu, hu, x, y, color);
             }
         }
     }
@@ -202,7 +212,7 @@ fn draw_grid_dividers(img: &mut RgbImage) {
                 } else {
                     GRID_DARK
                 };
-                put_px(img, x, y, color);
+                put_px(buf, wu, hu, x, y, color);
             }
         }
     }

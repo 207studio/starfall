@@ -19,10 +19,10 @@ pub struct DirtyRegion {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Pixels<'a> {
-    bytes: &'a [u8],
+    pub(crate) bytes: &'a [u8],
     pub width: u32,
     pub height: u32,
-    stride: usize,
+    pub(crate) stride: usize,
     red: usize,
     blue: usize,
 }
@@ -70,6 +70,14 @@ impl<'a> Pixels<'a> {
 
     pub fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
+    }
+
+    pub(crate) fn format(&self) -> PixelFormat {
+        if self.red == 2 {
+            PixelFormat::Bgra
+        } else {
+            PixelFormat::Rgba
+        }
     }
 }
 

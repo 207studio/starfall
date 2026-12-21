@@ -447,7 +447,39 @@ impl HudController for LiveHudController {
     }
 }
 
+#[cfg(unix)]
+fn ensure_desktop_path() {
+    let mut entries: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    let mut extras = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        extras.push(home.join(".local/bin"));
+        extras.push(home.join(".cargo/bin"));
+        extras.push(home.join(".npm-global/bin"));
+    }
+    extras.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+    extras.push(std::path::PathBuf::from("/opt/homebrew/sbin"));
+    extras.push(std::path::PathBuf::from("/usr/local/bin"));
+    let mut changed = false;
+    for dir in extras {
+        if dir.is_dir() && !entries.contains(&dir) {
+            entries.push(dir);
+            changed = true;
+        }
+    }
+    if changed && let Ok(joined) = std::env::join_paths(entries) {
+        unsafe {
+            std::env::set_var("PATH", joined);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_desktop_path() {}
+
 fn main() -> Result<()> {
+    ensure_desktop_path();
     let (controller, config) = LiveHudController::new()?;
     let (window, sender) = create_hud_window(config, controller.clone())?;
     controller.attach_sender(sender);

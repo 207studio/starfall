@@ -215,33 +215,12 @@
     </div>
 
     <div class="bot-stage" id="botStage" title="Move your cursor — click to make Starfall smile">
-      <svg id="byeolSvg" width="210" height="210" viewBox="0 0 100 100" aria-label="Interactive Living Starfall Bot Cursor">
-        <defs>
-          <linearGradient id="gBot" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
-            <stop offset="0%" stop-color="#F9E4A6"/>
-            <stop offset="55%" stop-color="#E9C46A"/>
-            <stop offset="100%" stop-color="#D1A03F"/>
-          </linearGradient>
-        </defs>
+      <svg id="byeolSvg" width="210" height="210" viewBox="0 0 100 100" overflow="visible" aria-label="Interactive Living Starfall Bot Cursor">
         <circle cx="50" cy="50" r="46" fill="none" stroke="#E9C46A" stroke-opacity="0.22" stroke-width="1" stroke-dasharray="4 4"/>
-        <path d="M46 11A5 5 0 0 1 54 11Q63 37 89 46A5 5 0 0 1 89 54Q63 63 54 89A5 5 0 0 1 46 89Q37 63 11 54A5 5 0 0 1 11 46Q37 37 46 11Z"
-              fill="url(#gBot)" stroke="#12213A" stroke-width="3.2" stroke-linejoin="round"/>
-        <path d="M48 18Q54 34 70 42" fill="none" stroke="#FFF8E2" stroke-opacity="0.52" stroke-width="2.4" stroke-linecap="round"/>
-        <g id="eyesNormal">
-          <rect id="eyeL" x="39.4" y="41.2" width="6.2" height="16.5" rx="3.1" fill="#151515"/>
-          <rect id="eyeR" x="54.4" y="41.2" width="6.2" height="16.5" rx="3.1" fill="#151515"/>
-          <circle id="glintL" cx="41.4" cy="45.2" r="1.4" fill="#FFFDF5"/>
-          <circle id="glintR" cx="56.4" cy="45.2" r="1.4" fill="#FFFDF5"/>
-        </g>
-        <g id="eyesSmile" opacity="0" stroke="#151515" stroke-width="3.2" stroke-linecap="round" fill="none">
-          <path d="M38 51 Q42.5 45 47 51"/>
-          <path d="M53 51 Q57.5 45 62 51"/>
-        </g>
-        <ellipse id="blushL" cx="35.5" cy="59.5" rx="3.8" ry="2.1" fill="#FFB9A6" opacity="0.55"/>
-        <ellipse id="blushR" cx="64.5" cy="59.5" rx="3.8" ry="2.1" fill="#FFB9A6" opacity="0.55"/>
+        <g id="byeol3d"></g>
       </svg>
-      <div class="bot-caption">✦ LIVING EYE-TRACKING BOT CURSOR</div>
-      <div class="bot-hint">Move your mouse · Click to trigger Done expression</div>
+      <div class="bot-caption">✦ LIVING 3D BOT CURSOR (OPEN-BOT-AVATAR)</div>
+      <div class="bot-hint">Move your mouse · Click to trigger Happy expression</div>
     </div>
   </header>
 
@@ -384,50 +363,116 @@ document.querySelectorAll('.tab').forEach(btn => {
   });
 });
 
-// Interactive living eye-tracking & natural 4.2s Constellation blink
+// Authentic Constellation open-bot-avatar 3D volumetric byeol + natural 4.2s blink
 const stage = document.getElementById('botStage');
 const svg = document.getElementById('byeolSvg');
-const eyeL = document.getElementById('eyeL'), eyeR = document.getElementById('eyeR');
-const glintL = document.getElementById('glintL'), glintR = document.getElementById('glintR');
-const eyesNormal = document.getElementById('eyesNormal'), eyesSmile = document.getElementById('eyesSmile');
-let targetGx = 0, targetGy = 0, curGx = 0, curGy = 0, smileUntil = 0;
+const group3d = document.getElementById('byeol3d');
+const NS = 'http://www.w3.org/2000/svg';
+const SLICES = 9;
+const sliceEls = Array.from({ length: SLICES }, () => {
+  const p = document.createElementNS(NS, 'path');
+  p.setAttribute('fill', '#E9C46A');
+  group3d.appendChild(p);
+  return p;
+});
+const eyeEls = [0, 1].map(() => {
+  const p = document.createElementNS(NS, 'path');
+  p.setAttribute('fill', '#141622');
+  group3d.appendChild(p);
+  return p;
+});
+const RAW_BYEOL = [
+  [46,11],[50,6.2],[54,11],[63,37],[89,46],[93.8,50],[89,54],[63,63],
+  [54,89],[50,93.8],[46,89],[37,63],[11,54],[6.2,50],[11,46],[37,37]
+];
+let goalGx = 0, goalGy = 0, goalW = 0, curGx = 0, curGy = 0, curW = 0, smileUntil = 0;
 
 window.addEventListener('pointermove', (e) => {
   const r = svg.getBoundingClientRect();
   const dx = e.clientX - (r.left + r.width / 2);
   const dy = e.clientY - (r.top + r.height / 2);
-  const d = Math.hypot(dx, dy) || 1;
-  const pull = Math.min(1, d / 260);
-  targetGx = (dx / d) * 3.8 * pull;
-  targetGy = (dy / d) * 2.8 * pull;
+  const d = Math.hypot(dx, dy);
+  if (d > 2) {
+    goalW = Math.min(1, d / (d + 80));
+    goalGx = (dx / d) * goalW;
+    goalGy = (dy / d) * goalW;
+  }
 });
 stage.addEventListener('click', () => { smileUntil = performance.now() + 1800; });
 
 function tick(now) {
-  curGx += (targetGx - curGx) * 0.16;
-  curGy += (targetGy - curGy) * 0.16;
-  const smiling = now < smileUntil;
-  eyesNormal.setAttribute('opacity', smiling ? '0' : '1');
-  eyesSmile.setAttribute('opacity', smiling ? '1' : '0');
+  curGx += (goalGx - curGx) * 0.16;
+  curGy += (goalGy - curGy) * 0.16;
+  curW += (goalW - curW) * 0.16;
 
-  const cyc = (now / 1000) % 4.2;
-  let blink = 1;
-  if (cyc > 3.92 && cyc < 4.08) blink = Math.max(0.14, Math.abs(Math.cos(((cyc - 3.92) / 0.16) * Math.PI)));
-  const eh = 16.5 * blink;
-  const ey = 49.5 - eh / 2 + curGy;
+  const t = now / 1000;
+  const happy = now < smileUntil;
+  const sway = 1 - 0.7 * curW;
+  let yaw = -0.30 + 0.06 * sway * Math.sin((Math.PI * 2 * t) / 6.1) + curW * (curGx * 0.32 + 0.30);
+  let pitch = 0.20 + 0.035 * sway * Math.sin((Math.PI * 2 * t) / 4.7 + 1) + curW * (-curGy * 0.18 - 0.10);
+  let roll = (1.4 * Math.sin((Math.PI * 2 * t) / 5.3 + 2)) * Math.PI / 180;
+  let lift = -0.45 * (1 - Math.cos((Math.PI * 2 * t) / 3.4));
+  if (happy) {
+    const p = (t % 0.92) / 0.92;
+    lift = -3.0 * (4 * p * (1 - p));
+    roll = (4.2 * Math.sin((Math.PI * 2 * t) / 1.84)) * Math.PI / 180;
+    yaw += 0.10 * Math.sin((Math.PI * 2 * t) / 1.84 + 0.6);
+  }
 
-  eyeL.setAttribute('x', (39.4 + curGx).toFixed(2));
-  eyeL.setAttribute('y', ey.toFixed(2));
-  eyeL.setAttribute('height', eh.toFixed(2));
-  eyeR.setAttribute('x', (54.4 + curGx).toFixed(2));
-  eyeR.setAttribute('y', ey.toFixed(2));
-  eyeR.setAttribute('height', eh.toFixed(2));
-  glintL.setAttribute('cx', (41.4 + curGx).toFixed(2));
-  glintL.setAttribute('cy', (45.2 + curGy).toFixed(2));
-  glintL.setAttribute('opacity', blink > 0.45 ? '1' : '0');
-  glintR.setAttribute('cx', (56.4 + curGx).toFixed(2));
-  glintR.setAttribute('cy', (45.2 + curGy).toFixed(2));
-  glintR.setAttribute('opacity', blink > 0.45 ? '1' : '0');
+  const cY = Math.cos(yaw), sY = Math.sin(yaw), cP = Math.cos(pitch), sP = Math.sin(pitch);
+  const cr = Math.cos(roll), sr = Math.sin(roll);
+  const proj = (x, y, z, sc = 1) => {
+    const dx = (x - 50) * sc, dy = (y - 50) * sc;
+    const sx = 50 + cY * dx + sY * z;
+    const sy = 50 + sY * sP * dx + cP * dy - cY * sP * z;
+    const rx = sx - 50, ry = sy - 50;
+    return [(50 + cr * rx - sr * ry).toFixed(2), (50 + sr * rx + cr * ry + lift).toFixed(2)];
+  };
+
+  for (let i = 0; i < SLICES; i++) {
+    const u = -1 + 2 * (i / (SLICES - 1));
+    const z = u * 9.5;
+    const sc = 1 - 0.08 * (1 - Math.sqrt(Math.max(0, 1 - u * u)));
+    const q = RAW_BYEOL.map(([x, y]) => proj(x, y, z, sc));
+    sliceEls[i].setAttribute(
+      'd',
+      `M${q[0][0]} ${q[0][1]}Q${q[1][0]} ${q[1][1]} ${q[2][0]} ${q[2][1]}Q${q[3][0]} ${q[3][1]} ${q[4][0]} ${q[4][1]}Q${q[5][0]} ${q[5][1]} ${q[6][0]} ${q[6][1]}Q${q[7][0]} ${q[7][1]} ${q[8][0]} ${q[8][1]}Q${q[9][0]} ${q[9][1]} ${q[10][0]} ${q[10][1]}Q${q[11][0]} ${q[11][1]} ${q[12][0]} ${q[12][1]}Q${q[13][0]} ${q[13][1]} ${q[14][0]} ${q[14][1]}Q${q[15][0]} ${q[15][1]} ${q[0][0]} ${q[0][1]}Z`
+    );
+  }
+
+  const cyc = t % 4.2;
+  let blink = 0;
+  if (cyc > 3.92 && cyc < 4.11) blink = Math.sin(((cyc - 3.92) / 0.19) * Math.PI);
+  const gx = curGx * 0.7 * 2.4, gy = curGy * 0.7 * 1.75;
+  const w = 6.38, h = 17.54, eyeZ = 10.1;
+
+  [48.5 + gx, 63.5 + gx].forEach((cx, idx) => {
+    const el = eyeEls[idx];
+    const cy = 50 + gy;
+    if (happy) {
+      const p0 = proj(cx - 0.72 * w, cy + 0.10 * h, eyeZ);
+      const pc = proj(cx, cy - 0.42 * h, eyeZ);
+      const p1 = proj(cx + 0.72 * w, cy + 0.10 * h, eyeZ);
+      el.setAttribute('d', `M${p0[0]} ${p0[1]}Q${pc[0]} ${pc[1]} ${p1[0]} ${p1[1]}`);
+      el.setAttribute('fill', 'none');
+      el.setAttribute('stroke', '#141622');
+      el.setAttribute('stroke-width', (0.60 * w).toFixed(2));
+      el.setAttribute('stroke-linecap', 'round');
+    } else {
+      const open = Math.max(w * 0.38, h * (1 - blink));
+      const shift = (h - open) * 0.18;
+      const hw = w / 2, hh = open / 2, st = Math.max(0, hh - hw);
+      const segs = [];
+      for (let k = 0; k < 20; k++) {
+        const a = (k / 20) * Math.PI * 2, sa = Math.sin(a);
+        const pt = proj(cx + Math.cos(a) * hw, cy + shift + sa * hw + (sa >= 0 ? st : -st), eyeZ);
+        segs.push(`${k === 0 ? 'M' : 'L'}${pt[0]} ${pt[1]}`);
+      }
+      el.setAttribute('d', segs.join('') + 'Z');
+      el.setAttribute('fill', '#141622');
+      el.removeAttribute('stroke');
+    }
+  });
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);

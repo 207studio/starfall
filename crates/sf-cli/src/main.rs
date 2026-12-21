@@ -7,7 +7,7 @@ use sf_runtime::{
 };
 use std::{
     env,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     net::SocketAddr,
     sync::Arc,
 };
@@ -216,6 +216,10 @@ async fn cmd_act(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn user_finished(read: io::Result<usize>, line: &str) -> bool {
+    matches!(read, Ok(n) if n > 0) && !line.trim().eq_ignore_ascii_case("q")
+}
+
 async fn cmd_run(args: Vec<String>) -> Result<()> {
     let mut mode = InputMode::Drive;
     let mut engine = None;
@@ -291,6 +295,7 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
     let broker = ConfirmBroker::new();
     let mut events = brain.subscribe();
     let broker_for_events = broker.clone();
+    let brain_for_events = brain.clone();
     let quiet = json_out;
     let event_task = tokio::spawn(async move {
         while let Ok(ev) = events.recv().await {
@@ -323,6 +328,28 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
                     ..
                 } if !quiet => {
                     eprintln!("[budget] extended {previous_limit} -> {new_limit}");
+                }
+                SessionEvent::HumanInputRequired {
+                    request_id, prompt, ..
+                } => {
+                    let inputs = brain_for_events.human_inputs().clone();
+                    std::thread::spawn(move || {
+                        eprintln!("[도움 필요] {prompt}");
+                        let stdin = io::stdin();
+                        let completed = if stdin.is_terminal() {
+                            eprint!("직접 마친 뒤 Enter를 눌러 주세요 (그만두려면 q): ");
+                            let _ = io::stderr().flush();
+                            let mut line = String::new();
+                            let read = stdin.read_line(&mut line);
+                            user_finished(read, &line)
+                        } else {
+                            eprintln!(
+                                "대화형 터미널이 아니라서 답을 받을 수 없어 작업을 멈춰요."
+                            );
+                            false
+                        };
+                        inputs.resolve(&request_id, completed);
+                    });
                 }
                 SessionEvent::ConfirmationRequired {
                     confirmation_id,
@@ -640,5 +667,20 @@ async fn main() -> Result<()> {
         "mcp" => cmd_mcp(args).await,
         "serve" => cmd_serve(args).await,
         other => bail!("unknown subcommand: {other}\n\n{}", usage()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_enter_resumes_while_q_eof_and_read_errors_decline() {
+        assert!(user_finished(Ok(1), "\n"));
+        assert!(user_finished(Ok(5), "done\n"));
+        assert!(!user_finished(Ok(2), "q\n"));
+        assert!(!user_finished(Ok(2), "Q\n"));
+        assert!(!user_finished(Ok(0), ""));
+        assert!(!user_finished(Err(io::ErrorKind::BrokenPipe.into()), ""));
     }
 }

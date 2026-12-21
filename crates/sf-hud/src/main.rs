@@ -164,7 +164,7 @@ impl LiveHudController {
             display_bounds: display_rect,
             initial_memos,
             initial_messages: vec![HudChatMessage::assistant(
-                "✦ Starfall 준비 완료 — GUI·CLI·메모·주석까지 한 번에 시켜보세요.",
+                "Starfall 준비 완료 — GUI·CLI·메모·주석까지 한 번에 시켜보세요.",
             )],
             ..HudLaunchConfig::default()
         };

@@ -853,8 +853,22 @@ export component HudWindow inherits Window {
                                 spacing: 8px;
                                 alignment: start;
 
+                                VerticalLayout {
+                                    alignment: center;
+                                    Path {
+                                        width: 18px;
+                                        height: 18px;
+                                        viewbox-x: 8;
+                                        viewbox-y: 8;
+                                        viewbox-width: 84;
+                                        viewbox-height: 84;
+                                        fill: SfTheme.gold;
+                                        commands: "M46 11A5 5 0 0 1 54 11Q63 37 89 46A5 5 0 0 1 89 54Q63 63 54 89A5 5 0 0 1 46 89Q37 63 11 54A5 5 0 0 1 11 46Q37 37 46 11Z";
+                                    }
+                                }
+
                                 Text {
-                                    text: "✦ STARFALL";
+                                    text: "STARFALL";
                                     color: SfTheme.gold;
                                     font-size: 13.5px;
                                     font-weight: 800;
@@ -862,20 +876,23 @@ export component HudWindow inherits Window {
                                     vertical-alignment: center;
                                 }
 
-                                SfPill {
-                                    label: root.phase-label;
-                                    fill: root.phase-tone == 1 ? SfTheme.tint
-                                        : root.phase-tone == 2 ? SfTheme.ok-tint
-                                        : root.phase-tone == 3 ? SfTheme.danger-tint
-                                        : SfTheme.field;
-                                    ink: root.phase-tone == 1 ? SfTheme.gold
-                                        : root.phase-tone == 2 ? SfTheme.ok
-                                        : root.phase-tone == 3 ? SfTheme.danger
-                                        : SfTheme.muted;
-                                    stroke: root.phase-tone == 1 ? SfTheme.gold
-                                        : root.phase-tone == 2 ? SfTheme.ok
-                                        : root.phase-tone == 3 ? SfTheme.danger
-                                        : SfTheme.line;
+                                VerticalLayout {
+                                    alignment: center;
+                                    SfPill {
+                                        label: root.phase-label;
+                                        fill: root.phase-tone == 1 ? SfTheme.tint
+                                            : root.phase-tone == 2 ? SfTheme.ok-tint
+                                            : root.phase-tone == 3 ? SfTheme.danger-tint
+                                            : SfTheme.field;
+                                        ink: root.phase-tone == 1 ? SfTheme.gold
+                                            : root.phase-tone == 2 ? SfTheme.ok
+                                            : root.phase-tone == 3 ? SfTheme.danger
+                                            : SfTheme.muted;
+                                        stroke: root.phase-tone == 1 ? SfTheme.gold
+                                            : root.phase-tone == 2 ? SfTheme.ok
+                                            : root.phase-tone == 3 ? SfTheme.danger
+                                            : SfTheme.line;
+                                    }
                                 }
                             }
 
@@ -883,24 +900,30 @@ export component HudWindow inherits Window {
                                 spacing: 6px;
                                 alignment: end;
 
-                                if root.is-running : SfButton {
-                                    height: 26px;
-                                    pad-x: 10px;
-                                    font-size: 11px;
-                                    danger: true;
-                                    label: "Esc×2 중지";
-                                    clicked => {
-                                        root.stop-requested();
+                                if root.is-running : VerticalLayout {
+                                    alignment: center;
+                                    SfButton {
+                                        height: 26px;
+                                        pad-x: 10px;
+                                        font-size: 11px;
+                                        danger: true;
+                                        label: "Esc×2 중지";
+                                        clicked => {
+                                            root.stop-requested();
+                                        }
                                     }
                                 }
 
-                                RoundIconButton {
-                                    width: 28px;
-                                    height: 28px;
-                                    glyph: root.dark-theme ? "☀" : "☾";
-                                    label: "테마 전환";
-                                    clicked => {
-                                        root.toggle-theme();
+                                VerticalLayout {
+                                    alignment: center;
+                                    SfButton {
+                                        height: 26px;
+                                        pad-x: 10px;
+                                        font-size: 11px;
+                                        label: root.dark-theme ? "라이트" : "다크";
+                                        clicked => {
+                                            root.toggle-theme();
+                                        }
                                     }
                                 }
                             }

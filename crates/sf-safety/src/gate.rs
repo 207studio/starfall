@@ -79,6 +79,8 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
     let outputs: [Option<&str>; 2] = match cmd {
         Type { text }
         | TypeRef { text, .. }
+        | Paste { text }
+        | PasteRef { text, .. }
         | Say { text }
         | Note { text }
         | OpenApp { app: text }
@@ -88,7 +90,9 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
         | Fail { reason: text }
         | Done { summary: text } => [Some(text.as_str()), None],
         ClickTarget { target, .. } | FocusTarget { target } => [Some(target.as_str()), None],
-        TypeTarget { target, text } => [Some(target.as_str()), Some(text.as_str())],
+        TypeTarget { target, text } | PasteTarget { target, text } => {
+            [Some(target.as_str()), Some(text.as_str())]
+        }
         _ => [None, None],
     };
     for text in outputs.into_iter().flatten() {
@@ -108,7 +112,7 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
         Inspect { rect } if nodes.iter().any(|n| n.secure && overlaps(*rect, n.bounds)) => {
             return SECURE;
         }
-        Type { text } | TypeRef { text, .. } => {
+        Type { text } | TypeRef { text, .. } | Paste { text } | PasteRef { text, .. } => {
             if destructive(text) {
                 return (Deny, "shell.destructive", 1.0, "Destructive shell command");
             }
@@ -146,7 +150,7 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
                 return RISKY;
             }
         }
-        TypeTarget { target, text } => {
+        TypeTarget { target, text } | PasteTarget { target, text } => {
             if target.trim().is_empty() {
                 return (Deny, "target.empty", 1.0, "Target label is required");
             }
@@ -208,6 +212,11 @@ const DEFAULT: Rule = (
     "No restricted action matched",
 );
 
+fn locks_the_session(keys: &[String], macos: bool) -> bool {
+    let has = |name: &str| keys.iter().any(|k| k.trim().eq_ignore_ascii_case(name));
+    !macos && has("l") && ["meta", "super", "win", "windows"].into_iter().any(has)
+}
+
 fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
     let has = |name: &str| keys.iter().any(|k| k.trim().eq_ignore_ascii_case(name));
     let command = has("cmd") || has("command") || has("meta");
@@ -226,6 +235,14 @@ fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
             "clipboard.paste",
             0.8,
             "Confirm clipboard paste",
+        );
+    }
+    if locks_the_session(keys, cfg!(target_os = "macos")) {
+        return (
+            SafetyAction::Confirm,
+            "keyboard.lock",
+            0.9,
+            "Confirm locking the screen",
         );
     }
     if (command && (has("q") || delete)) || (alt && has("f4")) || (control && alt && delete) {
@@ -513,6 +530,72 @@ mod tests {
                 .action,
             Allow
         );
+    }
+
+    #[test]
+    fn the_windows_key_with_l_locks_the_session_only_off_macos() {
+        let keys = |chord: &str| chord.split('+').map(str::to_owned).collect::<Vec<_>>();
+        assert!(locks_the_session(&keys("meta+l"), false));
+        assert!(locks_the_session(&keys("Super+L"), false));
+        assert!(!locks_the_session(&keys("meta+l"), true));
+        assert!(!locks_the_session(&keys("ctrl+l"), false));
+    }
+
+    #[test]
+    fn paste_is_judged_exactly_like_typing() {
+        let mut secure = tree("PIN", true);
+        secure.nodes[0].value = Some("9876".into());
+        let plain = tree("Notes", false);
+        let texts = ["hello", "9876", "sudo x", "[REDACTED]", "see @e1"];
+        let targets = ["Search", "Delete Account", "   ", "@e1"];
+        for snapshot in [None, Some(&secure), Some(&plain)] {
+            for text in texts {
+                let mut pairs = vec![
+                    (Type { text: text.into() }, Paste { text: text.into() }),
+                    (
+                        TypeRef { target_ref: "@e1".into(), text: text.into() },
+                        PasteRef { target_ref: "@e1".into(), text: text.into() },
+                    ),
+                ];
+                for target in targets {
+                    pairs.push((
+                        TypeTarget { target: target.into(), text: text.into() },
+                        PasteTarget { target: target.into(), text: text.into() },
+                    ));
+                }
+                for (typed, pasted) in pairs {
+                    let typed_verdict = SafetyGate.assess(&typed, snapshot);
+                    let pasted_verdict = SafetyGate.assess(&pasted, snapshot);
+                    assert_eq!(
+                        (typed_verdict.action, typed_verdict.rule_id),
+                        (pasted_verdict.action, pasted_verdict.rule_id),
+                        "{pasted:?}"
+                    );
+                    if let Some(snapshot) = snapshot {
+                        assert_eq!(
+                            SafetyGate
+                                .assess_with_secure_intent(&typed, snapshot, "@e1")
+                                .action,
+                            SafetyGate
+                                .assess_with_secure_intent(&pasted, snapshot, "@e1")
+                                .action,
+                            "{pasted:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let into_secure = PasteRef { target_ref: "@e1".into(), text: "1234".into() };
+        assert_eq!(SafetyGate.assess(&into_secure, Some(&secure)).action, Deny);
+        let echoed = Paste { text: "9876".into() };
+        assert_eq!(SafetyGate.assess(&echoed, Some(&secure)).action, Deny);
+    }
+
+    #[test]
+    fn asking_the_user_about_a_secure_field_is_allowed() {
+        let snapshot = tree("Password", true);
+        let ask = AskUser { prompt: "@e1 칸에 비밀번호를 입력해 주세요".into() };
+        assert_eq!(SafetyGate.assess(&ask, Some(&snapshot)).action, Allow);
     }
 
     #[test]

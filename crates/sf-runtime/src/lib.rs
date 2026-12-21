@@ -4,7 +4,9 @@ pub mod bench;
 pub mod brain;
 pub mod constellation;
 pub mod decider;
+pub mod dispatch_shield;
 pub mod display_lock;
+pub mod human_input;
 pub mod mcp;
 pub mod memo;
 pub mod profile;
@@ -29,7 +31,9 @@ pub use constellation::{
     MemoryReceiptSink, Principal, ReceiptSink,
 };
 pub use decider::{DoneCheck, LocalDecider};
+pub use dispatch_shield::{DispatchShield, RaisedShield};
 pub use display_lock::{DisplayLockGuard, DisplayLockTable};
+pub use human_input::{HumanInputBroker, PendingHumanInput};
 pub use memo::{MemoEntry, MemoKind, MemoStore};
 pub use profile::{
     BrowserAction, BrowserExecutor, LocalShellExecutor, MockBrowserExecutor, MockShellExecutor,

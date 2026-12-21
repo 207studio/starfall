@@ -238,6 +238,7 @@ pub fn format_step(cmd: &ActionCommand) -> String {
         ActionCommand::OpenUrl { url } => format!("open_url {url:?}"),
         ActionCommand::ClickTarget { target, .. } => format!("click {target:?}"),
         ActionCommand::TypeTarget { target, .. } => format!("type_at {target:?}"),
+        ActionCommand::PasteTarget { target, .. } => format!("paste_at {target:?}"),
         ActionCommand::FocusTarget { target } => format!("focus {target:?}"),
         _ => match cmd.target_ref() {
             Some(target) => format!("{} {target}", cmd.verb()),
@@ -275,6 +276,13 @@ pub fn format_step_detail(cmd: &ActionCommand) -> String {
         ActionCommand::Drag { x1, y1, x2, y2 } => format!("drag {x1} {y1} {x2} {y2}"),
         ActionCommand::Scroll { x, y, dx, dy } => format!("scroll {x} {y} {dx} {dy}"),
         ActionCommand::Type { text } => format!("type ({} chars)", text.chars().count()),
+        ActionCommand::Paste { text } => format!("paste ({} chars)", text.chars().count()),
+        ActionCommand::PasteRef { target_ref, text } => {
+            format!("paste {target_ref} ({} chars)", text.chars().count())
+        }
+        ActionCommand::PasteTarget { target, text } => {
+            format!("paste_at {target:?} ({} chars)", text.chars().count())
+        }
         ActionCommand::Press { keys } => format!("press {}", keys.join("+")),
         ActionCommand::Hold { key } => format!("hold {key}"),
         ActionCommand::Release { key } => format!("release {key}"),
@@ -284,6 +292,7 @@ pub fn format_step_detail(cmd: &ActionCommand) -> String {
         ActionCommand::Inspect { rect } => {
             format!("inspect {} {} {} {}", rect.x, rect.y, rect.w, rect.h)
         }
+        ActionCommand::AskUser { .. } => "ask_user".into(),
         ActionCommand::Screenshot => "screenshot".into(),
         ActionCommand::Say { .. } => "say".into(),
         ActionCommand::Note { .. } => "note".into(),
@@ -328,6 +337,18 @@ pub fn command_signature(cmd: &ActionCommand) -> String {
         ActionCommand::Scroll { x, y, dx, dy } => format!("scroll:{x},{y}:{dx},{dy}"),
         ActionCommand::Type { text } => {
             format!("type:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
+        }
+        ActionCommand::Paste { text } => {
+            format!("paste:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
+        }
+        ActionCommand::PasteRef { target_ref, text } => {
+            format!("paste_ref:{target_ref}:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
+        }
+        ActionCommand::PasteTarget { target, text } => {
+            format!("paste_target:{target}:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
+        }
+        ActionCommand::AskUser { prompt } => {
+            format!("ask_user:{:016x}:{}", fnv1a64(prompt.as_bytes()), prompt.len())
         }
         ActionCommand::Press { keys } => format!("press:{}", keys.join("+")),
         ActionCommand::Hold { key } => format!("hold:{key}"),

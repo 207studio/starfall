@@ -2,7 +2,8 @@ use crate::{
     ABSOLUTE_MAX_TURNS, AdaptiveBudget, AuditPhase, AuditReceipt, BrowserExecutor, BudgetDecision,
     CompletionGate, DEFAULT_EXTENSION_STEP, DEFAULT_HARD_MAX_TURNS, DEFAULT_MAX_CONTEXT_TOKENS,
     DEFAULT_STAGNATION_LIMIT, DEFAULT_TRANSIENT_RETRIES, DisplayLockTable, EvidenceBundle,
-    MemoKind, MemoStore, PartialReplanTracker, Principal, ProfileStep, ReceiptSink, ShellExecutor,
+    BrowserAction, DispatchShield, HumanInputBroker, MemoKind, MemoStore, PartialReplanTracker,
+    PendingHumanInput, Principal, ProfileStep, RaisedShield, ReceiptSink, ShellExecutor,
     SkillCache, StepReceipt,
     adaptive::{
         COMPACT_KEEP_STEPS, command_signature, compact_steps, format_step, format_step_detail,
@@ -68,6 +69,8 @@ const INLINE_OPEN_SETTLE_STEP_MS: u64 = 50;
 const ADAPTIVE_WAIT_FLOOR_MS: u64 = 150;
 const ADAPTIVE_WAIT_POLL_MS: u64 = 60;
 const ADAPTIVE_WAIT_MAX_MS: u64 = 3_000;
+const TOOLLESS_REMINDER: &str = "\nReminder: no tools are available to you here. Do not call any; only action lines count. Reply now with action lines only.";
+const TURN_LIMIT_FAILURE: &str = "플래너가 도구만 쓰다가 턴 한도를 넘겨서 실행할 동작을 받지 못했어요. 다시 안내하고 새 세션으로도 시도했지만 같았어요. 잠시 뒤 다시 시도하거나 다른 모델을 골라 주세요.";
 
 #[derive(Clone, Debug)]
 pub struct BrainConfig {
@@ -492,6 +495,8 @@ pub struct StarfallBrain {
     skills: SkillCache,
     memo: MemoStore,
     overlay: OverlayHandle,
+    human_inputs: HumanInputBroker,
+    dispatch_shield: Option<Arc<dyn DispatchShield>>,
 }
 
 struct TrackedSession {
@@ -592,6 +597,8 @@ struct Recovery {
     steered: bool,
     repaired: bool,
     respawned: bool,
+    turn_limit_strikes: u8,
+    replay_guard: bool,
     transient_retries: u32,
     max_transient_retries: u32,
     retry_limit_hit: bool,
@@ -607,6 +614,8 @@ impl Recovery {
             steered: false,
             repaired: false,
             respawned: false,
+            turn_limit_strikes: 0,
+            replay_guard: false,
             transient_retries: 0,
             max_transient_retries,
             retry_limit_hit: false,
@@ -664,6 +673,15 @@ impl Recovery {
         prompt
     }
 
+    fn append_confirmed(&self, prompt: &mut String) {
+        if !self.confirmed.is_empty()
+            && !prompt.contains("\nDo not repeat already executed actions.")
+        {
+            prompt.push_str("\nDo not repeat already executed actions. Confirmed: ");
+            prompt.push_str(&self.confirmed.join("; "));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn respawn_session(
         &self,
@@ -691,12 +709,8 @@ impl Recovery {
         }
         *tree = fresh;
         *image = None;
-        if !dry_run
-            && !self.confirmed.is_empty()
-            && !prompt.contains("\nDo not repeat already executed actions.")
-        {
-            prompt.push_str("\nDo not repeat already executed actions. Confirmed: ");
-            prompt.push_str(&self.confirmed.join("; "));
+        if !dry_run {
+            self.append_confirmed(prompt);
         }
         *session = EngineSession::new(manifest, req.model.as_deref())?;
         Ok(())
@@ -714,12 +728,42 @@ impl Recovery {
         image: &mut Option<EngineImage<'_>>,
         prompt: &mut String,
         dry_run: bool,
+        notes: &[String],
         error: anyhow::Error,
     ) -> Result<()> {
         if brain.is_interrupted() {
             return Err(error);
         }
         match error.downcast_ref::<EngineError>().map(|e| e.kind) {
+            Some(EngineErrorKind::TurnLimit) if self.turn_limit_strikes == 0 => {
+                self.turn_limit_strikes = 1;
+                self.replay_guard = true;
+                self.append_confirmed(prompt);
+                prompt.push_str(TOOLLESS_REMINDER);
+                Ok(())
+            }
+            Some(EngineErrorKind::TurnLimit) if self.turn_limit_strikes == 1 => {
+                self.turn_limit_strikes = 2;
+                if !notes.is_empty() {
+                    prompt.push_str("\nNotes: ");
+                    prompt.push_str(&notes.join(" | "));
+                }
+                self.respawn_session(
+                    brain,
+                    session,
+                    manifest,
+                    req,
+                    active_target,
+                    tree,
+                    image,
+                    prompt,
+                    dry_run,
+                )
+            }
+            Some(EngineErrorKind::TurnLimit) => {
+                self.retry_limit_hit = true;
+                Err(EngineError::new(EngineErrorKind::TurnLimit, TURN_LIMIT_FAILURE, false).into())
+            }
             Some(EngineErrorKind::MalformedOutput) if !self.repaired => {
                 self.repaired = true;
                 prompt.push_str(
@@ -898,6 +942,7 @@ fn action_target_rect(cmd: &ActionCommand, tree: &UiTreeSnapshot) -> Option<Rect
     match cmd {
         ActionCommand::ClickRef { target_ref, .. }
         | ActionCommand::TypeRef { target_ref, .. }
+        | ActionCommand::PasteRef { target_ref, .. }
         | ActionCommand::FocusRef { target_ref } => tree
             .nodes
             .iter()
@@ -977,6 +1022,10 @@ fn rebind_command_ref(cmd: &ActionCommand, new_ref: String) -> ActionCommand {
             count: *count,
         },
         ActionCommand::TypeRef { text, .. } => ActionCommand::TypeRef {
+            target_ref: new_ref,
+            text: text.clone(),
+        },
+        ActionCommand::PasteRef { text, .. } => ActionCommand::PasteRef {
             target_ref: new_ref,
             text: text.clone(),
         },
@@ -1094,6 +1143,68 @@ pub(crate) fn rebind_confirmed_target(
     Ok(cmd.clone())
 }
 
+fn takes_text_target(cmd: &ActionCommand) -> bool {
+    matches!(
+        cmd,
+        ActionCommand::TypeTarget { .. } | ActionCommand::PasteTarget { .. }
+    )
+}
+
+fn bind_target(cmd: &ActionCommand, target_ref: &str) -> ActionCommand {
+    let target_ref = target_ref.to_owned();
+    match cmd {
+        ActionCommand::ClickTarget { button, count, .. } => ActionCommand::ClickRef {
+            target_ref,
+            button: *button,
+            count: *count,
+        },
+        ActionCommand::TypeTarget { text, .. } => ActionCommand::TypeRef {
+            target_ref,
+            text: text.clone(),
+        },
+        ActionCommand::PasteTarget { text, .. } => ActionCommand::PasteRef {
+            target_ref,
+            text: text.clone(),
+        },
+        ActionCommand::FocusTarget { .. } => ActionCommand::FocusRef { target_ref },
+        _ => cmd.clone(),
+    }
+}
+
+fn is_input(cmd: &ActionCommand) -> bool {
+    cmd.is_mutating()
+        || matches!(
+            cmd,
+            ActionCommand::Move { .. }
+                | ActionCommand::Release { .. }
+                | ActionCommand::ReleaseMouse
+        )
+}
+
+fn action_points(
+    cmd: &ActionCommand,
+    tree: Option<&UiTreeSnapshot>,
+    pointer: Option<Point>,
+) -> Vec<Point> {
+    match *cmd {
+        ActionCommand::Click { x, y, .. }
+        | ActionCommand::DoubleClick { x, y }
+        | ActionCommand::Move { x, y }
+        | ActionCommand::Scroll { x, y, .. } => vec![Point { x, y }],
+        ActionCommand::Drag { x1, y1, x2, y2 } => {
+            vec![Point { x: x1, y: y1 }, Point { x: x2, y: y2 }]
+        }
+        ActionCommand::HoldMouse { .. } | ActionCommand::ReleaseMouse => {
+            pointer.into_iter().collect()
+        }
+        _ => tree
+            .and_then(|tree| action_target_rect(cmd, tree))
+            .map(Rect::center)
+            .into_iter()
+            .collect(),
+    }
+}
+
 fn portable_target_label(
     target_ref: &str,
     tree: &UiTreeSnapshot,
@@ -1159,6 +1270,14 @@ fn portable_skill_command(
                 };
             }
         }
+        ActionCommand::PasteRef { target_ref, text } => {
+            if let Some(target) = portable_target_label(target_ref, tree, true) {
+                return ActionCommand::PasteTarget {
+                    target,
+                    text: text.clone(),
+                };
+            }
+        }
         ActionCommand::FocusRef { target_ref } => {
             if let Some(target) = portable_target_label(target_ref, tree, false) {
                 return ActionCommand::FocusTarget { target };
@@ -1173,6 +1292,15 @@ enum StepDisposition {
     Continue,
     BreakTurn,
     ReturnOk,
+    AskUser { seq: u64, prompt: String },
+}
+
+struct PendingHandoff<'a>(&'a HumanInputBroker);
+
+impl Drop for PendingHandoff<'_> {
+    fn drop(&mut self) {
+        self.0.cancel_all();
+    }
 }
 
 fn timestamp_ms() -> i64 {
@@ -1314,6 +1442,8 @@ impl StarfallBrain {
             skills: SkillCache::new(),
             memo: MemoStore::new(),
             overlay: OverlayHandle::noop(),
+            human_inputs: HumanInputBroker::new(),
+            dispatch_shield: None,
         }
     }
 
@@ -1329,6 +1459,15 @@ impl StarfallBrain {
     pub fn with_overlay(mut self, overlay: OverlayHandle) -> Self {
         self.overlay = overlay;
         self
+    }
+
+    pub fn with_dispatch_shield(mut self, shield: Arc<dyn DispatchShield>) -> Self {
+        self.dispatch_shield = Some(shield);
+        self
+    }
+
+    pub fn human_inputs(&self) -> &HumanInputBroker {
+        &self.human_inputs
     }
 
     pub fn overlay(&self) -> &OverlayHandle {
@@ -1792,6 +1931,7 @@ impl StarfallBrain {
         if let Some(broker) = self.confirmations.lock().unwrap().as_ref() {
             broker.cancel_all();
         }
+        self.human_inputs.cancel_all();
         self.wake.notify_one();
         let _lock = self.dispatch.lock().unwrap();
         let released = self.backend.release_all();
@@ -1806,6 +1946,7 @@ impl StarfallBrain {
         if let Some(broker) = self.confirmations.lock().unwrap().as_ref() {
             broker.cancel_all();
         }
+        self.human_inputs.cancel_all();
         self.wake.notify_one();
         let _lock = self.dispatch.lock().unwrap();
         self.backend.release_all()
@@ -2367,23 +2508,39 @@ impl StarfallBrain {
             .with_prefix(run.confirmed_steps.clone());
         let mut start_hash = None;
         let mut dirty_seen = false;
+        let pointer = Mutex::new(None::<Point>);
         let dispatch_action = |cmd: &ActionCommand,
                                context: Option<(u32, u32, &UiTreeSnapshot)>,
-                               target: Option<&str>| {
+                               target: Option<&str>,
+                               focused_at: Option<Point>| {
             if let Some(log) = &audit {
                 log.intent(
                     cmd.verb(),
                     context.map(|(turn, attempt, tree)| (turn, attempt, tree.hash.as_str())),
                 );
             }
+            let tree = context.map(|(_, _, tree)| tree);
+            let shield = self
+                .dispatch_shield
+                .as_deref()
+                .filter(|_| req.mode == InputMode::Drive && is_input(cmd))
+                .map(|shield| {
+                    let mut points = action_points(cmd, tree, *pointer.lock().unwrap());
+                    points.extend(focused_at);
+                    RaisedShield::over(shield, &points)
+                });
             let outcome = self
                 .backend
-                .execute(cmd, req.mode, context.map(|(_, _, tree)| tree), target)
+                .execute(cmd, req.mode, tree, target)
                 .unwrap_or_else(|e| ExecOutcome {
                     via: "backend".into(),
                     error: Some(e.to_string()),
                     ..Default::default()
                 });
+            drop(shield);
+            if let Some(point) = outcome.cursor {
+                *pointer.lock().unwrap() = Some(point);
+            }
             if let Some(log) = &audit {
                 log.result(&outcome);
             }
@@ -2392,7 +2549,7 @@ impl StarfallBrain {
         let mut held = HeldState::default();
         let release_target = req.target_app.clone();
         let mut guard = HeldGuard::new(&mut held, |cmd| {
-            dispatch_action(&cmd, None, release_target.as_deref());
+            dispatch_action(&cmd, None, release_target.as_deref(), None);
         });
         let mut last = Instant::now();
         let mut force_vision = false;
@@ -2403,6 +2560,7 @@ impl StarfallBrain {
         let mut executed_trace: Vec<ActionCommand> = Vec::new();
         let mut entry_app_name = String::new();
         let mut last_app_name = String::new();
+        let mut handed_off = false;
 
         if allow_desktop_fallback
             && req.mode != InputMode::DryRun
@@ -2483,30 +2641,13 @@ impl StarfallBrain {
                             replay_ok = false;
                             break;
                         };
-                        let prefer_text = matches!(step, ActionCommand::TypeTarget { .. });
                         let TargetResolution::Matched { node, .. } =
-                            resolve_ax_target(label, tree_ref, prefer_text)
+                            resolve_ax_target(label, tree_ref, takes_text_target(step))
                         else {
                             replay_ok = false;
                             break;
                         };
-                        let mapped = match step {
-                            ActionCommand::ClickTarget { button, count, .. } => {
-                                ActionCommand::ClickRef {
-                                    target_ref: node.ref_id,
-                                    button: *button,
-                                    count: *count,
-                                }
-                            }
-                            ActionCommand::TypeTarget { text, .. } => ActionCommand::TypeRef {
-                                target_ref: node.ref_id,
-                                text: text.clone(),
-                            },
-                            ActionCommand::FocusTarget { .. } => ActionCommand::FocusRef {
-                                target_ref: node.ref_id,
-                            },
-                            _ => step.clone(),
-                        };
+                        let mapped = bind_target(step, &node.ref_id);
                         if self.gate.assess(&mapped, Some(tree_ref)).action != SafetyAction::Allow {
                             replay_ok = false;
                             break;
@@ -2519,7 +2660,7 @@ impl StarfallBrain {
                         Some(run.owner.clone()),
                         SessionEvent::CommandPlanned {
                             seq,
-                            command: step.clone(),
+                            command: step.redacted(),
                         },
                     );
                     self.emit_for(
@@ -2557,6 +2698,7 @@ impl StarfallBrain {
                             send,
                             cached_tree.as_ref().map(|t| (0, 1, t)),
                             active_target.as_deref(),
+                            None,
                         )
                     };
                     let dispatch_us = micros(dispatch);
@@ -2815,6 +2957,7 @@ impl StarfallBrain {
             let mut attempt: u32 = 1;
             let mut prompt_override: Option<String> = None;
             let mut image_override: Option<Option<EngineImage<'_>>> = None;
+            let mut handoff = None;
 
             loop {
                 let infer = Instant::now();
@@ -2921,7 +3064,10 @@ impl StarfallBrain {
                         if !run.guidance.is_empty() {
                             return Ok(StepDisposition::BreakTurn);
                         }
-                        if (recovery.steered || recovery.respawned || recovery.repaired)
+                        if (recovery.steered
+                            || recovery.respawned
+                            || recovery.repaired
+                            || recovery.replay_guard)
                             && recovery.seen_mutation(&cmd)
                         {
                             continue;
@@ -3089,7 +3235,7 @@ impl StarfallBrain {
                                 Some(run.owner.clone()),
                                 SessionEvent::CommandPlanned {
                                     seq,
-                                    command: cmd.clone(),
+                                    command: cmd.redacted(),
                                 },
                             );
                         }
@@ -3121,6 +3267,15 @@ impl StarfallBrain {
                             bail!("{}", verdict.reason);
                         }
 
+                        if let ActionCommand::AskUser { prompt } = &cmd
+                            && req.mode != InputMode::DryRun
+                        {
+                            return Ok(StepDisposition::AskUser {
+                                seq,
+                                prompt: prompt.clone(),
+                            });
+                        }
+
                         let mut resolved_cmd = cmd.clone();
                         let mut pre_click_point: Option<Point> = None;
                         let mut resolve_failure: Option<ExecOutcome> = None;
@@ -3130,27 +3285,7 @@ impl StarfallBrain {
                                     som_marks.iter().find(|m| m.mark_id == target_label)
                                 {
                                     if let Some(ax_ref) = &mark.ref_id {
-                                        resolved_cmd = match &cmd {
-                                            ActionCommand::ClickTarget { button, count, .. } => {
-                                                ActionCommand::ClickRef {
-                                                    target_ref: ax_ref.clone(),
-                                                    button: *button,
-                                                    count: *count,
-                                                }
-                                            }
-                                            ActionCommand::TypeTarget { text, .. } => {
-                                                ActionCommand::TypeRef {
-                                                    target_ref: ax_ref.clone(),
-                                                    text: text.clone(),
-                                                }
-                                            }
-                                            ActionCommand::FocusTarget { .. } => {
-                                                ActionCommand::FocusRef {
-                                                    target_ref: ax_ref.clone(),
-                                                }
-                                            }
-                                            _ => cmd.clone(),
-                                        };
+                                        resolved_cmd = bind_target(&cmd, ax_ref);
                                     } else {
                                         let secure_under_mark = req.mode != InputMode::DryRun
                                             && self
@@ -3184,6 +3319,10 @@ impl StarfallBrain {
                                             ActionCommand::TypeTarget { text, .. } => {
                                                 pre_click_point = Some(mark.center);
                                                 ActionCommand::Type { text: text.clone() }
+                                            }
+                                            ActionCommand::PasteTarget { text, .. } => {
+                                                pre_click_point = Some(mark.center);
+                                                ActionCommand::Paste { text: text.clone() }
                                             }
                                             _ => cmd.clone(),
                                         };
@@ -3258,30 +3397,9 @@ impl StarfallBrain {
                                     });
                                 }
                             } else {
-                            let prefer_text = matches!(cmd, ActionCommand::TypeTarget { .. });
-                            match resolve_ax_target(target_label, &tree, prefer_text) {
+                            match resolve_ax_target(target_label, &tree, takes_text_target(&cmd)) {
                                 TargetResolution::Matched { node, .. } => {
-                                    resolved_cmd = match &cmd {
-                                        ActionCommand::ClickTarget { button, count, .. } => {
-                                            ActionCommand::ClickRef {
-                                                target_ref: node.ref_id.clone(),
-                                                button: *button,
-                                                count: *count,
-                                            }
-                                        }
-                                        ActionCommand::TypeTarget { text, .. } => {
-                                            ActionCommand::TypeRef {
-                                                target_ref: node.ref_id.clone(),
-                                                text: text.clone(),
-                                            }
-                                        }
-                                        ActionCommand::FocusTarget { .. } => {
-                                            ActionCommand::FocusRef {
-                                                target_ref: node.ref_id.clone(),
-                                            }
-                                        }
-                                        _ => cmd.clone(),
-                                    };
+                                    resolved_cmd = bind_target(&cmd, &node.ref_id);
                                     let resolved_verdict =
                                         self.gate.assess(&resolved_cmd, Some(&tree));
                                     if resolved_verdict.action == SafetyAction::Deny {
@@ -3566,6 +3684,7 @@ impl StarfallBrain {
                                     &click_cmd,
                                     Some((turn, attempt, exec_tree)),
                                     active_target.as_deref(),
+                                    None,
                                 );
                                 if !click_out.ok {
                                     pre_click_failed = Some(click_out);
@@ -3582,6 +3701,7 @@ impl StarfallBrain {
                                     send,
                                     Some((turn, attempt, exec_tree)),
                                     active_target.as_deref(),
+                                    pre_click_point,
                                 )
                             }
                         };
@@ -3780,6 +3900,7 @@ impl StarfallBrain {
                         if let ActionCommand::Done { summary } = cmd {
                             if allow_desktop_fallback
                                 && req.mode != InputMode::DryRun
+                                && !handed_off
                                 && !executed_trace.is_empty()
                             {
                                 self.skills.record_success_with_entry(
@@ -3852,7 +3973,7 @@ impl StarfallBrain {
                             let _ = cancel_tx.send(true);
                             (Ok(()), false)
                         }
-                        Ok(StepDisposition::BreakTurn) => {
+                        Ok(StepDisposition::BreakTurn | StepDisposition::AskUser { .. }) => {
                             let _ = cancel_tx.send(true);
                             match plan_result {
                                 Some(res) => (res, false),
@@ -3882,10 +4003,9 @@ impl StarfallBrain {
                     };
                     (consume_result, plan_res, drain_timed_out)
                 };
-                match consume_result {
-                    Err(err) => return Err(err),
-                    Ok(StepDisposition::ReturnOk) => return Ok(()),
-                    Ok(StepDisposition::BreakTurn | StepDisposition::Continue) => {}
+                let disposition = consume_result?;
+                if matches!(disposition, StepDisposition::ReturnOk) {
+                    return Ok(());
                 }
                 if drain_timed_out
                     && let (Some(tracked), Some(m)) = (session.as_mut(), manifest)
@@ -3895,10 +4015,15 @@ impl StarfallBrain {
                         tracked.engine = fresh;
                     }
                 }
+                if let StepDisposition::AskUser { seq, prompt } = disposition {
+                    handoff = Some((seq, prompt));
+                    break;
+                }
 
                 match plan_res {
                     Ok(()) => {
                         recovery.resume_banner = None;
+                        recovery.turn_limit_strikes = 0;
                         break;
                     }
                     Err(err) if had_any_cmd => {
@@ -3924,6 +4049,7 @@ impl StarfallBrain {
                                 &mut img_opt,
                                 &mut prompt_text,
                                 dry_run,
+                                &run.notes,
                                 err,
                             )
                             .await;
@@ -3936,6 +4062,76 @@ impl StarfallBrain {
                         attempt += 1;
                     }
                 }
+            }
+
+            if let Some((seq, prompt)) = handoff {
+                let waited = Instant::now();
+                let completed = broker.is_some() && self.hand_off(run, &prompt).await;
+                if self.is_interrupted() {
+                    return Ok(());
+                }
+                self.emit_for(
+                    Some(run.owner.clone()),
+                    SessionEvent::CommandExecuted {
+                        seq,
+                        ok: completed,
+                        via: "user".into(),
+                        error: (!completed).then(|| "declined by user".into()),
+                        observed: Default::default(),
+                        telemetry: ActionTelemetry {
+                            seq,
+                            command_verb: "ask_user".into(),
+                            via: "user".into(),
+                            observe_us: obs.observe_us,
+                            diff_us: obs.diff_us,
+                            infer_us: 0,
+                            safety_us: 0,
+                            dispatch_us: micros(waited),
+                            settle_us: 0,
+                            tokens_used: used,
+                            tokens_saved: saved,
+                        },
+                    },
+                );
+                if !completed {
+                    push_bounded_note(&mut run.notes, &format!("User declined: {prompt}"));
+                    run.status.state = RunState::Stopped;
+                    if broker.is_some() {
+                        run.status.stop_reason = Some(StopReason::UserCancelled);
+                        run.status.summary =
+                            "요청드린 단계를 진행하지 않아 작업을 여기서 멈췄어요.".into();
+                    } else {
+                        run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
+                        run.status.error = Some(format!(
+                            "직접 해 주셔야 하는 단계가 있는데 이 실행에는 답을 받을 창구가 없어 멈췄어요: {prompt}"
+                        ));
+                    }
+                    return Ok(());
+                }
+                run.status.commands_executed += 1;
+                run.progress.send_replace(run.status.clone());
+                if session.is_none() {
+                    run.status.state = RunState::Done;
+                    run.status.stop_reason = Some(StopReason::Completed);
+                    run.status.summary = "Action complete".into();
+                    return Ok(());
+                }
+                let done = format!(
+                    "The user finished the step you asked for ({prompt}). The screen has changed: plan from this new observation and continue the task."
+                );
+                push_bounded_note(&mut run.notes, &done);
+                recovery.push_log(done.clone());
+                recovery.resume_banner = Some(done);
+                recovery.mutation_sigs.clear();
+                *perception = Default::default();
+                run.last_tree_hash = None;
+                pending_inspect_crop = None;
+                force_vision = true;
+                consecutive_failures = 0;
+                handed_off = true;
+                executed_trace.clear();
+                turn -= 1;
+                continue;
             }
 
             if session.is_some() {
@@ -4097,8 +4293,17 @@ impl StarfallBrain {
                         );
                         return Ok(());
                     };
+                    let shown = match &step {
+                        ProfileStep::Shell { command } => ActionCommand::Shell {
+                            command: command.clone(),
+                        },
+                        ProfileStep::Browser(BrowserAction::Open { url }) => {
+                            ActionCommand::OpenUrl { url: url.clone() }
+                        }
+                        _ => probe.clone(),
+                    };
                     if !self
-                        .approve(&run.owner, &mut run.status, &run.progress, broker, &probe, &verdict)
+                        .approve(&run.owner, &mut run.status, &run.progress, broker, &shown, &verdict)
                         .await
                     {
                         run.status.state = RunState::Stopped;
@@ -4207,6 +4412,43 @@ impl StarfallBrain {
         }
     }
 
+    async fn hand_off(&self, run: &mut Run, prompt: &str) -> bool {
+        let _ = self.backend.release_all();
+        self.overlay.hide();
+        let request_id = new_id();
+        let reply = self.human_inputs.register(PendingHumanInput {
+            request_id: request_id.clone(),
+            run_id: run.status.run_id.clone(),
+            prompt: prompt.to_owned(),
+        });
+        let _pending = PendingHandoff(&self.human_inputs);
+        if self.is_interrupted() {
+            return false;
+        }
+        run.status.state = RunState::NeedsHumanInput;
+        run.progress.send_replace(run.status.clone());
+        self.status_for(&run.owner, &run.status);
+        self.emit_for(
+            Some(run.owner.clone()),
+            SessionEvent::HumanInputRequired {
+                request_id,
+                run_id: run.status.run_id.clone(),
+                prompt: prompt.to_owned(),
+            },
+        );
+        let completed = tokio::select! {
+            biased;
+            _ = self.interrupted() => false,
+            reply = reply => reply.unwrap_or(false),
+        };
+        if completed && !self.is_interrupted() {
+            run.status.state = RunState::Running;
+            run.progress.send_replace(run.status.clone());
+            self.status_for(&run.owner, &run.status);
+        }
+        completed
+    }
+
     async fn approve(
         &self,
         owner: &Principal,
@@ -4232,7 +4474,7 @@ impl StarfallBrain {
             Some(owner.clone()),
             SessionEvent::ConfirmationRequired {
                 confirmation_id: id.clone(),
-                command: cmd.clone(),
+                command: cmd.redacted(),
                 verdict: verdict.clone(),
                 timeout_ms,
             },

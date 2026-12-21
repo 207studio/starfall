@@ -1,6 +1,6 @@
 use crate::{
     ABSOLUTE_MAX_TURNS, AuthError, ConfirmBroker, ConstellationAuthPolicy, HostAuthorizer,
-    Principal, StarfallBrain, brain::CheckpointError, classify_task_complexity,
+    HumanInputBroker, PendingHumanInput, Principal, StarfallBrain, brain::CheckpointError, classify_task_complexity,
 };
 use anyhow::Result;
 use axum::{
@@ -54,6 +54,7 @@ pub struct RuntimeState {
     active_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub brain: Arc<StarfallBrain>,
     pub confirmations: ConfirmBroker,
+    pub human_inputs: HumanInputBroker,
     mode: StdMutex<InputMode>,
 }
 
@@ -61,6 +62,7 @@ impl RuntimeState {
     pub fn new(brain: impl Into<Arc<StarfallBrain>>) -> Self {
         let brain = brain.into();
         Self {
+            human_inputs: brain.human_inputs().clone(),
             runs: StdMutex::default(),
             active_task: Mutex::default(),
             mode: StdMutex::new(brain.config.mode),
@@ -408,6 +410,21 @@ impl RuntimeState {
         self.confirmations.pending()
     }
 
+    pub fn pending_human_input(&self) -> Option<PendingHumanInput> {
+        self.human_inputs.pending()
+    }
+
+    pub fn resume_human_input(&self, caller: &Principal, request_id: &str, completed: bool) -> bool {
+        if !caller.can_approve {
+            return false;
+        }
+        let runs = self.runs.lock().unwrap();
+        runs.entries
+            .front()
+            .is_some_and(|entry| entry.active() && entry.owner.same_owner(caller))
+            && self.human_inputs.resolve(request_id, completed)
+    }
+
     pub fn steer(&self, run_id: &str, note: &str) -> bool {
         let history = self.runs.lock().unwrap();
         let note = note.trim();
@@ -656,6 +673,10 @@ enum ClientEvent {
         confirmation_id: String,
         allow: bool,
     },
+    ResumeHumanInput {
+        request_id: String,
+        completed: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -702,7 +723,8 @@ async fn stream<F>(
                 if !caller.can_write || event_owner.as_ref().is_none_or(|o| !o.same_owner(&caller)) {
                     let allow = match &event {
                         sf_protocol::SessionEvent::Killed { .. } => true,
-                        sf_protocol::SessionEvent::ConfirmationRequired { .. } => event_owner
+                        sf_protocol::SessionEvent::ConfirmationRequired { .. }
+                        | sf_protocol::SessionEvent::HumanInputRequired { .. } => event_owner
                             .as_ref()
                             .is_some_and(|o| o.workspace_id == caller.workspace_id),
                         _ => false,
@@ -716,9 +738,18 @@ async fn stream<F>(
             }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
-                    if let Ok(ClientEvent::Confirm { confirmation_id, allow }) = serde_json::from_str(&text)
-                        && (!can_approve(&caller) || !state.confirm_for(&caller, &confirmation_id, allow))
-                    {
+                    let accepted = match serde_json::from_str(&text) {
+                        Ok(ClientEvent::Confirm { confirmation_id, allow }) => {
+                            can_approve(&caller)
+                                && state.confirm_for(&caller, &confirmation_id, allow)
+                        }
+                        Ok(ClientEvent::ResumeHumanInput { request_id, completed }) => {
+                            can_approve(&caller)
+                                && state.resume_human_input(&caller, &request_id, completed)
+                        }
+                        Err(_) => true,
+                    };
+                    if !accepted {
                         let rejected = json!({"event":"rejected","reason":"Permission denied"});
                         if socket.send(Message::text(rejected.to_string())).await.is_err() { break; }
                     }

@@ -2360,9 +2360,10 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
         timeout(Duration::from_secs(5), async {
             loop {
                 let ev = read_event(&mut owner_ws).await?;
-                let text = ev.to_string();
+                assert!(!ev.to_string().contains("ws-type-sentinel"), "{ev}");
                 match ev["event"].as_str() {
-                    Some("command_planned") if text.contains("ws-type-sentinel") => {
+                    Some("command_planned") if ev["command"]["op"] == "type_ref" => {
+                        assert_eq!(ev["command"]["text"], "‹16자›");
                         saw_planned_type = true;
                     }
                     Some("say") if ev["text"] == "ws-say-sentinel" => {
@@ -4459,3 +4460,6 @@ respond 'done \"all turns completed\"'"#,
         }
     }
 }
+
+#[cfg(unix)]
+mod operator;

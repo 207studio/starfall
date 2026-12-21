@@ -72,10 +72,10 @@ fn is_portable_step(cmd: &ActionCommand) -> bool {
         ActionCommand::FocusTarget { target } => {
             !target.trim().is_empty() && !target.trim().starts_with('@')
         }
-        ActionCommand::TypeTarget { target, .. } => {
+        ActionCommand::TypeTarget { target, .. } | ActionCommand::PasteTarget { target, .. } => {
             !target.trim().is_empty() && !target.trim().starts_with('@')
         }
-        ActionCommand::Type { .. } => true,
+        ActionCommand::Type { .. } | ActionCommand::Paste { .. } => true,
         ActionCommand::Press { keys } => !keys.is_empty(),
         ActionCommand::Wait { ms } => *ms <= 5_000,
         _ => false,
@@ -103,7 +103,10 @@ fn command_has_sensitive_hint(cmd: &ActionCommand) -> bool {
     match cmd {
         ActionCommand::Type { text }
         | ActionCommand::TypeRef { text, .. }
-        | ActionCommand::TypeTarget { text, .. } => has_sensitive_hint(text),
+        | ActionCommand::TypeTarget { text, .. }
+        | ActionCommand::Paste { text }
+        | ActionCommand::PasteRef { text, .. }
+        | ActionCommand::PasteTarget { text, .. } => has_sensitive_hint(text),
         ActionCommand::ClickTarget { target, .. } | ActionCommand::FocusTarget { target } => {
             has_sensitive_hint(target)
         }

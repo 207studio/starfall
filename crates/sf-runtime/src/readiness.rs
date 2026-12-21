@@ -185,7 +185,7 @@ struct CheckSpec<'a> {
     required_before_leaving: bool,
 }
 
-const DEFAULT_HOST_APP: &str = "Constellation";
+const DEFAULT_HOST_APP: &str = "Starfall";
 
 fn check(spec: CheckSpec<'_>) -> ReadinessCheck {
     ReadinessCheck {
@@ -579,6 +579,8 @@ pub async fn run_bounded(program: &Path, args: &[&str]) -> Option<String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(sf_engine::CREATE_NO_WINDOW);
     let child = command.spawn().ok()?;
     let output = tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await.ok()?.ok()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -779,16 +781,16 @@ mod tests {
             .iter()
             .find(|c| c.id == "accessibility")
             .unwrap();
-        assert!(default_ax.guidance.contains("Constellation을"));
+        assert!(default_ax.guidance.contains("Starfall을"));
+        assert!(!format!("{default_r:?}").contains("Constellation"));
 
-        let standalone = evaluate_readiness_for(&perms, &snap, "Starfall");
-        let starfall_ax = standalone
+        let hosted = evaluate_readiness_for(&perms, &snap, "터미널");
+        let hosted_ax = hosted
             .checks
             .iter()
             .find(|c| c.id == "accessibility")
             .unwrap();
-        assert!(starfall_ax.guidance.contains("Starfall을"));
-        assert!(!starfall_ax.guidance.contains("Constellation"));
+        assert!(hosted_ax.guidance.contains("터미널을"));
 
         let linux_snap = HostProbeSnapshot::unprobed("linux");
         let linux_r = evaluate_readiness_for(&perms, &linux_snap, "Starfall");

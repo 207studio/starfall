@@ -225,6 +225,11 @@ impl ShellExecutor for LocalShellExecutor {
         if let Some(cwd) = &self.cwd {
             shell.current_dir(cwd);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            shell.creation_flags(sf_engine::CREATE_NO_WINDOW);
+        }
         let out = shell.output()?;
         let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
         output.push_str(&String::from_utf8_lossy(&out.stderr));

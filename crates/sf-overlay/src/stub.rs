@@ -1,4 +1,5 @@
 use crate::OverlayCommand;
+use std::io::BufRead;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -17,5 +18,13 @@ impl PlatformOverlay {
 }
 
 pub(crate) fn run() -> i32 {
+    for line in std::io::stdin().lock().split(b'\n') {
+        let Ok(line) = line else {
+            break;
+        };
+        if matches!(serde_json::from_slice(&line), Ok(OverlayCommand::Quit)) {
+            break;
+        }
+    }
     0
 }

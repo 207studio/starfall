@@ -49,6 +49,66 @@ fn daemon_exits_zero_on_immediate_eof() {
     assert_eq!(wait_exit_bounded(child, Duration::from_secs(3)), 0);
 }
 
+fn spawn_piped() -> Child {
+    Command::new(env!("CARGO_BIN_EXE_starfall-overlay"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn starfall-overlay")
+}
+
+fn assert_outlives(lines: &[&[u8]]) {
+    let mut child = spawn_piped();
+    let mut stdin = child.stdin.take().unwrap();
+    for line in lines {
+        stdin.write_all(line).unwrap();
+        stdin.write_all(b"\n").unwrap();
+    }
+    stdin.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "daemon stopped reading"
+    );
+    for _ in 0..2000 {
+        stdin
+            .write_all(b"{\"type\":\"hide\"}\n")
+            .expect("parent must never see a broken pipe");
+    }
+    stdin.write_all(b"{\"type\":\"quit\"}\n").unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(wait_exit_bounded(child, Duration::from_secs(3)), 0);
+    drop(stdin);
+}
+
+#[test]
+fn daemon_survives_malformed_and_unknown_lines() {
+    assert_outlives(&[
+        b"",
+        b"not json",
+        b"{\"type\":\"dance\"}",
+        b"{\"type\":\"show\"}",
+        b"{\"type\":",
+        b"[]",
+    ]);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn daemon_survives_bytes_that_are_not_utf8() {
+    assert_outlives(&[b"\xff\xfe\x00"]);
+}
+
+#[test]
+fn daemon_exits_zero_when_the_parent_closes_the_pipe_mid_line() {
+    let mut child = spawn_piped();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"type\":\"hi").unwrap();
+    drop(stdin);
+    assert_eq!(wait_exit_bounded(child, Duration::from_secs(3)), 0);
+}
+
 #[test]
 fn daemon_processes_show_hide_quit_cleanly() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_starfall-overlay"))
@@ -142,7 +202,10 @@ fn overlay_handle_spawn_send_quit_and_drop() {
     let prev_no = std::env::var_os("STARFALL_NO_OVERLAY");
     unsafe {
         std::env::remove_var("STARFALL_NO_OVERLAY");
-        std::env::set_var("STARFALL_OVERLAY_BIN", env!("CARGO_BIN_EXE_starfall-overlay"));
+        std::env::set_var(
+            "STARFALL_OVERLAY_BIN",
+            env!("CARGO_BIN_EXE_starfall-overlay"),
+        );
     }
 
     let handle = OverlayHandle::spawn();

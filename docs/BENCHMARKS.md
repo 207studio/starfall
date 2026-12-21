@@ -8,7 +8,7 @@ All numbers reported in [README.md](../README.md) are **measured directly on rea
 
 - **Machine**: Apple Silicon (`macos-aarch64`)
 - **Build profile**: Release (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`)
-- **Workspace**: `starfall` (Rust 2024 edition)
+- **Workspace**: `starfall` (Rust 2024 edition, 10 crates, 236 workspace tests)
 
 ---
 
@@ -17,7 +17,7 @@ All numbers reported in [README.md](../README.md) are **measured directly on rea
 ### Reproduction Command
 
 ```sh
-cargo build --release -p sf-cli -p sf-overlay
+cargo build --release -p sf-cli -p sf-overlay -p sf-hud
 ./target/release/starfall bench
 ./target/release/starfall bench --json
 ```
@@ -41,7 +41,7 @@ cargo build --release -p sf-cli -p sf-overlay
 | Estimated per-turn tokens | **`340` tokens** | vs `14,000` full-screen baseline (**41.2× fewer**), vs `12,000` 1fps video (**35.3× fewer**) |
 | Incremental dirty JPEG | **`1,329 B` (`9` tokens)** | vs `69,154 B` (`1,400` tokens) full frame (**52.0× smaller**) |
 | Ring buffer memory cap | **`8,355,840 / 8,388,608 B`** (`500` frames) | Strictly bounded at `8 MiB` |
-| Binary sizes (release, stripped) | **`5.1 MB`** (`starfall`) · **`469 KB`** (`starfall-overlay`) | Single native binaries |
+| Binary sizes (release, stripped) | **`5.2 MB`** (`starfall`) · **`487 KB`** (`starfall-overlay`) · **`12 MB`** (`starfall-hud`) | Standalone native binaries |
 
 ---
 
@@ -50,30 +50,34 @@ cargo build --release -p sf-cli -p sf-overlay
 ### Reproduction Commands
 
 ```sh
-# Cold run (bypassing SkillCache) with Aether Warp + live Bot Cursor HUD
-time ./target/release/starfall run --fast --no-skill-cache "계산기 열고 234 x 56 계산해서 답 알려줘"
+# Cold native app run (bypassing SkillCache) with Aether Warp + live Bot Cursor HUD
+time starfall run --fast --no-skill-cache "계산기 열고 234 x 56 계산해서 답 알려줘"
 
 # Cold + Hot 0-LLM SkillCache pair
-time ./target/release/starfall run --fast "계산기 열고 45 x 67 계산해줘"
-time ./target/release/starfall run --fast "계산기 열고 45 x 67 계산해줘"
+time starfall run --fast "계산기 열고 45 x 67 계산해줘"
+time starfall run --fast "계산기 열고 45 x 67 계산해줘"
 
 # Chromium / Electron Web DOM AX unlock check (read-only)
-./target/release/starfall observe --app "ego lite"
+starfall observe --app "ego lite"
 ```
 
 ### Measured Wall-Clock Progression (`macos-aarch64`)
 
-| Milestone | Engine / Config | Turns | Commands | Wall Clock | Key Architectural Driver |
+| Workload / Milestone | Engine / Config | Turns | Commands | Wall Clock | Key Architectural Driver |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| **`v0.1.0` Cold** | Codex default (`effort=max`, `notify` hook) | 6+ | 10+ | `22.26 s` | Multi-turn `open_app` break + full AX walks + slow reasoning default |
-| **`v0.2.0` Cold** | Codex `--fast` (`gpt-6.2-sol`, `effort=low`, `notify=[]`) | 2–3 | 8–9 | **`7.99 s` – `8.61 s`** | Inline `open_app` batching + adaptive `wait` + Retina 2×2 SoM (`8.54 ms`) |
-| **`v0.3.0` Cold** | Aether `--fast` (`gpt-6-luna`, `service_tier=priority`, `120` nodes) | 1 | 6 | **`4.38 s`** | `2 ms` Rust boot + `202` Turn-0 tokens + live eye-tracking Bot Cursor |
-| **`v0.2.0+` Hot Replay** | 0-LLM `SkillCache` (auto `@eN`/`@mN` → semantic promotion) | **0** | 7 | **`0.84 s`** | Zero LLM calls; live AX semantic resolution + `SafetyGate` + post-verify |
+| **Calculator Cold (`v0.1.0`)** | Codex default (`effort=max`, `notify` hook) | 6+ | 10+ | `22.26 s` | Multi-turn `open_app` break + full AX walks + slow reasoning default |
+| **Calculator Cold (`v0.2.0`)** | Codex `--fast` (`gpt-6.2-sol`, `effort=low`, `notify=[]`) | 2–3 | 8–9 | **`7.99 s` – `8.61 s`** | Inline `open_app` batching + adaptive `wait` + Retina 2×2 SoM (`8.54 ms`) |
+| **Calculator Cold (`v0.3.0+`)** | Aether `--fast` (`gpt-6-luna`, `service_tier=priority`, `120` nodes) | 1 | 8 | **`3.39 s`** (**6.57×↑**) | `2 ms` Rust boot + `202` Turn-0 tokens + live eye-tracking Bot Cursor |
+| **Calculator Hot Replay (`v0.2.0+`)** | 0-LLM `SkillCache` (auto `@eN`/`@mN` → semantic promotion) | **0** | 7 | **`0.84 s`** (**26.5×↑**) | Zero LLM calls; live AX semantic resolution + `SafetyGate` + post-verify |
+| **Live X Post (`v0.1.0`)** | Codex default (post only) | — | — | `91.67 s` | Pre-Web-DOM unlock + vision-heavy loop |
+| **Live X Delete + Repost + Verify (`v0.3.1`)** | Aether `--fast` (`gpt-6-luna`, `--no-shell`) | 8 | 13 | **`26.24 s`** (**3.49×↑**, 2× work) | Chromium Web DOM unlock + Dock backdrop filter + dynamic TOCTOU rebind + AXValue Hangul/Emoji |
+| **Live X Compose + Native MP4 Attach (`v0.3.1`)** | Aether `--fast` (`gpt-6-luna`, `STARFALL_OVERLAY_CAPTURE=1`) | 5 | 12 | **`22.89 s`** | Live uncut capture in `docs/media/starfall-live-attach.mp4` (`Cmd+Shift+G` native dialog) |
+| **Live 1-Prompt X 8.25 MiB Video Upload + Publish** | Aether (`gpt-6.2-sol`, `--no-shell`) | 10 | 14 | **`35.64 s`** | Full upload + preview verify + `AXPress` Post with zero manual clicks |
 
 ### Chromium Web DOM AX Unlock Evidence (`observed`)
 
 - **Before (`v0.1.0`)**: `ego lite` (Chromium) exposed ~25 browser chrome nodes (`AX coverage ~0.04`), hiding web page controls inside an opaque container and forcing vision-only turns.
-- **After (`v0.2.0+`)**: Automatic `AXEnhancedUserInterface` + `AXManualAccessibility` unlock exposes **695 live Web DOM nodes (`AX coverage: 1.00`)** on `Home / X`, making links, inputs, and buttons (`Post`, `Notifications`, address bar) directly clickable via AX at 0 screenshot tokens.
+- **After (`v0.2.0+`)**: Automatic `AXEnhancedUserInterface` + `AXManualAccessibility` unlock exposes **695–749 live Web DOM nodes (`AX coverage: 1.00`)** on X, making links, inputs, menus, and buttons directly clickable via AX at 0 screenshot tokens.
 
 ---
 

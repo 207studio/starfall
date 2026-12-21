@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Starfall — Cross-Platform Autonomous Desktop Runtime & Living HUD in Rust</title>
+<meta name="description" content="AX-first perception, 8.54 ms Retina SoM, 0-LLM SkillCache (0.84 s), persistent Agent Memo, Slint 1.19 HUD, and living eye-tracking Bot Cursor in Rust."/>
+<meta property="og:title" content="Starfall — Cross-Platform Autonomous Desktop Runtime & Living HUD in Rust"/>
+<meta property="og:description" content="3.39 s cold E2E · 0.84 s 0-LLM replay · 26.24 s live X delete+repost · 8.54 ms Retina SoM · 10 Rust crates · macOS, Linux, Windows."/>
+<meta property="og:image" content="https://raw.githubusercontent.com/207studio/starfall/main/assets/social-preview.png"/>
+<style>
+  :root {
+    --bg: #081020;
+    --surface: #0f1b30;
+    --card: #12203a;
+    --card-hi: #172847;
+    --border: rgba(233, 196, 106, 0.24);
+    --border-subtle: rgba(148, 163, 184, 0.16);
+    --gold: #e9c46a;
+    --gold-bright: #f9e4a6;
+    --mint: #34d399;
+    --sky: #38bdf8;
+    --coral: #ff4f2b;
+    --ink: #f4ecd8;
+    --muted: #aeb6c8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 85% 0%, rgba(233,196,106,0.12), transparent 65%),
+                radial-gradient(900px 500px at 10% 35%, rgba(52,211,153,0.08), transparent 60%),
+                var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    line-height: 1.6;
+  }
+  a { color: var(--gold); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+  nav {
+    position: sticky; top: 0; z-index: 40;
+    backdrop-filter: blur(14px);
+    background: rgba(8, 16, 32, 0.78);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .nav-inner {
+    display: flex; align-items: center; justify-content: space-between;
+    height: 64px; gap: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 900; letter-spacing: 1.5px; color: var(--gold); font-size: 18px; }
+  .nav-links { display: flex; gap: 22px; font-size: 14px; font-weight: 600; color: var(--muted); }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover { color: var(--ink); text-decoration: none; }
+  .btn-gold {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: linear-gradient(135deg, var(--gold-bright), var(--gold));
+    color: #12213a; font-weight: 800; font-size: 14px;
+    padding: 10px 18px; border-radius: 999px; border: none; cursor: pointer;
+    box-shadow: 0 6px 20px rgba(233, 196, 106, 0.22);
+    transition: transform .15s ease, box-shadow .15s ease;
+  }
+  .btn-gold:hover { transform: translateY(-1px); box-shadow: 0 10px 26px rgba(233,196,106,0.34); text-decoration: none; }
+  .btn-ghost {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: rgba(18, 33, 58, 0.85); color: var(--ink); font-weight: 700; font-size: 14px;
+    padding: 10px 18px; border-radius: 999px; border: 1px solid var(--border);
+  }
+  .btn-ghost:hover { border-color: var(--gold); text-decoration: none; }
+
+  .hero {
+    padding: 64px 0 40px;
+    display: grid; grid-template-columns: 1.35fr 0.85fr; gap: 36px; align-items: center;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-family: var(--mono); font-size: 12px; font-weight: 700;
+    color: var(--gold); background: #12213a;
+    border: 1px solid rgba(233,196,106,0.45);
+    padding: 6px 14px; border-radius: 999px; letter-spacing: 0.4px;
+  }
+  h1 {
+    font-size: clamp(42px, 6vw, 68px); font-weight: 900; line-height: 1.05;
+    margin: 18px 0 14px; letter-spacing: 1.5px;
+    background: linear-gradient(90deg, #f9e4a6, #e9c46a 55%, #f2a900);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hero-sub { font-size: 20px; color: var(--ink); font-weight: 600; margin: 0 0 12px; }
+  .hero-desc { font-size: 15.5px; color: var(--muted); margin: 0 0 26px; max-width: 620px; }
+  .cta-row { display: flex; flex-wrap: wrap; gap: 12px; }
+
+  .bot-stage {
+    position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 45%, rgba(233,196,106,0.16), rgba(15,27,48,0.85) 68%);
+    border: 1px solid var(--border); border-radius: 24px; padding: 34px 24px 26px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    cursor: pointer; user-select: none;
+  }
+  .bot-caption { font-family: var(--mono); font-size: 12px; color: var(--gold); margin-top: 12px; opacity: 0.9; }
+  .bot-hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  .kpis {
+    display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin: 20px 0 56px;
+  }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border-subtle); border-radius: 16px; padding: 16px;
+    transition: border-color .2s;
+  }
+  .kpi:hover { border-color: var(--gold); }
+  .kpi-label { font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--muted); letter-spacing: 0.5px; }
+  .kpi-val { font-family: var(--mono); font-size: 26px; font-weight: 800; margin: 6px 0 2px; }
+  .kpi-sub { font-size: 12px; color: var(--muted); }
+
+  section { padding: 48px 0; border-top: 1px solid var(--border-subtle); }
+  h2 { font-size: 30px; font-weight: 800; margin: 0 0 8px; }
+  .sec-sub { color: var(--muted); margin: 0 0 26px; font-size: 15px; }
+
+  .film-frame {
+    position: relative; border-radius: 20px; overflow: hidden;
+    border: 1.5px solid rgba(233,196,106,0.45);
+    background: #060b16;
+    box-shadow: 0 26px 70px rgba(0,0,0,0.55);
+  }
+  .film-frame video { display: block; width: 100%; height: auto; }
+  .film-meta {
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;
+    padding: 14px 20px; background: var(--surface); border-top: 1px solid var(--border-subtle);
+    font-family: var(--mono); font-size: 12.5px; color: var(--muted);
+  }
+
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border-subtle); border-radius: 18px; padding: 22px;
+  }
+  .bar-row { margin-bottom: 16px; }
+  .bar-head { display: flex; justify-content: space-between; font-size: 13.5px; margin-bottom: 6px; }
+  .bar-track { height: 14px; border-radius: 999px; background: #0a1426; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; }
+
+  .crates { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .crate {
+    background: var(--card); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 14px 16px;
+  }
+  .crate code { font-family: var(--mono); color: var(--gold); font-weight: 800; font-size: 14px; }
+  .crate p { margin: 6px 0 0; font-size: 13.5px; color: var(--muted); }
+
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+  .tab {
+    font-family: var(--mono); font-size: 12.5px; font-weight: 700;
+    padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border-subtle);
+    background: var(--surface); color: var(--muted); cursor: pointer;
+  }
+  .tab.active { background: #12213a; color: var(--gold); border-color: var(--gold); }
+  pre {
+    margin: 0; padding: 18px 20px; border-radius: 14px;
+    background: #070e1d; border: 1px solid var(--border-subtle);
+    font-family: var(--mono); font-size: 13.5px; color: #e2e8f0; overflow-x: auto;
+  }
+
+  .stack-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .stack-card {
+    background: var(--card); border: 1px solid var(--border-subtle); border-radius: 16px; padding: 20px;
+    transition: border-color .15s, transform .15s;
+  }
+  .stack-card:hover { border-color: var(--gold); transform: translateY(-2px); }
+  .stack-card h3 { margin: 0 0 6px; font-size: 18px; color: var(--gold); }
+  .stack-card p { margin: 0; font-size: 13.5px; color: var(--muted); }
+
+  footer {
+    padding: 36px 0 56px; border-top: 1px solid var(--border-subtle);
+    color: var(--muted); font-size: 13.5px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+  }
+
+  @media (max-width: 900px) {
+    .hero, .grid-2, .crates, .stack-grid { grid-template-columns: 1fr; }
+    .kpis { grid-template-columns: repeat(2, 1fr); }
+    .nav-links { display: none; }
+  }
+</style>
+</head>
+<body>
+<nav>
+  <div class="wrap nav-inner">
+    <a class="brand" href="#">✦ STARFALL</a>
+    <div class="nav-links">
+      <a href="#demo">Live Film</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#architecture">10 Crates</a>
+      <a href="#quickstart">Quickstart</a>
+      <a href="#stack">207studio Stack</a>
+    </div>
+    <a class="btn-gold" href="https://github.com/207studio/starfall">GitHub ↗</a>
+  </div>
+</nav>
+
+<main class="wrap">
+  <header class="hero">
+    <div>
+      <span class="pill">RUST 2024 · v0.3.1 · APACHE-2.0 · MACOS / LINUX / WINDOWS</span>
+      <h1>STARFALL</h1>
+      <p class="hero-sub">Cross-Platform Autonomous Desktop Runtime &amp; Living HUD</p>
+      <p class="hero-desc">
+        AX-first semantic perception with live Chromium Web DOM unlock, 0.105&nbsp;ms pixel change gating,
+        8.54&nbsp;ms Retina Set-of-Mark fallback, 0-LLM verified <code>SkillCache</code> replay (0.84&nbsp;s),
+        persistent Agent Memo, Slint&nbsp;1.19 HUD, and a detached eye-tracking Bot Cursor — all in pure Rust.
+      </p>
+      <div class="cta-row">
+        <a class="btn-gold" href="#demo">▶ Watch Live Uncut Demo</a>
+        <a class="btn-ghost" href="https://github.com/207studio/starfall/releases/latest">Download 3-OS Release</a>
+        <a class="btn-ghost" href="https://github.com/207studio/starfall/blob/main/ARCHITECTURE.md">Architecture</a>
+      </div>
+    </div>
+
+    <div class="bot-stage" id="botStage" title="Move your cursor — click to make Starfall smile">
+      <svg id="byeolSvg" width="210" height="210" viewBox="0 0 100 100" aria-label="Interactive Living Starfall Bot Cursor">
+        <defs>
+          <linearGradient id="gBot" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+            <stop offset="0%" stop-color="#F9E4A6"/>
+            <stop offset="55%" stop-color="#E9C46A"/>
+            <stop offset="100%" stop-color="#D1A03F"/>
+          </linearGradient>
+        </defs>
+        <circle cx="50" cy="50" r="46" fill="none" stroke="#E9C46A" stroke-opacity="0.22" stroke-width="1" stroke-dasharray="4 4"/>
+        <path d="M46 11A5 5 0 0 1 54 11Q63 37 89 46A5 5 0 0 1 89 54Q63 63 54 89A5 5 0 0 1 46 89Q37 63 11 54A5 5 0 0 1 11 46Q37 37 46 11Z"
+              fill="url(#gBot)" stroke="#12213A" stroke-width="3.2" stroke-linejoin="round"/>
+        <path d="M48 18Q54 34 70 42" fill="none" stroke="#FFF8E2" stroke-opacity="0.52" stroke-width="2.4" stroke-linecap="round"/>
+        <g id="eyesNormal">
+          <rect id="eyeL" x="39.4" y="41.2" width="6.2" height="16.5" rx="3.1" fill="#151515"/>
+          <rect id="eyeR" x="54.4" y="41.2" width="6.2" height="16.5" rx="3.1" fill="#151515"/>
+          <circle id="glintL" cx="41.4" cy="45.2" r="1.4" fill="#FFFDF5"/>
+          <circle id="glintR" cx="56.4" cy="45.2" r="1.4" fill="#FFFDF5"/>
+        </g>
+        <g id="eyesSmile" opacity="0" stroke="#151515" stroke-width="3.2" stroke-linecap="round" fill="none">
+          <path d="M38 51 Q42.5 45 47 51"/>
+          <path d="M53 51 Q57.5 45 62 51"/>
+        </g>
+        <ellipse id="blushL" cx="35.5" cy="59.5" rx="3.8" ry="2.1" fill="#FFB9A6" opacity="0.55"/>
+        <ellipse id="blushR" cx="64.5" cy="59.5" rx="3.8" ry="2.1" fill="#FFB9A6" opacity="0.55"/>
+      </svg>
+      <div class="bot-caption">✦ LIVING EYE-TRACKING BOT CURSOR</div>
+      <div class="bot-hint">Move your mouse · Click to trigger Done expression</div>
+    </div>
+  </header>
+
+  <div class="kpis">
+    <div class="kpi"><div class="kpi-label">COLD E2E RUN</div><div class="kpi-val" style="color:var(--gold)">3.39 s</div><div class="kpi-sub">6.57× vs v0.1.0</div></div>
+    <div class="kpi"><div class="kpi-label">0-LLM REPLAY</div><div class="kpi-val" style="color:var(--mint)">0.84 s</div><div class="kpi-sub">26.5× speedup</div></div>
+    <div class="kpi"><div class="kpi-label">X DELETE+POST</div><div class="kpi-val" style="color:var(--sky)">26.24 s</div><div class="kpi-sub">3.49× (2× work)</div></div>
+    <div class="kpi"><div class="kpi-label">SOM 2.5K JPEG</div><div class="kpi-val" style="color:#c4b5fd">8.54 ms</div><div class="kpi-sub">23.5× faster</div></div>
+    <div class="kpi"><div class="kpi-label">TOKEN BUDGET</div><div class="kpi-val" style="color:#ff8c73">41.2×↓</div><div class="kpi-sub">340 vs 14k tok</div></div>
+    <div class="kpi"><div class="kpi-label">FOOTPRINT</div><div class="kpi-val" style="color:var(--ink)">5.2M</div><div class="kpi-sub">+ 487K HUD</div></div>
+  </div>
+
+  <section id="demo">
+    <h2>Live Uncut Meta-Demo: Starfall Attaching a Video on X</h2>
+    <p class="sec-sub">
+      Zero manual clicks. Recorded live on macOS with <code>STARFALL_OVERLAY_CAPTURE=1</code> showing the breathing Constellation Gold HUD border,
+      living eye-tracking star cursor, AX typing, and native macOS <code>Cmd+Shift+G</code> media attachment in 22.89&nbsp;s.
+    </p>
+    <div class="film-frame">
+      <video controls playsinline preload="metadata" poster="media/starfall-hero.jpg">
+        <source src="media/starfall-live-attach.mp4" type="video/mp4"/>
+      </video>
+      <div class="film-meta">
+        <span>✦ 1080p30 · H.264 BT.709 · 29 s · 2.2 MB · Uncut Live macOS Capture</span>
+        <span><a href="media/starfall-live-attach.mp4">Download MP4</a> · <a href="media/starfall-reveal.mp4">Teaser Clip (8 s)</a></span>
+      </div>
+    </div>
+  </section>
+
+  <section id="benchmarks">
+    <h2>Measured Benchmarks (Apple Silicon · Release)</h2>
+    <p class="sec-sub">Every number is measured directly on real hardware via committed commands. Full methodology in <a href="https://github.com/207studio/starfall/blob/main/docs/BENCHMARKS.md">docs/BENCHMARKS.md</a>.</p>
+    <div class="grid-2">
+      <div class="card">
+        <h3 style="margin:0 0 18px;color:var(--gold);font-family:var(--mono);font-size:13px;">LIVE DESKTOP WALL CLOCK (LOWER IS FASTER)</h3>
+        <div class="bar-row">
+          <div class="bar-head"><span>v0.1.0 Cold (Codex default)</span><strong>22.26 s</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width:100%;background:#475569"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-head"><span>v0.2.0 Cold (Codex Warp)</span><strong style="color:var(--sky)">7.99 s (2.79×)</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width:35.9%;background:var(--sky)"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-head"><span>v0.3.1 Cold (Aether Warp + Living Cursor)</span><strong style="color:var(--gold)">3.39 s (6.57×)</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width:15.2%;background:var(--gold)"></div></div>
+        </div>
+        <div class="bar-row" style="margin-bottom:0">
+          <div class="bar-head"><span>Hot Verified SkillCache Replay (0 LLM)</span><strong style="color:var(--mint)">0.84 s (26.5×)</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width:3.8%;background:var(--mint)"></div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin:0 0 18px;color:var(--sky);font-family:var(--mono);font-size:13px;">HOST MICROBENCHMARKS &amp; BROWSER E2E</h3>
+        <div class="bar-row">
+          <div class="bar-head"><span>Live X Delete + Repost + Verify (vs 91.67 s post-only)</span><strong style="color:var(--gold)">26.24 s (3.49×)</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width:28.6%;background:var(--gold)"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-head"><span>Live 1-Prompt X Video Attach / Full Upload+Post</span><strong style="color:var(--mint)">22.89 s / 35.64 s</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width:38.9%;background:var(--mint)"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-head"><span>Retina 2560×1600 → 1280×800 SoM + JPEG (vs 201 ms)</span><strong style="color:#c4b5fd">8.54 ms (23.5×)</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width:4.2%;background:#a78bfa"></div></div>
+        </div>
+        <div class="bar-row" style="margin-bottom:0">
+          <div class="bar-head"><span>Pixel ChangeGate (2560×1600 BGRA) · AX Chromium DOM</span><strong style="color:var(--sky)">0.105 ms · 695 nodes</strong></div>
+          <div class="bar-track"><div class="bar-fill" style="width:2%;background:var(--sky)"></div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="architecture">
+    <h2>10-Crate Cross-Platform Rust Workspace</h2>
+    <p class="sec-sub">236/236 tests green across macOS, Linux, and Windows CI with zero clippy warnings.</p>
+    <div class="crates">
+      <div class="crate"><code>sf-hud</code><p>3-OS Slint 1.19 desktop HUD: floating chat + live mid-run steering, persistent Agent Memo drawer, and Constellation Layout A 320px auto-dodging screen annotation.</p></div>
+      <div class="crate"><code>sf-overlay</code><p>487 KB detached macOS overlay daemon: breathing Constellation Gold border, top status pill, click ripples, living eye-tracking Bot Cursor, <code>NSWindowSharingNone</code>.</p></div>
+      <div class="crate"><code>sf-runtime</code><p><code>StarfallBrain</code>: streaming dispatch, inline <code>open_app</code> batching, adaptive <code>wait</code>, 0-LLM <code>SkillCache</code>, <code>MemoStore</code>, dynamic TOCTOU rebind, MCP + HTTP/WS.</p></div>
+      <div class="crate"><code>sf-os</code><p>macOS / Linux / Windows / Mock backends: Chromium <code>AXEnhancedUserInterface</code> unlock, 16-UTF16 chunked IME typing, chrome-backdrop-safe occlusion checks.</p></div>
+      <div class="crate"><code>sf-perception</code><p>AX semantic diff (3.53 µs), 0.105 ms ChangeGate, 8.54 ms Retina 2×2 Set-of-Mark JPEG, Zero-AX 4×3 grid fallback, 42-group KO↔EN spatial resolver.</p></div>
+      <div class="crate"><code>sf-engine</code><p>Aether Warp, Codex, Claude Code, Gemini, OpenCode, Pi, Ollama, vLLM: OAuth routing, &lt;600 ms stream cancellation, 120-node ranked prompts.</p></div>
+      <div class="crate"><code>sf-safety</code><p>Bilingual EN/KO irreversible-action confirmation gate, shell denylist, secure-field zero-pixel masking, <code>HeldGuard</code> unwind release, <code>Esc×2</code> killswitch.</p></div>
+      <div class="crate"><code>sf-cli · sf-protocol · sf-ui-theme</code><p>Standalone <code>starfall</code> CLI, shared typed protocol, and reusable Slint 1.19 Constellation Starlight design tokens.</p></div>
+    </div>
+  </section>
+
+  <section id="quickstart">
+    <h2>Quickstart (30 Seconds)</h2>
+    <p class="sec-sub">Install prebuilt 3-OS release binaries or build from source with Cargo.</p>
+    <div class="tabs">
+      <button class="tab active" data-tab="unix">macOS / Linux</button>
+      <button class="tab" data-tab="win">Windows (PowerShell)</button>
+      <button class="tab" data-tab="usage">Run CLI &amp; HUD</button>
+    </div>
+    <pre id="codeBlock">git clone https://github.com/207studio/starfall.git
+cd starfall && ./scripts/install.sh
+starfall doctor</pre>
+  </section>
+
+  <section id="stack">
+    <h2>Part of the 207studio Rust Agent Stack</h2>
+    <p class="sec-sub">Three pure-Rust open-source building blocks built for autonomous agent swarms.</p>
+    <div class="stack-grid">
+      <div class="stack-card">
+        <h3>✦ Starfall (this repo)</h3>
+        <p>Autonomous desktop runtime &amp; living HUD. 3.39 s cold · 0.84 s 0-LLM replay · 8.54 ms Retina SoM · Slint 1.19.</p>
+      </div>
+      <a class="stack-card" href="https://github.com/207studio-founder/aether" style="text-decoration:none">
+        <h3>⚡ Aether (ATHR) ↗</h3>
+        <p>6.09 MiB hardened Rust OAuth/BYOK coding agent harness · 2 ms boot · 202 Turn-0 tokens (11.41× fewer input tokens).</p>
+      </a>
+      <a class="stack-card" href="https://github.com/207studio-oss/houston" style="text-decoration:none">
+        <h3>🛰 Houston (HSTN) ↗</h3>
+        <p>Zero-fallback Rust compiler driver &amp; Warp Remote CAS for parallel worktrees · 218k-LOC 143.8 s → 4.83 s (29.8×).</p>
+      </a>
+    </div>
+  </section>
+
+  <footer>
+    <span>✦ Starfall · Apache-2.0 License · Built in Rust 2024</span>
+    <span><a href="https://github.com/207studio/starfall">GitHub</a> · <a href="https://github.com/207studio/starfall/releases">Releases</a> · <a href="https://github.com/207studio/starfall/blob/main/SECURITY.md">Security</a></span>
+  </footer>
+</main>
+
+<script>
+const snippets = {
+  unix: `git clone https://github.com/207studio/starfall.git\ncd starfall && ./scripts/install.sh\nstarfall doctor`,
+  win: `git clone https://github.com/207studio/starfall.git\ncd starfall; .\\scripts\\install.ps1\nstarfall doctor`,
+  usage: `# Run any desktop + CLI task with Gold Border & Living Bot Cursor\nstarfall run --fast "Open Calculator and compute 234 x 56"\n\n# Launch 3-OS Slint 1.19 Floating Chat + Persistent Memo + Annotation HUD\nstarfall hud\n\n# Record a live demo with visible Gold HUD & Bot Cursor on macOS\nSTARFALL_OVERLAY_CAPTURE=1 starfall run --fast "Your task"\n\n# Expose as MCP stdio server or local HTTP/WS daemon\nstarfall mcp`,
+};
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('codeBlock').textContent = snippets[btn.dataset.tab];
+  });
+});
+
+// Interactive living eye-tracking & natural 4.2s Constellation blink
+const stage = document.getElementById('botStage');
+const svg = document.getElementById('byeolSvg');
+const eyeL = document.getElementById('eyeL'), eyeR = document.getElementById('eyeR');
+const glintL = document.getElementById('glintL'), glintR = document.getElementById('glintR');
+const eyesNormal = document.getElementById('eyesNormal'), eyesSmile = document.getElementById('eyesSmile');
+let targetGx = 0, targetGy = 0, curGx = 0, curGy = 0, smileUntil = 0;
+
+window.addEventListener('pointermove', (e) => {
+  const r = svg.getBoundingClientRect();
+  const dx = e.clientX - (r.left + r.width / 2);
+  const dy = e.clientY - (r.top + r.height / 2);
+  const d = Math.hypot(dx, dy) || 1;
+  const pull = Math.min(1, d / 260);
+  targetGx = (dx / d) * 3.8 * pull;
+  targetGy = (dy / d) * 2.8 * pull;
+});
+stage.addEventListener('click', () => { smileUntil = performance.now() + 1800; });
+
+function tick(now) {
+  curGx += (targetGx - curGx) * 0.16;
+  curGy += (targetGy - curGy) * 0.16;
+  const smiling = now < smileUntil;
+  eyesNormal.setAttribute('opacity', smiling ? '0' : '1');
+  eyesSmile.setAttribute('opacity', smiling ? '1' : '0');
+
+  const cyc = (now / 1000) % 4.2;
+  let blink = 1;
+  if (cyc > 3.92 && cyc < 4.08) blink = Math.max(0.14, Math.abs(Math.cos(((cyc - 3.92) / 0.16) * Math.PI)));
+  const eh = 16.5 * blink;
+  const ey = 49.5 - eh / 2 + curGy;
+
+  eyeL.setAttribute('x', (39.4 + curGx).toFixed(2));
+  eyeL.setAttribute('y', ey.toFixed(2));
+  eyeL.setAttribute('height', eh.toFixed(2));
+  eyeR.setAttribute('x', (54.4 + curGx).toFixed(2));
+  eyeR.setAttribute('y', ey.toFixed(2));
+  eyeR.setAttribute('height', eh.toFixed(2));
+  glintL.setAttribute('cx', (41.4 + curGx).toFixed(2));
+  glintL.setAttribute('cy', (45.2 + curGy).toFixed(2));
+  glintL.setAttribute('opacity', blink > 0.45 ? '1' : '0');
+  glintR.setAttribute('cx', (56.4 + curGx).toFixed(2));
+  glintR.setAttribute('cy', (45.2 + curGy).toFixed(2));
+  glintR.setAttribute('opacity', blink > 0.45 ? '1' : '0');
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

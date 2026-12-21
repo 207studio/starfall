@@ -18,6 +18,7 @@ fn usage() -> &'static str {
                       [--app <name>] [--max-turns N] [--hard-max-turns N]
                       [--profile gui|auto|shell|browser] [--shell] [--yes] [--json]
   starfall act <action-line> [--mode drive|background|dry_run] [--app <name>] [--json]
+  starfall bench [--json]
   starfall mcp [--mode drive|background|dry_run] [--shell]
   starfall serve [--bind 127.0.0.1:4210] [--mode drive|background|dry_run] [--shell]"
 }
@@ -335,6 +336,63 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+async fn cmd_bench(args: Vec<String>) -> Result<()> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let report = tokio::task::spawn_blocking(sf_runtime::run_benchmarks).await??;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "Starfall Bench ({}/{}, debug={}, trials={})",
+        report.os, report.arch, report.debug, report.trials
+    );
+    println!(
+        "  semantic_per_step:   median={:.2}us (min={:.2}, max={:.2})",
+        report.semantic_per_step.median_us,
+        report.semantic_per_step.min_us,
+        report.semantic_per_step.max_us
+    );
+    println!(
+        "  workflow_total:      median={:.2}us (min={:.2}, max={:.2})",
+        report.workflow_total.median_us,
+        report.workflow_total.min_us,
+        report.workflow_total.max_us
+    );
+    println!(
+        "  change_gate/frame:   median={:.2}us (min={:.2}, max={:.2}) [{}x{}]",
+        report.change_gate_per_frame.median_us,
+        report.change_gate_per_frame.min_us,
+        report.change_gate_per_frame.max_us,
+        report.bgra_frame[0],
+        report.bgra_frame[1]
+    );
+    println!(
+        "  parser+safety+ref:   median={:.2}us (min={:.2}, max={:.2})",
+        report.parser_safety_ref_per_command.median_us,
+        report.parser_safety_ref_per_command.min_us,
+        report.parser_safety_ref_per_command.max_us
+    );
+    println!(
+        "  tokens:              starfall={} vs freefall={} vs skydive_1fps={}",
+        report.estimated_tokens.starfall_tokens,
+        report.estimated_tokens.freefall_baseline_tokens,
+        report.estimated_tokens.skydive_1fps_tokens
+    );
+    println!(
+        "  jpeg:                dirty={}B ({} tok) vs full={}B ({} tok)",
+        report.dirty_jpeg_bytes,
+        report.dirty_estimated_tokens,
+        report.full_jpeg_bytes,
+        report.full_estimated_tokens
+    );
+    println!(
+        "  ring_memory:         peak={} / {} bytes ({} frames)",
+        report.ring_peak_payload_bytes, report.ring_capacity_bytes, report.ring_frames_pushed
+    );
+    Ok(())
+}
+
 async fn cmd_mcp(args: Vec<String>) -> Result<()> {
     let mut mode = InputMode::Drive;
     let mut enable_shell = false;
@@ -380,6 +438,7 @@ async fn main() -> Result<()> {
         "observe" => cmd_observe(args).await,
         "run" => cmd_run(args).await,
         "act" => cmd_act(args).await,
+        "bench" => cmd_bench(args).await,
         "mcp" => cmd_mcp(args).await,
         "serve" => cmd_serve(args).await,
         other => bail!("unknown subcommand: {other}\n\n{}", usage()),

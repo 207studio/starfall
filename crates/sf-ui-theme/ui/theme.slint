@@ -10,10 +10,13 @@ export global SfTheme {
     out property <color> muted: dark ? #aeb6c8 : #5b5672;
     out property <color> gold: #e9c46a;
     out property <color> on-gold: #12213a;
-    out property <color> gold-ink: dark ? #e9c46a : #7a5a0c;
-    out property <color> pen: #ff4f2b;
-    out property <color> ok: dark ? #34d399 : #2c5a45;
-    out property <color> danger: dark ? #f43f5e : #c2412d;
+    out property <color> gold-ink: dark ? #e9c46a : #7a5a12;
+    out property <color> pen: dark ? #7b86eb : #606bd4;
+    out property <color> pen-badge: #606bd4;
+    out property <color> on-pen: #fdfcf8;
+    out property <color> ok: dark ? #a8bda0 : #2c5a45;
+    out property <color> danger: dark ? #cd7c5c : #c2412d;
+    out property <color> on-danger: dark ? #12213a : #ffffff;
     out property <color> code-mark: #606bd4;
     out property <color> line: ink.with-alpha(dark ? 0.16 : 0.13);
 
@@ -25,13 +28,14 @@ export global SfTheme {
     out property <color> shade: dark ? #040614 : ink;
     out property <color> tint: gold.with-alpha(dark ? 0.18 : 0.15);
     out property <color> ok-tint: ok.with-alpha(dark ? 0.18 : 0.13);
-    out property <color> danger-tint: danger.with-alpha(dark ? 0.18 : 0.12);
+    out property <color> danger-tint: danger.with-alpha(dark ? 0.16 : 0.11);
     out property <color> code-tint: code-mark.with-alpha(dark ? 0.24 : 0.14);
-    out property <color> pen-fill: pen.with-alpha(0.16);
-    out property <color> pen-fill-active: pen.with-alpha(0.26);
+    out property <color> pen-fill: pen.with-alpha(dark ? 0.16 : 0.12);
+    out property <color> pen-fill-active: pen.with-alpha(dark ? 0.24 : 0.18);
 
     out property <color> glass-frosted: dark ? #0f1b30b8 : #fdfcf8c2;
     out property <color> glass-solid: dark ? #0f1b30e6 : #fdfcf8ee;
+    out property <color> surface-panel: dark ? #12203af5 : #f6f3eaf5;
     out property <color> glass-line: ink.with-alpha(dark ? 0.20 : 0.16);
 
     out property <length> curve-panel: 22px;
@@ -99,7 +103,8 @@ export component SfButton inherits Rectangle {
 
     height: 32px;
     min-width: txt.preferred-width + root.pad-x * 2;
-    border-radius: SfTheme.curve-pill;
+    preferred-width: txt.preferred-width + root.pad-x * 2;
+    border-radius: self.height / 2;
     property <bool> is-filled: root.primary && root.enabled;
     opacity: root.is-pressed ? 0.88 : root.enabled || root.primary ? 1.0 : 0.45;
     background: root.is-filled ? SfTheme.gold
@@ -108,8 +113,8 @@ export component SfButton inherits Rectangle {
         : root.is-hovered ? SfTheme.hover
         : SfTheme.field;
     border-width: root.is-filled ? 0px : 1px;
-    border-color: root.danger ? SfTheme.danger
-        : root.active ? SfTheme.gold
+    border-color: root.danger ? SfTheme.danger.with-alpha(root.is-hovered ? 1.0 : 0.55)
+        : root.active ? SfTheme.gold.with-alpha(0.70)
         : SfTheme.line;
 
     accessible-role: button;
@@ -117,13 +122,14 @@ export component SfButton inherits Rectangle {
 
     txt := Text {
         x: root.pad-x;
+        y: 0px;
         width: max(0px, parent.width - root.pad-x * 2);
         height: parent.height;
         text: root.label;
         color: root.is-filled ? SfTheme.on-gold
             : root.primary ? SfTheme.muted
-            : root.danger ? (root.is-hovered ? #ffffff : SfTheme.danger)
-            : root.active ? SfTheme.gold
+            : root.danger ? (root.is-hovered ? SfTheme.on-danger : SfTheme.danger)
+            : root.active ? SfTheme.gold-ink
             : SfTheme.ink;
         font-size: root.font-size;
         font-weight: root.primary || root.active ? 700 : 600;
@@ -143,18 +149,21 @@ export component SfButton inherits Rectangle {
 
 export component SfBadge inherits Rectangle {
     in property <int> number: 1;
-    in property <color> fill: SfTheme.on-gold;
-    in property <color> ink: SfTheme.gold;
-    in property <color> ring: SfTheme.pen;
+    in property <color> fill: SfTheme.pen-badge;
+    in property <color> ink: SfTheme.on-pen;
+    in property <color> ring: transparent;
+    in property <length> ring-width: 0px;
 
     width: 24px;
     height: 24px;
     border-radius: self.height / 2;
     background: root.fill;
-    border-width: 1.5px;
+    border-width: root.ring-width;
     border-color: root.ring;
 
     Text {
+        x: 0px;
+        y: 0px;
         width: parent.width;
         height: parent.height;
         text: "" + root.number;
@@ -178,8 +187,8 @@ export component SfField inherits Rectangle {
     height: 36px;
     border-radius: 12px;
     background: SfTheme.field;
-    border-width: input.has-focus ? 1.5px : 1px;
-    border-color: input.has-focus ? SfTheme.gold : SfTheme.line;
+    border-width: 1px;
+    border-color: input.has-focus ? SfTheme.field-focus : SfTheme.line;
 
     if root.value == "" : Text {
         x: 12px;

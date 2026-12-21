@@ -12,13 +12,18 @@ pub const MUTED_DARK_HEX: &str = "#aeb6c8";
 pub const MUTED_LIGHT_HEX: &str = "#5b5672";
 pub const GOLD_HEX: &str = "#e9c46a";
 pub const ON_GOLD_HEX: &str = "#12213a";
-pub const PEN_HEX: &str = "#ff4f2b";
-pub const OK_DARK_HEX: &str = "#34d399";
+pub const PEN_HEX: &str = "#606bd4";
+pub const PEN_DARK_HEX: &str = "#7b86eb";
+pub const PEN_LIGHT_HEX: &str = "#606bd4";
+pub const ON_PEN_HEX: &str = "#fdfcf8";
+pub const OK_DARK_HEX: &str = "#a8bda0";
 pub const OK_LIGHT_HEX: &str = "#2c5a45";
-pub const DANGER_DARK_HEX: &str = "#f43f5e";
+pub const DANGER_DARK_HEX: &str = "#cd7c5c";
 pub const DANGER_LIGHT_HEX: &str = "#c2412d";
 pub const CODE_MARK_HEX: &str = "#606bd4";
-pub const GOLD_INK_LIGHT_HEX: &str = "#7a5a0c";
+pub const GOLD_INK_LIGHT_HEX: &str = "#7a5a12";
+pub const SURFACE_PANEL_DARK_HEX: &str = "#12203af5";
+pub const SURFACE_PANEL_LIGHT_HEX: &str = "#f6f3eaf5";
 pub const GLASS_FROSTED_DARK_HEX: &str = "#0f1b30b8";
 pub const GLASS_FROSTED_LIGHT_HEX: &str = "#fdfcf8c2";
 pub const GLASS_SOLID_DARK_HEX: &str = "#0f1b30e6";
@@ -57,7 +62,7 @@ pub const fn palette(dark: bool) -> ThemePalette {
             muted: MUTED_DARK_HEX,
             gold: GOLD_HEX,
             on_gold: ON_GOLD_HEX,
-            pen: PEN_HEX,
+            pen: PEN_DARK_HEX,
             ok: OK_DARK_HEX,
             danger: DANGER_DARK_HEX,
             code_mark: CODE_MARK_HEX,
@@ -72,7 +77,7 @@ pub const fn palette(dark: bool) -> ThemePalette {
             muted: MUTED_LIGHT_HEX,
             gold: GOLD_HEX,
             on_gold: ON_GOLD_HEX,
-            pen: PEN_HEX,
+            pen: PEN_LIGHT_HEX,
             ok: OK_LIGHT_HEX,
             danger: DANGER_LIGHT_HEX,
             code_mark: CODE_MARK_HEX,
@@ -125,12 +130,16 @@ mod tests {
             MUTED_LIGHT_HEX,
             GOLD_HEX,
             ON_GOLD_HEX,
-            PEN_HEX,
+            PEN_DARK_HEX,
+            PEN_LIGHT_HEX,
+            ON_PEN_HEX,
             OK_DARK_HEX,
             OK_LIGHT_HEX,
             DANGER_DARK_HEX,
             DANGER_LIGHT_HEX,
             CODE_MARK_HEX,
+            SURFACE_PANEL_DARK_HEX,
+            SURFACE_PANEL_LIGHT_HEX,
         ] {
             assert!(
                 source.contains(hex),

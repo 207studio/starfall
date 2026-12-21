@@ -148,6 +148,7 @@ export component SfIconButton inherits Rectangle {
     in property <bool> danger: false;
     in property <bool> active: false;
     in property <bool> primary: false;
+    in property <bool> subtle: false;
     in property <length> size: 32px;
     in property <length> icon-size: 16px;
     callback clicked();
@@ -164,7 +165,10 @@ export component SfIconButton inherits Rectangle {
         : root.is-pressed ? SfTheme.selected
         : root.active ? SfTheme.tint
         : root.is-hovered ? SfTheme.hover
+        : root.subtle ? SfTheme.field
         : transparent;
+    border-width: root.subtle && !root.primary ? 1px : 0px;
+    border-color: SfTheme.line;
 
     accessible-role: button;
     accessible-label: root.label;
@@ -183,6 +187,7 @@ export component SfIconButton inherits Rectangle {
         color: root.primary ? SfTheme.on-gold
             : root.danger && root.is-hovered ? SfTheme.danger
             : root.active ? SfTheme.gold-ink
+            : root.subtle && !root.is-hovered && !root.is-pressed ? SfTheme.muted
             : SfTheme.ink;
     }
 

@@ -34,6 +34,13 @@ unsafe extern "C" {
     fn AXUIElementCopyActionNames(element: Ref, names: *mut Ref) -> i32;
     fn AXUIElementPerformAction(element: Ref, action: Ref) -> i32;
     fn AXUIElementSetAttributeValue(element: Ref, attribute: Ref, value: Ref) -> i32;
+    fn AXUIElementIsAttributeSettable(element: Ref, attribute: Ref, settable: *mut bool) -> i32;
+    fn AXUIElementCopyElementAtPosition(
+        application: Ref,
+        x: f32,
+        y: f32,
+        element: *mut Ref,
+    ) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: Ref, kind: u32, dest: *mut c_void) -> bool;
 }
@@ -41,6 +48,7 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFBundleCopyInfoDictionaryForURL(url: Ref) -> Ref;
+    fn CFEqual(a: Ref, b: Ref) -> bool;
 }
 
 #[link(name = "ImageIO", kind = "framework")]
@@ -550,6 +558,17 @@ impl Element {
             children_count,
         }
     }
+    fn is_settable(&self, key: &str) -> bool {
+        let mut settable = false;
+        unsafe {
+            AXUIElementIsAttributeSettable(
+                self.raw(),
+                CFString::new(key).as_CFTypeRef(),
+                &mut settable,
+            ) == 0
+                && settable
+        }
+    }
     fn action(&self, cmd: &ActionCommand) -> Option<&'static str> {
         use ActionCommand::*;
         let set = |key: &str, v: Ref| unsafe {
@@ -569,11 +588,53 @@ impl Element {
             }
             TypeRef { text, .. } => {
                 let _ = set("AXFocused", CFBoolean::true_value().as_CFTypeRef());
+                let before = self.value_text("AXValue");
+                if before.as_deref().is_some_and(|s| !s.is_empty())
+                    && self.is_settable("AXSelectedText")
+                    && set("AXSelectedText", CFString::new(text).as_CFTypeRef())
+                    && self.value_text("AXValue") != before
+                {
+                    return Some("AXValue");
+                }
                 set("AXValue", CFString::new(text).as_CFTypeRef()).then_some("AXValue")
             }
             _ => None,
         }
     }
+}
+
+fn all_windows_for_app(app: &Element) -> Vec<Element> {
+    let mut windows: Vec<Element> = Vec::new();
+    let mut push = |candidate: Element| {
+        if !windows
+            .iter()
+            .any(|existing| unsafe { CFEqual(existing.raw(), candidate.raw()) })
+        {
+            windows.push(candidate);
+        }
+    };
+    for attr in ["AXFocusedWindow", "AXMainWindow"] {
+        if let Some(win) = app.get(attr).ok().and_then(Element::from) {
+            push(win);
+        }
+    }
+    if let Some(focused) = app.get("AXFocusedUIElement").ok().and_then(Element::from)
+        && let Some(win) = focused.get("AXWindow").ok().and_then(Element::from)
+    {
+        push(win);
+    }
+    if let Some(arr) = app
+        .get("AXWindows")
+        .ok()
+        .and_then(|v| v.downcast_into::<CFArray>())
+    {
+        for raw in arr.iter() {
+            if let Some(win) = Element::from(unsafe { CFType::wrap_under_get_rule(*raw) }) {
+                push(win);
+            }
+        }
+    }
+    windows
 }
 
 fn focused_pid() -> Option<u32> {
@@ -591,26 +652,23 @@ fn walk(pid: u32, budget: usize) -> Result<Vec<(UiNode, Element)>> {
         unsafe { AXIsProcessTrusted() },
         "accessibility permission required"
     );
+    if budget == 0 {
+        return Ok(Vec::new());
+    }
     let app = unsafe { owned(AXUIElementCreateApplication(pid.try_into()?)) }
         .and_then(Element::from)
         .context("AX application unavailable")?;
-    let root = app
-        .get("AXFocusedWindow")
-        .ok()
-        .and_then(Element::from)
-        .or_else(|| app.get("AXMainWindow").ok().and_then(Element::from))
-        .or_else(|| {
-            app.get("AXWindows")
-                .ok()
-                .and_then(|v| v.downcast_into::<CFArray>())
-                .and_then(|arr| {
-                    arr.iter()
-                        .next()
-                        .and_then(|r| Element::from(unsafe { CFType::wrap_under_get_rule(*r) }))
-                })
-        })
-        .unwrap_or(app);
-    let mut pending = VecDeque::from([root]);
+    let roots = all_windows_for_app(&app);
+    let root_clones: Vec<CFType> = if roots.len() > 1 {
+        roots.iter().map(|e| e.0.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut pending = if roots.is_empty() {
+        VecDeque::from([app])
+    } else {
+        VecDeque::from(roots)
+    };
     let mut result = Vec::new();
     while let Some(element) = pending.pop_front() {
         let children = element
@@ -623,12 +681,19 @@ fn walk(pid: u32, budget: usize) -> Result<Vec<(UiNode, Element)>> {
             && let Some(children) = children
         {
             let remaining = budget.saturating_sub(result.len() + pending.len() + 1);
-            pending.extend(
-                children
-                    .iter()
-                    .take(remaining)
-                    .filter_map(|r| Element::from(unsafe { CFType::wrap_under_get_rule(*r) })),
-            );
+            if remaining > 0 {
+                pending.extend(
+                    children
+                        .iter()
+                        .filter_map(|r| Element::from(unsafe { CFType::wrap_under_get_rule(*r) }))
+                        .filter(|child| {
+                            !root_clones
+                                .iter()
+                                .any(|r| unsafe { CFEqual(r.as_CFTypeRef(), child.raw()) })
+                        })
+                        .take(remaining),
+                );
+            }
         }
         result.push((node, element));
         if result.len() >= budget {
@@ -816,6 +881,7 @@ fn masks(ids: &[String]) -> Result<Vec<Rect>> {
 pub struct MacOsBackend {
     seq: AtomicU64,
     inputs: Mutex<Inputs>,
+    ax_lock: Mutex<()>,
 }
 
 impl MacOsBackend {
@@ -866,62 +932,66 @@ impl OsBackend for MacOsBackend {
             unsafe { AXIsProcessTrusted() },
             "accessibility permission required"
         );
-        let windows = self.windows(app)?;
-        let (w, nodes) = match target(&windows) {
-            Ok(w) => {
-                let nodes = walk(w.pid, limit(max_nodes))?
-                    .into_iter()
-                    .map(|(n, _)| n)
-                    .collect();
-                (w.clone(), nodes)
-            }
-            Err(err) if app.is_some() => return Err(err),
-            Err(_) => {
-                let main_d = display(CGDisplay::main().id);
-                let screen_rect = Rect::new(
-                    main_d.origin_x,
-                    main_d.origin_y,
-                    main_d.width_pt as u32,
-                    main_d.height_pt as u32,
-                );
-                if let Some(pid) = focused_pid() {
-                    let nodes: Vec<UiNode> = walk(pid, limit(max_nodes))
-                        .unwrap_or_default()
+        let (w, nodes) = {
+            let _ax = self.ax_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let windows = self.windows(app)?;
+            match target(&windows) {
+                Ok(w) => {
+                    let nodes = walk(w.pid, limit(max_nodes))?
                         .into_iter()
                         .map(|(n, _)| n)
                         .collect();
-                    let bounds = nodes
-                        .first()
-                        .filter(|n| n.bounds.area() > 0)
-                        .map(|n| n.bounds)
-                        .unwrap_or(screen_rect);
-                    let owner_name = app_bundle_stem(pid).unwrap_or_else(|| format!("pid-{pid}"));
-                    let title = nodes.first().map(|n| n.name.clone()).unwrap_or_default();
-                    (
-                        WindowInfo {
-                            pid,
-                            owner_name,
-                            title,
-                            bounds,
-                            layer: 0,
-                            is_target: true,
-                            is_own: pid == std::process::id(),
-                        },
-                        nodes,
-                    )
-                } else {
-                    (
-                        WindowInfo {
-                            pid: 0,
-                            owner_name: "Desktop".into(),
-                            title: "Desktop".into(),
-                            bounds: screen_rect,
-                            layer: 0,
-                            is_target: true,
-                            is_own: false,
-                        },
-                        Vec::new(),
-                    )
+                    (w.clone(), nodes)
+                }
+                Err(err) if app.is_some() => return Err(err),
+                Err(_) => {
+                    let main_d = display(CGDisplay::main().id);
+                    let screen_rect = Rect::new(
+                        main_d.origin_x,
+                        main_d.origin_y,
+                        main_d.width_pt as u32,
+                        main_d.height_pt as u32,
+                    );
+                    if let Some(pid) = focused_pid() {
+                        let nodes: Vec<UiNode> = walk(pid, limit(max_nodes))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect();
+                        let bounds = nodes
+                            .first()
+                            .filter(|n| n.bounds.area() > 0)
+                            .map(|n| n.bounds)
+                            .unwrap_or(screen_rect);
+                        let owner_name =
+                            app_bundle_stem(pid).unwrap_or_else(|| format!("pid-{pid}"));
+                        let title = nodes.first().map(|n| n.name.clone()).unwrap_or_default();
+                        (
+                            WindowInfo {
+                                pid,
+                                owner_name,
+                                title,
+                                bounds,
+                                layer: 0,
+                                is_target: true,
+                                is_own: pid == std::process::id(),
+                            },
+                            nodes,
+                        )
+                    } else {
+                        (
+                            WindowInfo {
+                                pid: 0,
+                                owner_name: "Desktop".into(),
+                                title: "Desktop".into(),
+                                bounds: screen_rect,
+                                layer: 0,
+                                is_target: true,
+                                is_own: false,
+                            },
+                            Vec::new(),
+                        )
+                    }
                 }
             }
         };
@@ -997,150 +1067,154 @@ impl OsBackend for MacOsBackend {
         }
 
         let desktop_wide = mode == InputMode::Drive && app.is_none();
-        let pid = if let Some(target_app) = app {
-            let windows = self.windows(Some(target_app))?;
-            target(&windows)?.pid
-        } else if resolved.is_some() {
-            tree.map(|t| t.app_pid)
-                .filter(|&p| p > 0)
-                .or_else(focused_pid)
-                .unwrap_or(0)
-        } else {
-            focused_pid()
-                .or_else(|| {
-                    self.windows(None)
-                        .ok()
-                        .and_then(|ws| target(&ws).ok().map(|w| w.pid))
-                })
-                .unwrap_or(0)
-        };
-        if !desktop_wide {
-            ensure!(pid > 0, "target application has no visible window");
-            ensure!(tree.is_none_or(|t| t.app_pid == pid), "target PID changed");
-        }
-
-        let mut path = points(cmd, node);
-        let mut live_element = None;
-        if let Some((index, n)) = resolved {
-            ensure!(pid > 0, "reference requires a running target application");
-            let scan_limit = (index + 48).clamp(128, 1500);
-            let walked = walk(pid, scan_limit)?;
-            let matched = walked
-                .get(index)
-                .filter(|(live, _)| same_node(live, n))
-                .map(|_| index)
-                .or_else(|| {
-                    let mut hits = walked
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (live, _))| matches_node_relaxed(live, n));
-                    let first = hits.next().map(|(i, _)| i)?;
-                    hits.next().is_none().then_some(first)
-                });
-            let Some(pos) = matched else {
-                return Ok(ExecOutcome::refused(
-                    "stale UI reference; re-observe the updated window or use coordinates",
-                ));
+        let (pid, point) = {
+            let _ax = self.ax_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let pid = if let Some(target_app) = app {
+                let windows = self.windows(Some(target_app))?;
+                target(&windows)?.pid
+            } else if resolved.is_some() {
+                tree.map(|t| t.app_pid)
+                    .filter(|&p| p > 0)
+                    .or_else(focused_pid)
+                    .unwrap_or(0)
+            } else {
+                focused_pid()
+                    .or_else(|| {
+                        self.windows(None)
+                            .ok()
+                            .and_then(|ws| target(&ws).ok().map(|w| w.pid))
+                    })
+                    .unwrap_or(0)
             };
-            let (live, element) = walked.into_iter().nth(pos).context("missing live element")?;
-            if mode == InputMode::Background
-                && let Some(via) = element.action(cmd)
-            {
-                return Ok(ExecOutcome::success(via, path.last().copied()));
+            if !desktop_wide {
+                ensure!(pid > 0, "target application has no visible window");
+                ensure!(tree.is_none_or(|t| t.app_pid == pid), "target PID changed");
             }
-            if live.bounds.area() > 0 {
-                path = vec![center(live.bounds)];
-            } else if let Some(via) = element.action(cmd) {
-                return Ok(ExecOutcome::success(via, None));
-            } else {
-                return Ok(ExecOutcome::refused("reference has no clickable bounds"));
-            }
-            live_element = Some(element);
-        }
-        if matches!(cmd, ActionCommand::HoldMouse { .. }) {
-            path.push(if mode == InputMode::Background {
-                let fallback_center = self
-                    .windows(app)
-                    .ok()
-                    .and_then(|ws| target(&ws).ok().map(|w| center(w.bounds)))
-                    .unwrap_or(Point { x: 0, y: 0 });
-                inputs
-                    .pointer
-                    .filter(|(owner, _)| *owner == pid)
-                    .map(|(_, p)| p)
-                    .unwrap_or(fallback_center)
-            } else {
-                cursor()?
-            });
-        }
-        if mode == InputMode::Drive {
-            let stack = self.windows(None)?;
-            if desktop_wide {
-                if resolved.is_some() && pid > 0 && focused_pid() != Some(pid) {
-                    let _ = activate_pid(pid);
-                }
-                let displays = self.displays()?;
-                for &p in &path {
-                    let on_display = displays.iter().any(|d| {
-                        contains(
-                            Rect::new(
-                                d.origin_x,
-                                d.origin_y,
-                                d.width_pt as u32,
-                                d.height_pt as u32,
-                            ),
-                            p,
-                        )
+
+            let mut path = points(cmd, node);
+            let mut live_element = None;
+            if let Some((index, n)) = resolved {
+                ensure!(pid > 0, "reference requires a running target application");
+                let scan_limit = (index + 48).clamp(128, 1500);
+                let walked = walk(pid, scan_limit)?;
+                let matched = walked
+                    .get(index)
+                    .filter(|(live, _)| same_node(live, n))
+                    .map(|_| index)
+                    .or_else(|| {
+                        let mut hits = walked
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (live, _))| matches_node_relaxed(live, n));
+                        let first = hits.next().map(|(i, _)| i)?;
+                        hits.next().is_none().then_some(first)
                     });
-                    if !on_display {
-                        return Ok(ExecOutcome::refused(format!(
-                            "point ({},{}) is outside active display bounds",
-                            p.x, p.y
-                        )));
-                    }
-                    if let Some(hit) = stack.iter().find(|w| contains(w.bounds, p))
-                        && excluded(&hit.owner_name, &[])
-                    {
-                        return Ok(ExecOutcome::refused(format!(
-                            "target occluded by protected app {}",
-                            hit.owner_name
-                        )));
-                    }
-                }
-                if let Some(element) = &live_element
-                    && let Some(&p) = path.last()
-                    && blocked(&stack, pid, p).is_some()
+                let Some(pos) = matched else {
+                    return Ok(ExecOutcome::refused(
+                        "stale UI reference; re-observe the updated window or use coordinates",
+                    ));
+                };
+                let (live, element) =
+                    walked.into_iter().nth(pos).context("missing live element")?;
+                if mode == InputMode::Background
                     && let Some(via) = element.action(cmd)
                 {
-                    return Ok(ExecOutcome::success(via, Some(p)));
+                    return Ok(ExecOutcome::success(via, path.last().copied()));
                 }
-            } else {
-                if focused_pid() != Some(pid) {
-                    let _ = activate_pid(pid);
+                if live.bounds.area() > 0 {
+                    path = vec![center(live.bounds)];
+                } else if let Some(via) = element.action(cmd) {
+                    return Ok(ExecOutcome::success(via, None));
+                } else {
+                    return Ok(ExecOutcome::refused("reference has no clickable bounds"));
                 }
+                live_element = Some(element);
+            }
+            if matches!(cmd, ActionCommand::HoldMouse { .. }) {
+                path.push(if mode == InputMode::Background {
+                    let fallback_center = self
+                        .windows(app)
+                        .ok()
+                        .and_then(|ws| target(&ws).ok().map(|w| center(w.bounds)))
+                        .unwrap_or(Point { x: 0, y: 0 });
+                    inputs
+                        .pointer
+                        .filter(|(owner, _)| *owner == pid)
+                        .map(|(_, p)| p)
+                        .unwrap_or(fallback_center)
+                } else {
+                    cursor()?
+                });
+            }
+            if mode == InputMode::Drive {
                 let stack = self.windows(None)?;
-                for &p in &path {
-                    if let Some(out) = blocked(&stack, pid, p) {
-                        if let Some(element) = &live_element
-                            && let Some(via) = element.action(cmd)
-                        {
-                            return Ok(ExecOutcome::success(via, Some(p)));
+                if desktop_wide {
+                    if resolved.is_some() && pid > 0 && focused_pid() != Some(pid) {
+                        let _ = activate_pid(pid);
+                    }
+                    let displays = self.displays()?;
+                    for &p in &path {
+                        let on_display = displays.iter().any(|d| {
+                            contains(
+                                Rect::new(
+                                    d.origin_x,
+                                    d.origin_y,
+                                    d.width_pt as u32,
+                                    d.height_pt as u32,
+                                ),
+                                p,
+                            )
+                        });
+                        if !on_display {
+                            return Ok(ExecOutcome::refused(format!(
+                                "point ({},{}) is outside active display bounds",
+                                p.x, p.y
+                            )));
                         }
-                        return Ok(out);
+                        if let Some(hit) = stack.iter().find(|w| contains(w.bounds, p))
+                            && excluded(&hit.owner_name, &[])
+                        {
+                            return Ok(ExecOutcome::refused(format!(
+                                "target occluded by protected app {}",
+                                hit.owner_name
+                            )));
+                        }
+                    }
+                    if let Some(element) = &live_element
+                        && let Some(&p) = path.last()
+                        && blocked(&stack, pid, p).is_some()
+                        && let Some(via) = element.action(cmd)
+                    {
+                        return Ok(ExecOutcome::success(via, Some(p)));
+                    }
+                } else {
+                    if focused_pid() != Some(pid) {
+                        let _ = activate_pid(pid);
+                    }
+                    let stack = self.windows(None)?;
+                    for &p in &path {
+                        if let Some(out) = blocked(&stack, pid, p) {
+                            if let Some(element) = &live_element
+                                && let Some(via) = element.action(cmd)
+                            {
+                                return Ok(ExecOutcome::success(via, Some(p)));
+                            }
+                            return Ok(out);
+                        }
+                    }
+                    if (path.is_empty() || matches!(cmd, ActionCommand::TypeRef { .. }))
+                        && focused_pid() != Some(pid)
+                    {
+                        return Ok(ExecOutcome::refused("keyboard target is not frontmost"));
                     }
                 }
-                if (path.is_empty() || matches!(cmd, ActionCommand::TypeRef { .. }))
-                    && focused_pid() != Some(pid)
-                {
-                    return Ok(ExecOutcome::refused("keyboard target is not frontmost"));
-                }
             }
-        }
+            (pid, path.last().copied())
+        };
         let route = Route {
             pid: pid.try_into()?,
             background: mode == InputMode::Background,
         };
-        let point = path.last().copied();
         inputs.dispatch(cmd, route, point)?;
         if mode == InputMode::Background
             && let Some(p) = point
@@ -1151,6 +1225,64 @@ impl OsBackend for MacOsBackend {
     }
     fn release_all(&self) -> Result<()> {
         self.inputs.lock().unwrap().release_all()
+    }
+    fn fast_window_probe(&self, _target_app: Option<&str>) -> Option<WindowProbe> {
+        let windows = window_stack(Some("")).ok()?;
+        let mut visible = windows
+            .iter()
+            .filter(|w| w.layer == 0 && w.bounds.area() > 0 && !w.owner_name.is_empty());
+        let front = visible.next()?;
+        let visible_count = 1 + visible.count();
+        Some(WindowProbe {
+            frontmost_pid: front.pid,
+            visible_count,
+            frontmost_bounds: front.bounds,
+        })
+    }
+    fn inspect_point(
+        &self,
+        point: Point,
+        target_app: Option<&str>,
+    ) -> Option<BTreeMap<String, String>> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        let _ax = self.ax_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pid = if let Some(app_name) = target_app {
+            let windows = window_stack(Some(app_name)).ok()?;
+            target(&windows).ok()?.pid
+        } else {
+            focused_pid().or_else(|| {
+                window_stack(Some("")).ok().and_then(|ws| {
+                    ws.into_iter()
+                        .find(|w| w.layer == 0 && w.bounds.area() > 0 && !w.owner_name.is_empty())
+                        .map(|w| w.pid)
+                })
+            })?
+        };
+        if pid == 0 {
+            return None;
+        }
+        if app_bundle_stem(pid)
+            .as_deref()
+            .is_some_and(|s| excluded(s, &[]))
+            || bundle_id(pid).as_deref().is_some_and(|s| excluded(s, &[]))
+        {
+            return None;
+        }
+        let app = unsafe { owned(AXUIElementCreateApplication(pid.try_into().ok()?)) }
+            .and_then(Element::from)?;
+        let mut raw = null();
+        let status = unsafe {
+            AXUIElementCopyElementAtPosition(app.raw(), point.x as f32, point.y as f32, &mut raw)
+        };
+        if status != 0 {
+            return None;
+        }
+        let element = unsafe { owned(raw) }.and_then(Element::from)?;
+        let mut node = element.node(0, 0);
+        node.ref_id.clear();
+        Some(inspect_summary(&node))
     }
 }
 
@@ -1600,10 +1732,31 @@ mod tests {
             }
             Err(error) => return Err(error),
         };
+        if windows
+            .iter()
+            .any(|w| w.layer == 0 && w.bounds.area() > 0 && !w.owner_name.is_empty())
+        {
+            let probe = os
+                .fast_window_probe(None)
+                .expect("expected fast_window_probe when layer-0 windows exist");
+            assert!(probe.frontmost_pid > 0);
+            assert!(probe.visible_count >= 1);
+            assert!(probe.frontmost_bounds.area() > 0);
+        }
         if permissions.accessibility && windows.iter().any(|w| w.is_target) {
             let tree = os.capture_tree(None, 16)?;
             assert!(tree.nodes.len() <= 16);
             assert!(tree.nodes.iter().all(|n| !n.secure || n.value.is_none()));
+            if let Some(w) = windows.iter().find(|w| w.is_target && w.bounds.area() > 0)
+                && let Some(info) = os.inspect_point(center(w.bounds), None)
+            {
+                assert!(info.contains_key("role"));
+                assert!(info.contains_key("bounds"));
+                assert!(
+                    info.get("secure").map(String::as_str) != Some("true")
+                        || !info.contains_key("value")
+                );
+            }
         }
         Ok(())
     }

@@ -36,6 +36,13 @@ pub struct WindowInfo {
     pub is_own: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowProbe {
+    pub frontmost_pid: u32,
+    pub visible_count: usize,
+    pub frontmost_bounds: Rect,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub ok: bool,
@@ -66,6 +73,18 @@ pub trait OsBackend: Send + Sync {
         target_app: Option<&str>,
     ) -> Result<ExecOutcome>;
     fn release_all(&self) -> Result<()>;
+    fn fast_window_probe(&self, target_app: Option<&str>) -> Option<WindowProbe> {
+        let _ = target_app;
+        None
+    }
+    fn inspect_point(
+        &self,
+        point: Point,
+        target_app: Option<&str>,
+    ) -> Option<BTreeMap<String, String>> {
+        let _ = (point, target_app);
+        None
+    }
 }
 
 pub fn window_summaries(windows: &[WindowInfo]) -> Vec<WindowSummary> {
@@ -109,13 +128,40 @@ fn limit(max_nodes: usize) -> usize {
 fn snapshot(
     window: &WindowInfo,
     display: DisplayInfo,
-    nodes: Vec<UiNode>,
+    mut nodes: Vec<UiNode>,
     seq: u64,
     timestamp_ms: i64,
 ) -> Result<UiTreeSnapshot> {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    for node in &mut nodes {
+        if node.secure {
+            node.value = None;
+        }
+    }
     let mut hasher = DefaultHasher::new();
-    serde_json::to_vec(&(window.pid, &window.title, &display, &nodes))?.hash(&mut hasher);
+    window.pid.hash(&mut hasher);
+    window.title.hash(&mut hasher);
+    display.id.hash(&mut hasher);
+    display.width_px.hash(&mut hasher);
+    display.height_px.hash(&mut hasher);
+    display.width_pt.to_bits().hash(&mut hasher);
+    display.height_pt.to_bits().hash(&mut hasher);
+    display.scale_factor.to_bits().hash(&mut hasher);
+    display.origin_x.hash(&mut hasher);
+    display.origin_y.hash(&mut hasher);
+    nodes.len().hash(&mut hasher);
+    for node in &nodes {
+        node.ref_id.hash(&mut hasher);
+        node.role.hash(&mut hasher);
+        node.name.hash(&mut hasher);
+        node.value.hash(&mut hasher);
+        node.bounds.hash(&mut hasher);
+        node.enabled.hash(&mut hasher);
+        node.focused.hash(&mut hasher);
+        node.secure.hash(&mut hasher);
+        node.actions.hash(&mut hasher);
+        node.children_count.hash(&mut hasher);
+    }
     Ok(UiTreeSnapshot {
         epoch: window.pid.into(),
         seq,
@@ -127,6 +173,26 @@ fn snapshot(
         nodes,
         hash: format!("{:016x}", hasher.finish()),
     })
+}
+
+fn inspect_summary(node: &UiNode) -> BTreeMap<String, String> {
+    let mut info = BTreeMap::new();
+    if !node.ref_id.is_empty() {
+        info.insert("ref".into(), node.ref_id.clone());
+    }
+    info.insert("role".into(), node.role.short_tag().into());
+    info.insert("name".into(), node.name.clone());
+    if !node.secure
+        && let Some(value) = &node.value
+        && !value.is_empty()
+    {
+        info.insert("value".into(), value.clone());
+    }
+    if node.secure {
+        info.insert("secure".into(), "true".into());
+    }
+    info.insert("bounds".into(), serde_json::json!(node.bounds).to_string());
+    info
 }
 
 fn excluded(owner: &str, ids: &[String]) -> bool {
@@ -219,7 +285,9 @@ fn node_for<'a>(
     tree: Option<&'a UiTreeSnapshot>,
 ) -> Result<Option<(usize, &'a UiNode)>> {
     match cmd {
-        ActionCommand::Click { count: 0, .. } | ActionCommand::ClickRef { count: 0, .. } => {
+        ActionCommand::Click { count: 0, .. }
+        | ActionCommand::ClickRef { count: 0, .. }
+        | ActionCommand::ClickTarget { count: 0, .. } => {
             anyhow::bail!("click count must be positive")
         }
         ActionCommand::Press { keys } if keys.is_empty() => anyhow::bail!("empty key chord"),
@@ -619,5 +687,127 @@ mod desktop {
             }
             result
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_window() -> WindowInfo {
+        WindowInfo {
+            pid: 42,
+            owner_name: "Directory".into(),
+            title: "Contacts".into(),
+            bounds: Rect::new(0, 0, 800, 600),
+            layer: 0,
+            is_target: true,
+            is_own: false,
+        }
+    }
+
+    fn sample_node(ref_id: &str, secure: bool, value: Option<&str>) -> UiNode {
+        UiNode {
+            ref_id: ref_id.into(),
+            role: UiRole::TextField,
+            name: "Field".into(),
+            value: value.map(str::to_owned),
+            bounds: Rect::new(10, 20, 100, 30),
+            enabled: true,
+            focused: false,
+            secure,
+            actions: vec!["AXValue".into()],
+            children_count: 0,
+        }
+    }
+
+    #[test]
+    fn snapshot_hash_is_stable_sensitive_and_strips_secure_values() -> Result<()> {
+        let win = sample_window();
+        let display = DisplayInfo::default();
+        let base_nodes = vec![
+            sample_node("@e1", false, Some("hello")),
+            sample_node("@e2", true, Some("secret-one")),
+        ];
+        let a = snapshot(&win, display.clone(), base_nodes.clone(), 1, 100)?;
+        let b = snapshot(&win, display.clone(), base_nodes, 99, 9999)?;
+        assert_eq!(a.hash.len(), 16);
+        assert!(a.hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(a.hash, b.hash);
+        assert_eq!(a.nodes[1].value, None);
+
+        let diff_secret = snapshot(
+            &win,
+            display.clone(),
+            vec![
+                sample_node("@e1", false, Some("hello")),
+                sample_node("@e2", true, Some("secret-two")),
+            ],
+            2,
+            200,
+        )?;
+        assert_eq!(a.hash, diff_secret.hash);
+        assert_eq!(diff_secret.nodes[1].value, None);
+
+        let diff_value = snapshot(
+            &win,
+            display.clone(),
+            vec![
+                sample_node("@e1", false, Some("world")),
+                sample_node("@e2", true, None),
+            ],
+            3,
+            300,
+        )?;
+        assert_ne!(a.hash, diff_value.hash);
+
+        let mut diff_win = win.clone();
+        diff_win.title = "Updated".into();
+        assert_ne!(
+            a.hash,
+            snapshot(&diff_win, display.clone(), a.nodes.clone(), 4, 400)?.hash
+        );
+
+        let mut diff_display = display.clone();
+        diff_display.scale_factor = 2.0;
+        assert_ne!(
+            a.hash,
+            snapshot(&win, diff_display, a.nodes.clone(), 5, 500)?.hash
+        );
+
+        let mut diff_bounds = a.nodes.clone();
+        diff_bounds[0].bounds.x += 1;
+        assert_ne!(a.hash, snapshot(&win, display, diff_bounds, 6, 600)?.hash);
+
+        let secure_summary = inspect_summary(&sample_node("@e2", true, Some("leaked-secret")));
+        assert_eq!(secure_summary.get("value"), None);
+        assert_eq!(secure_summary.get("secure").map(String::as_str), Some("true"));
+        assert!(!format!("{secure_summary:?}").contains("leaked-secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn node_for_rejects_zero_count_click_target() {
+        let err = node_for(
+            &ActionCommand::ClickTarget {
+                target: "Search".into(),
+                button: MouseButton::Left,
+                count: 0,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("positive"));
+        assert!(
+            node_for(
+                &ActionCommand::ClickTarget {
+                    target: "Search".into(),
+                    button: MouseButton::Left,
+                    count: 1,
+                },
+                None,
+            )
+            .is_ok()
+        );
     }
 }

@@ -310,6 +310,34 @@ impl OsBackend for MockOsBackend {
         s.mouse = None;
         Ok(())
     }
+    fn fast_window_probe(&self, target_app: Option<&str>) -> Option<WindowProbe> {
+        let windows = self.windows(target_app).ok()?;
+        let mut visible = windows
+            .iter()
+            .filter(|w| w.bounds.area() > 0 && !w.owner_name.is_empty());
+        let front = visible.next()?;
+        let visible_count = 1 + visible.count();
+        Some(WindowProbe {
+            frontmost_pid: front.pid,
+            visible_count,
+            frontmost_bounds: front.bounds,
+        })
+    }
+    fn inspect_point(
+        &self,
+        point: Point,
+        target_app: Option<&str>,
+    ) -> Option<BTreeMap<String, String>> {
+        let s = self.state.lock().unwrap();
+        let windows = s.windows(target_app);
+        target(&windows).ok()?;
+        let node = s
+            .nodes()
+            .into_iter()
+            .filter(|n| contains(n.bounds, point))
+            .min_by_key(|n| n.bounds.area())?;
+        Some(inspect_summary(&node))
+    }
 }
 
 #[cfg(test)]
@@ -515,6 +543,76 @@ mod tests {
         let masked = os.capture_screen(None, &["Directory".into()])?;
         let offset = 100 * masked.bytes_per_row + 100 * 4;
         assert_eq!(&masked.bgra[offset..offset + 4], &[0, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_window_probe_detects_occlusion_and_window_count_changes() {
+        let os = MockOsBackend::new();
+        let initial = os.fast_window_probe(None).expect("initial probe");
+        assert_eq!(initial.frontmost_pid, 42);
+        assert_eq!(initial.visible_count, 1);
+        assert_eq!(initial.frontmost_bounds, APP);
+
+        os.set_occluder(true);
+        let occluded = os.fast_window_probe(Some("Directory")).expect("occluded probe");
+        assert_ne!(occluded, initial);
+        assert_eq!(occluded.frontmost_pid, 77);
+        assert_eq!(occluded.visible_count, 2);
+        assert_eq!(occluded.frontmost_bounds, Rect::new(300, 90, 500, 80));
+
+        os.set_occluder(false);
+        assert_eq!(os.fast_window_probe(None), Some(initial));
+    }
+
+    #[test]
+    fn inspect_point_hits_node_and_redacts_secure_fields() -> Result<()> {
+        let os = MockOsBackend::new();
+        let tree = os.capture_tree(None, 0)?;
+        let secret = "super-secret-pass";
+        os.execute(
+            &TypeRef {
+                target_ref: "@e1".into(),
+                text: "Ada".into(),
+            },
+            Background,
+            Some(&tree),
+            None,
+        )?;
+        os.execute(
+            &TypeRef {
+                target_ref: "@e3".into(),
+                text: secret.into(),
+            },
+            Background,
+            Some(&tree),
+            None,
+        )?;
+
+        let search = os
+            .inspect_point(FIELDS[0].2.center(), Some("Directory"))
+            .expect("search field hit");
+        assert_eq!(search.get("ref").map(String::as_str), Some("@e1"));
+        assert_eq!(search.get("role").map(String::as_str), Some("search"));
+        assert_eq!(search.get("name").map(String::as_str), Some("Search"));
+        assert_eq!(search.get("value").map(String::as_str), Some("Ada"));
+        assert!(search.contains_key("bounds"));
+
+        let password = os
+            .inspect_point(FIELDS[2].2.center(), None)
+            .expect("password field hit");
+        assert_eq!(password.get("ref").map(String::as_str), Some("@e3"));
+        assert_eq!(password.get("role").map(String::as_str), Some("input"));
+        assert_eq!(password.get("name").map(String::as_str), Some("Password"));
+        assert_eq!(password.get("value"), None);
+        assert_eq!(password.get("secure").map(String::as_str), Some("true"));
+        assert!(!format!("{password:?}").contains(secret));
+
+        assert_eq!(os.inspect_point(Point { x: 0, y: 0 }, None), None);
+        assert_eq!(
+            os.inspect_point(FIELDS[0].2.center(), Some("Missing")),
+            None
+        );
         Ok(())
     }
 }

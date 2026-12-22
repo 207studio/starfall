@@ -7,7 +7,6 @@ license = "Apache-2.0"
 [dependencies]
 sf-protocol = { path = "../sf-protocol" }
 sf-os = { path = "../sf-os" }
-sf-perception = { path = "../sf-perception" }
 sf-safety = { path = "../sf-safety" }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }

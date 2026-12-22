@@ -4054,7 +4054,6 @@ name = "sf-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "nix",
  "serde",
  "serde_json",
@@ -4072,7 +4071,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sf-os",
- "sf-perception",
  "sf-protocol",
  "sf-safety",
  "tokio",
@@ -4173,7 +4171,6 @@ dependencies = [
 name = "sf-safety"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "serde",
  "serde_json",
  "sf-protocol",

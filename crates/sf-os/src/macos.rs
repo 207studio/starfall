@@ -54,6 +54,11 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CFBundleCopyInfoDictionaryForURL(url: Ref) -> Ref;
     fn CFEqual(a: Ref, b: Ref) -> bool;
+    fn CFPreferencesGetAppBooleanValue(
+        key: Ref,
+        application_id: Ref,
+        key_exists_and_has_valid_format: *mut bool,
+    ) -> bool;
 }
 
 #[link(name = "ImageIO", kind = "framework")]
@@ -418,29 +423,115 @@ fn set_ax_bool(el: &Element, attr: &str, value: bool) -> bool {
     }
 }
 
-fn ensure_enhanced_ax(app: &Element, pid: u32) -> bool {
+fn voiceover_on() -> bool {
+    let mut exists = false;
+    let enabled = unsafe {
+        CFPreferencesGetAppBooleanValue(
+            CFString::new("voiceOverOnOffKey").as_CFTypeRef(),
+            CFString::new("com.apple.universalaccess").as_CFTypeRef(),
+            &mut exists,
+        )
+    };
+    exists && enabled
+}
+
+struct MacAxTarget<'a>(&'a Element);
+
+impl AxFlagTarget for MacAxTarget<'_> {
+    fn flag(&self, attr: &str) -> Option<bool> {
+        self.0
+            .get(attr)
+            .ok()
+            .and_then(|v| v.downcast_into::<CFBoolean>())
+            .map(bool::from)
+    }
+
+    fn set_flag(&self, attr: &str, value: bool) -> bool {
+        set_ax_bool(self.0, attr, value)
+    }
+}
+
+fn mark_manual_ax_seen(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    {
-        let mut seen = enhanced_ax_pids()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if seen.contains(&pid) {
-            return false;
-        }
-        if seen.len() >= ENHANCED_AX_CACHE_LIMIT {
-            seen.clear();
-        }
-        seen.insert(pid);
+    let mut seen = enhanced_ax_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&pid) {
+        return false;
     }
-    let mut enabled = false;
-    for attr in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
-        if set_ax_bool(app, attr, true) {
-            enabled = true;
+    if seen.len() >= ENHANCED_AX_CACHE_LIMIT {
+        seen.clear();
+    }
+    seen.insert(pid)
+}
+
+fn launch_behind_macos(raw: &str) -> ExecOutcome {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ExecOutcome::refused("application name is empty");
+    }
+    let canonical = canonical_app_name(trimmed);
+    if let Ok(Some((pid, _, _))) = find_running_app(trimmed) {
+        let mut out = ExecOutcome::success("open_app", None);
+        out.observed.insert("app".into(), canonical.to_owned());
+        out.observed.insert("pid".into(), pid.to_string());
+        out.observed.insert("behind".into(), "true".into());
+        return out;
+    }
+    let mut last_err = String::new();
+    let mut launched = false;
+    if trimmed.contains('.') && !trimmed.contains(char::is_whitespace) {
+        match launch_app_cmd(&["-g", "-b", trimmed]) {
+            Ok(()) => launched = true,
+            Err(e) => last_err = e,
         }
     }
-    enabled
+    if !launched {
+        match launch_app_cmd(&["-g", "-a", trimmed]) {
+            Ok(()) => launched = true,
+            Err(e) => last_err = e,
+        }
+    }
+    if !launched && !canonical.eq_ignore_ascii_case(trimmed) {
+        match launch_app_cmd(&["-g", "-a", canonical]) {
+            Ok(()) => launched = true,
+            Err(e) => last_err = e,
+        }
+    }
+    if !launched {
+        let path = find_installed_app(canonical).or_else(|| find_installed_app(trimmed));
+        if let Some(app_path) = path
+            && let Some(path_str) = app_path.to_str()
+        {
+            match launch_app_cmd(&["-g", path_str]) {
+                Ok(()) => launched = true,
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    if !launched {
+        return ExecOutcome::refused(format!(
+            "could not launch application behind {trimmed:?}: {last_err}"
+        ));
+    }
+    let mut matched_pid = None;
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < deadline {
+        if let Ok(Some((pid, _, _))) = find_running_app(trimmed) {
+            matched_pid = Some(pid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut out = ExecOutcome::success("open_app", None);
+    out.observed.insert("app".into(), canonical.to_owned());
+    out.observed.insert("behind".into(), "true".into());
+    if let Some(pid) = matched_pid {
+        out.observed.insert("pid".into(), pid.to_string());
+    }
+    out
 }
 
 fn poll_until(timeout: Duration, interval: Duration, mut check: impl FnMut() -> bool) -> bool {
@@ -800,6 +891,7 @@ fn display(id: u32) -> DisplayInfo {
     }
 }
 
+#[derive(Clone)]
 struct Element(CFType);
 
 impl Element {
@@ -1031,7 +1123,9 @@ fn walk(pid: u32, budget: usize) -> Result<Vec<(UiNode, Element)>> {
     let app = unsafe { owned(AXUIElementCreateApplication(pid.try_into()?)) }
         .and_then(Element::from)
         .context("AX application unavailable")?;
-    if ensure_enhanced_ax(&app, pid) {
+    let ax_target = MacAxTarget(&app);
+    let _enhance_guard = AxEnhanceGuard::acquire(&ax_target, mark_manual_ax_seen(pid), voiceover_on());
+    if _enhance_guard.enabled_now() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let roots = all_windows_for_app(&app);
@@ -1041,7 +1135,7 @@ fn walk(pid: u32, budget: usize) -> Result<Vec<(UiNode, Element)>> {
         Vec::new()
     };
     let mut pending: VecDeque<(Element, Option<usize>, u16)> = if roots.is_empty() {
-        VecDeque::from([(app, None, 0)])
+        VecDeque::from([(app.clone(), None, 0)])
     } else {
         roots.into_iter().map(|e| (e, None, 0)).collect()
     };
@@ -1442,7 +1536,13 @@ impl OsBackend for MacOsBackend {
         let cmd = keystrokes_for_secure_fields(cmd, node);
         let cmd = cmd.as_ref();
         match cmd {
+            ActionCommand::OpenApp { app: target_name } if mode == InputMode::Background => {
+                return Ok(launch_behind_macos(target_name));
+            }
             ActionCommand::OpenApp { app: target_name } => return Ok(open_app_macos(target_name)),
+            ActionCommand::FocusApp { .. } if mode == InputMode::Background => {
+                return Ok(ExecOutcome::needs_front("focusing an app"));
+            }
             ActionCommand::FocusApp { app: target_name } => return focus_app_macos(target_name),
             ActionCommand::OpenUrl { url } => return Ok(open_url_macos(url)),
             _ => {}
@@ -1529,9 +1629,7 @@ impl OsBackend for MacOsBackend {
                     ActionCommand::Paste { .. } | ActionCommand::PasteRef { .. }
                 )
             {
-                return Ok(ExecOutcome::refused(
-                    "background mode never touches the clipboard; use paste @eN on an editable field or drive mode",
-                ));
+                return Ok(ExecOutcome::needs_front("clipboard paste"));
             }
             if matches!(cmd, ActionCommand::HoldMouse { .. }) {
                 path.push(if mode == InputMode::Background {
@@ -1664,7 +1762,10 @@ impl OsBackend for MacOsBackend {
         }
         let app = unsafe { owned(AXUIElementCreateApplication(pid.try_into().ok()?)) }
             .and_then(Element::from)?;
-        if ensure_enhanced_ax(&app, pid) {
+        let ax_target = MacAxTarget(&app);
+        let _enhance_guard =
+            AxEnhanceGuard::acquire(&ax_target, mark_manual_ax_seen(pid), voiceover_on());
+        if _enhance_guard.enabled_now() {
             std::thread::sleep(Duration::from_millis(20));
         }
         let mut raw = null();

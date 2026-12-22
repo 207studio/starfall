@@ -7,10 +7,16 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+pub mod behind;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod desktop;
 pub mod mock;
+pub mod rpc;
 pub mod scenario;
+pub use behind::{
+    AX_ENHANCED_ATTR, AX_MANUAL_ATTR, AxEnhanceGuard, AxEnhanceStatus, AxFlagTarget,
+    BehindBackend, NEEDS_FRONT_CODE, behind_refusal_for,
+};
 pub use mock::MockOsBackend;
 pub use scenario::{ScenarioBackend, ScenarioConfig};
 #[cfg(target_os = "linux")]
@@ -30,7 +36,7 @@ pub struct RawFrame {
     pub timestamp_ms: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WindowInfo {
     pub pid: u32,
     pub owner_name: String,
@@ -41,14 +47,14 @@ pub struct WindowInfo {
     pub is_own: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WindowProbe {
     pub frontmost_pid: u32,
     pub visible_count: usize,
     pub frontmost_bounds: Rect,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecOutcome {
     pub ok: bool,
     pub outcome: DispatchOutcome,
@@ -541,6 +547,13 @@ impl ExecOutcome {
 
     pub fn refused(error: impl Into<String>) -> Self {
         Self::not_dispatched("blocked", error)
+    }
+
+    pub fn needs_front(what: &str) -> Self {
+        Self::not_dispatched(
+            NEEDS_FRONT_CODE,
+            format!("{NEEDS_FRONT_CODE}: {what} needs the app in front"),
+        )
     }
 
     fn local(cmd: &ActionCommand, mode: InputMode, node: Option<&UiNode>) -> Option<Self> {

@@ -349,19 +349,21 @@ mod tests {
 
     #[test]
     fn scenario_backend_supports_occlusion_focus_steal_and_injected_unknown_outcome() {
-        let mut cfg = ScenarioConfig::default();
-        cfg.focus_steal_after_step = Some((
-            2,
-            WindowInfo {
-                pid: 9999,
-                owner_name: "Stealer".into(),
-                title: "Popup".into(),
-                bounds: Rect::new(0, 0, 500, 500),
-                layer: 0,
-                is_target: false,
-                is_own: false,
-            },
-        ));
+        let cfg = ScenarioConfig {
+            focus_steal_after_step: Some((
+                2,
+                WindowInfo {
+                    pid: 9999,
+                    owner_name: "Stealer".into(),
+                    title: "Popup".into(),
+                    bounds: Rect::new(0, 0, 500, 500),
+                    layer: 0,
+                    is_target: false,
+                    is_own: false,
+                },
+            )),
+            ..Default::default()
+        };
         let backend = ScenarioBackend::new(cfg, sample_nodes());
         let tree = backend.capture_tree(None, 0).unwrap();
         assert_eq!(tree.nodes[1].parent, Some(0));

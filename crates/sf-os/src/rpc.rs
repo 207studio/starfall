@@ -78,7 +78,7 @@ pub enum OsRpcRequest {
     Execute {
         cmd: ActionCommand,
         mode: InputMode,
-        tree: Option<UiTreeSnapshot>,
+        tree: Option<Box<UiTreeSnapshot>>,
         target_app: Option<String>,
     },
     ReleaseAll,
@@ -150,7 +150,7 @@ pub fn dispatch_rpc(backend: &dyn OsBackend, req: OsRpcRequest) -> OsRpcResponse
             mode,
             tree,
             target_app,
-        } => match backend.execute(&cmd, mode, tree.as_ref(), target_app.as_deref()) {
+        } => match backend.execute(&cmd, mode, tree.as_deref(), target_app.as_deref()) {
             Ok(outcome) => OsRpcResponse::Executed { outcome },
             Err(e) => OsRpcResponse::Error {
                 message: e.to_string(),
@@ -214,7 +214,7 @@ mod tests {
                     count: 1,
                 },
                 mode: InputMode::Background,
-                tree: Some(tree),
+                tree: Some(Box::new(tree)),
                 target_app: None,
             },
         );

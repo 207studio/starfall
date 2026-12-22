@@ -906,6 +906,31 @@ pub struct TaskRunRequest {
     pub computer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_profile: Option<StepProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotated_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotated_regions: Vec<Rect>,
+}
+
+impl Default for TaskRunRequest {
+    fn default() -> Self {
+        Self {
+            task: String::new(),
+            mode: InputMode::default(),
+            engine: None,
+            model: None,
+            target_app: None,
+            max_turns: default_max_turns(),
+            max_turns_hard: None,
+            max_context_tokens: None,
+            stagnation_limit: None,
+            resume_run_id: None,
+            computer_id: None,
+            step_profile: None,
+            annotated_targets: Vec::new(),
+            annotated_regions: Vec::new(),
+        }
+    }
 }
 
 const fn default_max_turns() -> u32 {

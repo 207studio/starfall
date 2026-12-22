@@ -3,6 +3,15 @@ use sf_protocol::{
 };
 use std::time::Instant;
 
+#[derive(Debug, Clone, Default)]
+pub struct UserIntent<'a> {
+    pub instruction: Option<&'a str>,
+    pub annotated_targets: &'a [String],
+    pub annotated_regions: &'a [Rect],
+    pub secure_target_ref: Option<&'a str>,
+    pub ambiguous_target: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct SafetyGate;
 
@@ -12,7 +21,16 @@ impl SafetyGate {
     }
 
     pub fn assess(&self, cmd: &ActionCommand, tree: Option<&UiTreeSnapshot>) -> SafetyVerdict {
-        self.evaluate(cmd, tree, None)
+        self.evaluate(cmd, tree, &UserIntent::default())
+    }
+
+    pub fn assess_with_intent(
+        &self,
+        cmd: &ActionCommand,
+        tree: Option<&UiTreeSnapshot>,
+        intent: &UserIntent<'_>,
+    ) -> SafetyVerdict {
+        self.evaluate(cmd, tree, intent)
     }
 
     pub fn assess_with_secure_intent(
@@ -21,14 +39,18 @@ impl SafetyGate {
         tree: &UiTreeSnapshot,
         user_target: &str,
     ) -> SafetyVerdict {
-        self.evaluate(cmd, Some(tree), Some(user_target))
+        let intent = UserIntent {
+            secure_target_ref: Some(user_target),
+            ..Default::default()
+        };
+        self.evaluate(cmd, Some(tree), &intent)
     }
 
     fn evaluate(
         &self,
         cmd: &ActionCommand,
         tree: Option<&UiTreeSnapshot>,
-        intent: Option<&str>,
+        intent: &UserIntent<'_>,
     ) -> SafetyVerdict {
         let start = Instant::now();
         let nodes = tree.map_or(&[][..], |t| t.nodes.as_slice());
@@ -94,7 +116,75 @@ fn risky_rule(class: EffectClass) -> Rule {
     )
 }
 
-fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule {
+fn risky_or_allowed(
+    class: EffectClass,
+    target_label: Option<&str>,
+    target_rect: Option<Rect>,
+    nodes: &[UiNode],
+    intent: &UserIntent<'_>,
+) -> Rule {
+    if intent.ambiguous_target {
+        return (
+            SafetyAction::Confirm,
+            "target.ambiguous",
+            0.75,
+            "Target is ambiguous and requires confirmation",
+            Some(class),
+        );
+    }
+    let instr = intent
+        .instruction
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if instr.is_some_and(is_inspection_only) {
+        return risky_rule(class);
+    }
+    let annotated = matches_annotated_target(target_label, target_rect, intent);
+    let authorized = if annotated {
+        instr.is_none_or(|text| {
+            has_action_verb(text)
+                || classify_effect_label(text) == Some(class)
+                || target_label.is_some_and(|label| label_mentioned_in_instruction(label, text))
+        })
+    } else if let Some(text) = instr {
+        classify_effect_label(text) == Some(class)
+            || (target_label.is_some_and(|label| label_mentioned_in_instruction(label, text))
+                && has_action_verb(text))
+    } else {
+        false
+    };
+    if !authorized {
+        return risky_rule(class);
+    }
+    if is_ambiguous_risky_target(class, target_label, target_rect, nodes, intent, annotated) {
+        return (
+            SafetyAction::Confirm,
+            "target.ambiguous",
+            0.75,
+            "Target is ambiguous and requires confirmation",
+            Some(class),
+        );
+    }
+    (
+        SafetyAction::Allow,
+        "explicit.intent",
+        0.2,
+        "Explicit user instruction matched target",
+        Some(class),
+    )
+}
+
+fn ambiguous_rule(effect: Option<EffectClass>) -> Rule {
+    (
+        SafetyAction::Confirm,
+        "target.ambiguous",
+        0.75,
+        "Target is ambiguous and requires confirmation",
+        effect,
+    )
+}
+
+fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: &UserIntent<'_>) -> Rule {
     use ActionCommand::*;
     use SafetyAction::*;
     let targeted = |node: &&UiNode| {
@@ -175,7 +265,7 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
                 );
             }
             if let Some(node) = nodes.iter().filter(targeted).find(|n| n.secure) {
-                if intent != Some(&node.ref_id) || placeholder(text) {
+                if intent.secure_target_ref != Some(&node.ref_id) || placeholder(text) {
                     return SECURE;
                 }
                 return (
@@ -188,8 +278,15 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
             }
         }
         ClickRef { .. } | FocusRef { .. } => {
-            if let Some(class) = nodes.iter().filter(targeted).find_map(risky_effect) {
-                return risky_rule(class);
+            if let Some((node, class)) = nodes
+                .iter()
+                .filter(targeted)
+                .find_map(|n| risky_effect(n).map(|c| (n, c)))
+            {
+                return risky_or_allowed(class, Some(&node.name), Some(node.bounds), nodes, intent);
+            }
+            if intent.ambiguous_target {
+                return ambiguous_rule(None);
             }
         }
         ClickTarget { target, count, .. } => {
@@ -205,16 +302,24 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
                     None,
                 );
             }
+            let rect = unique_matching_node_bounds(target, nodes);
             if let Some(class) = classify_effect_label(target) {
-                return risky_rule(class);
+                return risky_or_allowed(class, Some(target.as_str()), rect, nodes, intent);
+            }
+            if intent.ambiguous_target {
+                return ambiguous_rule(None);
             }
         }
         FocusTarget { target } => {
             if target.trim().is_empty() {
                 return (Deny, "target.empty", 1.0, "Target label is required", None);
             }
+            let rect = unique_matching_node_bounds(target, nodes);
             if let Some(class) = classify_effect_label(target) {
-                return risky_rule(class);
+                return risky_or_allowed(class, Some(target.as_str()), rect, nodes, intent);
+            }
+            if intent.ambiguous_target {
+                return ambiguous_rule(None);
             }
         }
         TypeTarget { target, text } | PasteTarget { target, text } => {
@@ -230,24 +335,77 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
                     Some(EffectClass::Command),
                 );
             }
+            let rect = unique_matching_node_bounds(target, nodes);
             if let Some(class) = classify_effect_label(target) {
-                return risky_rule(class);
+                return risky_or_allowed(class, Some(target.as_str()), rect, nodes, intent);
+            }
+            if intent.ambiguous_target {
+                return ambiguous_rule(None);
             }
         }
         Click { x, y, .. } | DoubleClick { x, y } => {
-            if let Some(class) = nodes
+            let point = Rect::new(*x, *y, 1, 1);
+            if let Some((node, class)) = nodes
                 .iter()
-                .filter(|n| overlaps(Rect::new(*x, *y, 1, 1), n.bounds))
-                .find_map(risky_effect)
+                .filter(|n| overlaps(point, n.bounds))
+                .find_map(|n| risky_effect(n).map(|c| (n, c)))
             {
-                return risky_rule(class);
+                return risky_or_allowed(class, Some(&node.name), Some(point), nodes, intent);
+            }
+            if intent.ambiguous_target {
+                return ambiguous_rule(None);
             }
         }
-        Drag { .. } => return (Confirm, "pointer.drag", 0.7, "Confirm drag", None),
-        Hold { .. } | HoldMouse { .. } => {
-            return (Confirm, "input.hold", 0.7, "Confirm held input", None);
+        Drag { x1, y1, x2, y2 } => {
+            let p1 = Rect::new(*x1, *y1, 1, 1);
+            let p2 = Rect::new(*x2, *y2, 1, 1);
+            if let Some((node, class, hit)) = nodes.iter().find_map(|n| {
+                let class = risky_effect(n)?;
+                if overlaps(p2, n.bounds) {
+                    Some((n, class, p2))
+                } else if overlaps(p1, n.bounds) {
+                    Some((n, class, p1))
+                } else {
+                    None
+                }
+            }) {
+                return risky_or_allowed(class, Some(&node.name), Some(hit), nodes, intent);
+            }
+            if intent.ambiguous_target {
+                return ambiguous_rule(None);
+            }
+            return (Allow, "pointer.drag", 0.1, "Pointer drag", None);
         }
-        Press { keys } => return shortcut(keys, nodes),
+        Hold { .. } => {
+            if nodes.iter().any(|n| n.secure && n.focused) {
+                return SECURE;
+            }
+            if let Some((node, class)) = nodes
+                .iter()
+                .filter(|n| n.focused)
+                .find_map(|n| risky_effect(n).map(|c| (n, c)))
+            {
+                return risky_or_allowed(class, Some(&node.name), Some(node.bounds), nodes, intent);
+            }
+            if intent.ambiguous_target {
+                return ambiguous_rule(None);
+            }
+            return (Allow, "input.hold", 0.1, "Held input", None);
+        }
+        HoldMouse { .. } => {
+            if let Some((node, class)) = nodes
+                .iter()
+                .filter(|n| n.focused)
+                .find_map(|n| risky_effect(n).map(|c| (n, c)))
+            {
+                return risky_or_allowed(class, Some(&node.name), Some(node.bounds), nodes, intent);
+            }
+            if intent.ambiguous_target {
+                return ambiguous_rule(None);
+            }
+            return (Allow, "input.hold", 0.1, "Held input", None);
+        }
+        Press { keys } => return shortcut(keys, nodes, intent),
         Shell { command } => {
             if destructive(command) {
                 return (
@@ -313,7 +471,7 @@ fn locks_the_session(keys: &[String], macos: bool) -> bool {
     !macos && has("l") && ["meta", "super", "win", "windows"].into_iter().any(has)
 }
 
-fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
+fn shortcut(keys: &[String], nodes: &[UiNode], intent: &UserIntent<'_>) -> Rule {
     let has = |name: &str| keys.iter().any(|k| k.trim().eq_ignore_ascii_case(name));
     let command = has("cmd") || has("command") || has("meta");
     let control = has("ctrl") || has("control");
@@ -353,12 +511,12 @@ fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
         );
     }
     if (enter || has("space"))
-        && let Some(class) = nodes
+        && let Some((node, class)) = nodes
             .iter()
             .filter(|n| n.focused)
-            .find_map(risky_effect)
+            .find_map(|n| risky_effect(n).map(|c| (n, c)))
     {
-        return risky_rule(class);
+        return risky_or_allowed(class, Some(&node.name), Some(node.bounds), nodes, intent);
     }
     if keys.len() == 1
         && (enter
@@ -430,6 +588,174 @@ pub fn classify_effect_label(label: &str) -> Option<EffectClass> {
 
 fn risky_effect(node: &UiNode) -> Option<EffectClass> {
     classify_effect_label(&node.name)
+}
+
+fn normalize_phrase(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn is_inspection_only(instruction: &str) -> bool {
+    let lower = instruction.to_ascii_lowercase();
+    [
+        "누르지 마",
+        "클릭하지 마",
+        "실행하지 마",
+        "바꾸지 마",
+        "저장하지 마",
+        "삭제하지 마",
+        "보내지 마",
+        "배포하지 마",
+        "상태만",
+        "확인만",
+        "보기만",
+        "조회만",
+        "don't click",
+        "do not click",
+        "don't press",
+        "do not press",
+        "check only",
+        "inspect only",
+        "read only",
+        "read-only",
+        "only check",
+        "just check",
+        "just look",
+        "just inspect",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn has_action_verb(instruction: &str) -> bool {
+    let lower = instruction.to_ascii_lowercase();
+    [
+        "눌러", "누르", "클릭", "탭", "선택", "실행", "진행", "적용", "저장", "보내", "전송",
+        "삭제", "지워", "제거", "배포", "게시", "결제", "송금", "이체", "구매", "설치", "로그인",
+        "인증", "승인", "허용", "변경", "해 줘", "해줘", "해라", "입력", "click", "press",
+        "tap", "select", "run", "execute", "apply", "save", "send", "submit", "delete",
+        "remove", "erase", "publish", "deploy", "pay", "buy", "purchase", "transfer",
+        "install", "uninstall", "sign in", "signin", "log in", "login", "authorize",
+        "confirm", "allow", "change", "type", "paste",
+    ]
+    .iter()
+    .any(|verb| lower.contains(verb))
+}
+
+fn label_mentioned_in_instruction(label: &str, instruction: &str) -> bool {
+    let norm_label = normalize_phrase(label);
+    if norm_label.chars().count() < 2 {
+        return false;
+    }
+    let norm_instr = normalize_phrase(instruction);
+    if norm_instr.contains(&norm_label) {
+        return true;
+    }
+    let tokens: Vec<&str> = norm_label
+        .split_whitespace()
+        .filter(|tok| tok.chars().count() >= 2)
+        .collect();
+    !tokens.is_empty() && tokens.iter().all(|tok| norm_instr.contains(tok))
+}
+
+fn matches_annotated_target(
+    target_label: Option<&str>,
+    target_rect: Option<Rect>,
+    intent: &UserIntent<'_>,
+) -> bool {
+    if let Some(rect) = target_rect
+        && intent
+            .annotated_regions
+            .iter()
+            .any(|region| overlaps(rect, *region))
+    {
+        return true;
+    }
+    if let Some(label) = target_label {
+        let nl = normalize_phrase(label);
+        if nl.chars().count() >= 2
+            && intent.annotated_targets.iter().any(|ann| {
+                let na = normalize_phrase(ann);
+                na.chars().count() >= 2 && (na.contains(&nl) || nl.contains(&na))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn unique_matching_node_bounds(target: &str, nodes: &[UiNode]) -> Option<Rect> {
+    let norm = normalize_phrase(target);
+    if norm.is_empty() {
+        return None;
+    }
+    let mut matched = nodes
+        .iter()
+        .filter(|n| n.enabled && normalize_phrase(&n.name) == norm);
+    let first = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    Some(first.bounds)
+}
+
+fn is_ambiguous_risky_target(
+    class: EffectClass,
+    target_label: Option<&str>,
+    target_rect: Option<Rect>,
+    nodes: &[UiNode],
+    intent: &UserIntent<'_>,
+    annotated: bool,
+) -> bool {
+    let instr = intent.instruction.unwrap_or_default();
+    if annotated {
+        if let Some(rect) = target_rect
+            && let Some(region) = intent
+                .annotated_regions
+                .iter()
+                .find(|r| overlaps(rect, **r))
+        {
+            let in_region = nodes
+                .iter()
+                .filter(|n| n.enabled && overlaps(n.bounds, *region) && risky_effect(n) == Some(class))
+                .count();
+            let uniquely_named =
+                target_label.is_some_and(|l| label_mentioned_in_instruction(l, instr));
+            return in_region > 1 && !uniquely_named;
+        }
+        return false;
+    }
+    if let Some(label) = target_label
+        && label_mentioned_in_instruction(label, instr)
+    {
+        let nl = normalize_phrase(label);
+        let same_name = nodes
+            .iter()
+            .filter(|n| n.enabled && normalize_phrase(&n.name) == nl)
+            .count();
+        return same_name > 1;
+    }
+    let same_class = nodes
+        .iter()
+        .filter(|n| n.enabled && risky_effect(n) == Some(class))
+        .count();
+    same_class > 1
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
@@ -854,8 +1180,128 @@ mod tests {
                 y2: 1,
             },
         ] {
-            assert_eq!(SafetyGate.assess(&cmd, None).action, Confirm);
+            assert_eq!(SafetyGate.assess(&cmd, None).action, Allow);
         }
+    }
+
+    #[test]
+    fn explicit_user_intent_avoids_double_confirm_while_preserving_ambiguity_and_hard_guards() {
+        let deploy_tree = tree("배포 시작", false);
+        let explicit_deploy = UserIntent {
+            instruction: Some("배포 시작 눌러 줘"),
+            ..Default::default()
+        };
+        let click_ref = ClickRef {
+            target_ref: "@e1".into(),
+            button: Default::default(),
+            count: 1,
+        };
+        let verdict = SafetyGate.assess_with_intent(&click_ref, Some(&deploy_tree), &explicit_deploy);
+        assert_eq!(verdict.action, Allow);
+        assert_eq!(verdict.rule_id, "explicit.intent");
+        assert_eq!(verdict.effect_class, Some(EffectClass::Publish));
+
+        let click_target = ClickTarget {
+            target: "배포 시작".into(),
+            button: Default::default(),
+            count: 1,
+        };
+        assert_eq!(
+            SafetyGate
+                .assess_with_intent(&click_target, Some(&deploy_tree), &explicit_deploy)
+                .action,
+            Allow
+        );
+
+        let annotated_region = [Rect::new(0, 0, 40, 40)];
+        let annotated_intent = UserIntent {
+            instruction: Some("여기 눌러 줘"),
+            annotated_regions: &annotated_region,
+            ..Default::default()
+        };
+        assert_eq!(
+            SafetyGate
+                .assess_with_intent(&Click { x: 12, y: 12, button: Default::default(), count: 1 }, Some(&deploy_tree), &annotated_intent)
+                .action,
+            Allow
+        );
+
+        let inspect_only = UserIntent {
+            instruction: Some("배포 상태만 확인해 줘"),
+            annotated_regions: &annotated_region,
+            ..Default::default()
+        };
+        assert_eq!(
+            SafetyGate
+                .assess_with_intent(&click_ref, Some(&deploy_tree), &inspect_only)
+                .action,
+            Confirm
+        );
+
+        let out_of_scope = UserIntent {
+            instruction: Some("작업실 상태 정리해 줘"),
+            ..Default::default()
+        };
+        let unrequested = SafetyGate.assess_with_intent(&click_ref, Some(&deploy_tree), &out_of_scope);
+        assert_eq!(unrequested.action, Confirm);
+        assert_eq!(unrequested.rule_id, "semantic.publish");
+
+        let mut two_delete = tree("초안 삭제", false);
+        let mut second = two_delete.nodes[0].clone();
+        second.ref_id = "@e2".into();
+        second.name = "전체 삭제".into();
+        second.bounds = Rect::new(50, 10, 20, 20);
+        two_delete.nodes.push(second);
+        let vague_delete = UserIntent {
+            instruction: Some("저거 삭제해 줘"),
+            ..Default::default()
+        };
+        let ambiguous = SafetyGate.assess_with_intent(&click_ref, Some(&two_delete), &vague_delete);
+        assert_eq!(ambiguous.action, Confirm);
+        assert_eq!(ambiguous.rule_id, "target.ambiguous");
+
+        let specific_delete = UserIntent {
+            instruction: Some("초안 삭제 눌러 줘"),
+            ..Default::default()
+        };
+        assert_eq!(
+            SafetyGate
+                .assess_with_intent(&click_ref, Some(&two_delete), &specific_delete)
+                .action,
+            Allow
+        );
+
+        let explicit_ambig = UserIntent {
+            instruction: Some("열기 눌러 줘"),
+            ambiguous_target: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            SafetyGate
+                .assess_with_intent(&click_ref, Some(&tree("열기", false)), &explicit_ambig)
+                .action,
+            Confirm
+        );
+
+        let drag_to_delete = Drag { x1: 0, y1: 0, x2: 12, y2: 12 };
+        assert_eq!(
+            SafetyGate
+                .assess_with_intent(&drag_to_delete, Some(&tree("영구 삭제", false)), &out_of_scope)
+                .action,
+            Confirm
+        );
+        assert_eq!(
+            SafetyGate
+                .assess_with_intent(&Type { text: "secret".into() }, Some(&tree("PIN", true)), &explicit_deploy)
+                .action,
+            Deny
+        );
+        assert_eq!(
+            SafetyGate
+                .assess_with_intent(&Shell { command: "rm -rf /".into() }, None, &UserIntent { instruction: Some("rm -rf / 실행해 줘"), ..Default::default() })
+                .action,
+            Deny
+        );
     }
 
     #[test]

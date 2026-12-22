@@ -30,11 +30,14 @@ jobs:
             ext: ".exe"
             archive: zip
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: 207studio-oss/houston@v1
         with:
           cache-key: starfall-release-${{ matrix.target }}
-          cap: 4G
+          cap: 3G
+          max-sessions: "1"
+          min-free-disk: "1G"
+          fast-linker: ${{ runner.os != 'macOS' && 'true' || 'false' }}
           remote-url: ${{ vars.HSTN_REMOTE_URL }}
           remote-token: ${{ secrets.HSTN_REMOTE_TOKEN }}
           remote-write: "1"
@@ -71,7 +74,7 @@ jobs:
             STAGE_DIR="$stage" ZIP_PATH="dist/starfall-${tag}-${TARGET}.zip" \
               pwsh -NoProfile -Command 'Compress-Archive -Force -Path $env:STAGE_DIR -DestinationPath $env:ZIP_PATH'
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: starfall-${{ matrix.target }}
           path: |
@@ -87,7 +90,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true

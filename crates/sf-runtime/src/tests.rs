@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use crate::AuditPhase;
 use crate::{
-    BrainConfig, ConfirmBroker, ConstellationAuthPolicy, MemoryReceiptSink, Principal,
+    BrainConfig, ConfirmBroker, HostAuthPolicy, MemoryReceiptSink, Principal,
     RuntimeState, StarfallBrain, mcp, mounted_router, mounted_routes, run_benchmarks,
     starfall_router, starfall_routes,
 };
@@ -758,8 +758,8 @@ const OWNER: &str = "Authorization: Bearer owner\r\n";
 const OTHER: &str = "Authorization: Bearer other\r\n";
 const READER: &str = "Cookie: flags=1; cst_session=reader; theme=light\r\n";
 
-fn authenticated_policy() -> ConstellationAuthPolicy {
-    ConstellationAuthPolicy::authenticated(
+fn authenticated_policy() -> HostAuthPolicy {
+    HostAuthPolicy::authenticated(
         "workspace",
         [
             ("owner", "alice", true, true),
@@ -780,6 +780,7 @@ fn authenticated_policy() -> ConstellationAuthPolicy {
         })
         .into(),
     )
+    .with_session_cookie("cst_session")
 }
 
 fn authenticated_client(brain: impl Into<Arc<StarfallBrain>>) -> Client {
@@ -900,7 +901,7 @@ async fn mounted_routes_enforce_auth_json_404_and_ws_reauthorization() -> Result
     use std::sync::atomic::AtomicBool;
 
     struct Revocable {
-        policy: ConstellationAuthPolicy,
+        policy: HostAuthPolicy,
         revoked: AtomicBool,
     }
 
@@ -2322,7 +2323,7 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
         .into();
         let strict_client = Client::start(mounted_router(
             Arc::new(RuntimeState::new(fake.brain.clone())),
-            Arc::new(ConstellationAuthPolicy::authenticated(
+            Arc::new(HostAuthPolicy::authenticated(
                 "workspace",
                 tokens.clone(),
             )),
@@ -3430,17 +3431,17 @@ esac"#,
             let cli = Cli::new(
                 "gemini",
                 r#"receive
-respond 'open \"https://example.com\"\ndone \"submitted\"'
+respond 'open \"https://example.com\"\ndone \"continued\"'
 receive
 case "$frame" in
 *"Partial Replan"*"Completion rejected"*"Do not repeat"*)
-    respond 'open \"https://example.com\"\nclick \".submit\"\ndone \"submitted\"';;
+    respond 'open \"https://example.com\"\nclick \".continue\"\ndone \"continued\"';;
 *) respond 'done \"lost banner\"';;
 esac"#,
             )?;
             let browser = Arc::new(MockBrowserExecutor::new([
                 StepReceipt::success("form"),
-                StepReceipt::success("Thanks for submitting"),
+                StepReceipt::success("Thanks for continuing"),
             ]));
             let gate = CompletionGate::new(PostCondition {
                 expected_text_contains: Some("Thanks".into()),
@@ -3450,7 +3451,7 @@ esac"#,
                 .brain()
                 .with_browser_executor(browser.clone())
                 .with_completion_gate(gate);
-            let status = run(&brain, cli.request("Open https://example.com and submit")).await?;
+            let status = run(&brain, cli.request("Open https://example.com and continue")).await?;
             assert_eq!(status.state, RunState::Done, "{status:?}");
             assert_eq!(
                 browser.calls(),
@@ -3459,10 +3460,186 @@ esac"#,
                         url: "https://example.com".into()
                     },
                     BrowserAction::Click {
-                        selector: ".submit".into()
+                        selector: ".continue".into()
                     },
                 ]
             );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn browser_click_triggers_risk_confirmation_and_surface_policy_blocks_own_url()
+        -> Result<()> {
+            struct DenyOwnUrl;
+            impl crate::SurfacePolicy for DenyOwnUrl {
+                fn check_app(&self, _app_or_bundle: &str) -> crate::SurfaceVerdict {
+                    crate::SurfaceVerdict::Allow
+                }
+                fn check_url(&self, url: &str) -> crate::SurfaceVerdict {
+                    if url.contains("127.0.0.1:4207") {
+                        crate::SurfaceVerdict::deny("own_page", "host page blocked")
+                    } else {
+                        crate::SurfaceVerdict::Allow
+                    }
+                }
+            }
+
+            let cli = Cli::new(
+                "gemini",
+                r#"receive
+respond 'click \"Delete Account\"\ndone \"deleted\"'"#,
+            )?;
+            let browser = Arc::new(MockBrowserExecutor::default());
+            let brain = cli
+                .brain()
+                .with_browser_executor(browser.clone())
+                .with_surface_policy(Arc::new(DenyOwnUrl));
+            let mut events = brain.subscribe();
+            let status = run(
+                &brain,
+                TaskRunRequest {
+                    step_profile: Some(StepProfile::Browser),
+                    ..cli.request("Delete account on browser")
+                },
+            )
+            .await?;
+            assert_eq!(status.state, RunState::Stopped);
+            assert_eq!(status.stop_reason, Some(StopReason::ConfirmationDeclined));
+            assert!(browser.calls().is_empty());
+            let mut saw_delete_effect = false;
+            while let Ok(ev) = events.try_recv() {
+                if let SessionEvent::SafetyChecked { verdict, .. } = ev
+                    && verdict.effect_class == Some(EffectClass::Delete)
+                {
+                    saw_delete_effect = true;
+                }
+            }
+            assert!(saw_delete_effect);
+
+            let own_cli = Cli::new(
+                "gemini",
+                r#"receive
+respond 'open \"http://127.0.0.1:4207/v1/cards\"\ndone \"opened\"'"#,
+            )?;
+            let own_browser = Arc::new(MockBrowserExecutor::default());
+            let own_brain = own_cli
+                .brain()
+                .with_browser_executor(own_browser.clone())
+                .with_surface_policy(Arc::new(DenyOwnUrl));
+            let blocked = run(
+                &own_brain,
+                TaskRunRequest {
+                    step_profile: Some(StepProfile::Browser),
+                    ..own_cli.request("Open http://127.0.0.1:4207/v1/cards")
+                },
+            )
+            .await?;
+            assert_eq!(blocked.state, RunState::Failed);
+            assert_eq!(blocked.stop_reason, Some(StopReason::SafetyDenied));
+            assert!(own_browser.calls().is_empty());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn fill_secret_fails_closed_by_default_and_never_leaks_or_caches_when_wired()
+        -> Result<()> {
+            struct CanaryFiller {
+                secret: &'static str,
+                filled: std::sync::Mutex<Vec<String>>,
+            }
+            impl crate::SecretFiller for CanaryFiller {
+                fn fill(&self, req: &FillRequest) -> std::result::Result<FillReceipt, FillRefusal> {
+                    if req.origin != "claude.ai" {
+                        return Err(FillRefusal::OriginMismatch {
+                            expected: "claude.ai".into(),
+                            actual: req.origin.clone(),
+                        });
+                    }
+                    self.filled
+                        .lock()
+                        .unwrap()
+                        .push(format!("{}:{}:{}", req.target, req.slot.as_str(), self.secret));
+                    Ok(FillReceipt {
+                        slot: req.slot,
+                        origin: req.origin.clone(),
+                        via: "vault".into(),
+                    })
+                }
+            }
+
+            let backend = Arc::new(MockOsBackend::new());
+            let default_brain = StarfallBrain::new(backend.clone(), BrainConfig::default());
+            let denied = default_brain
+                .act(
+                    ActionCommand::FillSecret {
+                        target: "@e3".into(),
+                        slot: SecretSlot::Password,
+                        origin: "claude.ai".into(),
+                    },
+                    InputMode::Background,
+                    Some("Directory".into()),
+                    None,
+                )
+                .await?;
+            assert_eq!(denied.state, RunState::Failed);
+
+            let canary = "CANARY_SECRET_991188";
+            let filler = Arc::new(CanaryFiller {
+                secret: canary,
+                filled: std::sync::Mutex::default(),
+            });
+            let receipts = Arc::new(MemoryReceiptSink::new());
+            let skills = crate::SkillCache::new();
+            let memo = crate::MemoStore::new();
+            let brain = StarfallBrain::new(backend, BrainConfig::default())
+                .with_secret_filler(filler.clone())
+                .with_receipt_sink(receipts.clone())
+                .with_skill_cache(skills.clone())
+                .with_memo_store(memo.clone());
+            let mut events = brain.subscribe();
+            let ok = brain
+                .act(
+                    ActionCommand::FillSecret {
+                        target: "@e3".into(),
+                        slot: SecretSlot::Password,
+                        origin: "claude.ai".into(),
+                    },
+                    InputMode::Background,
+                    Some("Directory".into()),
+                    None,
+                )
+                .await?;
+            assert_eq!(ok.state, RunState::Done);
+            assert_eq!(filler.filled.lock().unwrap().len(), 1);
+            assert_eq!(skills.skill_count(), 0);
+            assert!(memo.is_empty());
+            assert!(!format!("{ok:?}").contains(canary));
+            for receipt in receipts.receipts() {
+                assert!(!format!("{receipt:?}").contains(canary));
+            }
+            while let Ok(ev) = events.try_recv() {
+                assert!(!format!("{ev:?}").contains(canary));
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn persistent_latch_blocks_retries_until_explicit_handback() -> Result<()> {
+            use crate::LatchStore;
+            let latch = Arc::new(crate::MemoryLatchStore::new());
+            latch.pause("bot-a", "latch01", 100)?;
+            let brain = StarfallBrain::new(Arc::new(MockOsBackend::new()), BrainConfig::default())
+                .with_latch_store(latch.clone(), "bot-a");
+            let err = brain
+                .run_task(task("search alpha", InputMode::Drive), None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("human_takeover_paused"), "{err}");
+            latch.clear("bot-a")?;
+            let ok = brain
+                .run_task(task("search alpha", InputMode::Background), None)
+                .await?;
+            assert_eq!(ok.state, RunState::Done);
             Ok(())
         }
 

@@ -253,6 +253,9 @@ pub fn format_step_detail(cmd: &ActionCommand) -> String {
         ActionCommand::FocusApp { app } => format!("focus_app {app:?}"),
         ActionCommand::OpenUrl { url } => format!("open_url {url:?}"),
         ActionCommand::Shell { command } => format!("shell ({} chars)", command.chars().count()),
+        ActionCommand::FillSecret { target, slot, origin } => {
+            format!("fill_secret {target:?} {} {origin:?}", slot.as_str())
+        }
         ActionCommand::ClickTarget { target, count, .. } if *count > 1 => {
             format!("click {target:?} x{count}")
         }
@@ -364,6 +367,9 @@ pub fn command_signature(cmd: &ActionCommand) -> String {
         ActionCommand::OpenUrl { url } => format!("open_url:{url}"),
         ActionCommand::Shell { command } => {
             format!("shell:{:016x}:{}", fnv1a64(command.as_bytes()), command.len())
+        }
+        ActionCommand::FillSecret { target, slot, origin } => {
+            format!("fill_secret:{target}:{}:{origin}", slot.as_str())
         }
         ActionCommand::Screenshot => "screenshot".into(),
         ActionCommand::Say { text } => format!("say:{:016x}", fnv1a64(text.as_bytes())),

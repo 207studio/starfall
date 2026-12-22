@@ -101,6 +101,7 @@ fn has_sensitive_hint(text: &str) -> bool {
 
 fn command_has_sensitive_hint(cmd: &ActionCommand) -> bool {
     match cmd {
+        ActionCommand::FillSecret { .. } => true,
         ActionCommand::Type { text }
         | ActionCommand::TypeRef { text, .. }
         | ActionCommand::TypeTarget { text, .. }

@@ -2,10 +2,9 @@ pub mod adaptive;
 pub mod assessor;
 pub mod bench;
 pub mod brain;
-pub mod constellation;
 pub mod decider;
 pub mod dispatch_shield;
-pub mod display_lock;
+pub mod host_auth;
 pub mod human_input;
 pub mod mcp;
 pub mod memo;
@@ -26,13 +25,12 @@ pub use assessor::{
 };
 pub use bench::{BenchmarkReport, run_benchmarks};
 pub use brain::{BrainConfig, ConfirmBroker, PendingConfirmation, StarfallBrain};
-pub use constellation::{
-    AccessMode, AuditPhase, AuditReceipt, AuthError, ConstellationAuthPolicy, HostAuthorizer,
-    MemoryReceiptSink, Principal, ReceiptSink,
-};
 pub use decider::{DoneCheck, LocalDecider};
 pub use dispatch_shield::{DispatchShield, RaisedShield};
-pub use display_lock::{DisplayLockGuard, DisplayLockTable};
+pub use host_auth::{
+    AccessMode, AuditPhase, AuditReceipt, AuthError, HostAuthPolicy, HostAuthorizer,
+    MemoryReceiptSink, Principal, ReceiptSink,
+};
 pub use human_input::{HumanInputBroker, PendingHumanInput};
 pub use memo::{MemoEntry, MemoKind, MemoStore};
 pub use profile::{
@@ -43,6 +41,13 @@ pub use profile::{
 pub use server::{
     RuntimeState, build_app_router, mounted_router, mounted_routes, serve, starfall_router,
     starfall_routes,
+};
+pub use sf_execution::{
+    AllowAllSurfacePolicy, DenyAllSecretFiller, DesktopLease, DesktopLeaseGuard,
+    DesktopLeaseStartGuard, DisplayLockGuard, DisplayLockTable, FrameAudience, FrameSource,
+    LatchAdmit, LatchRecord, LatchStore, LeaseConflict, LeaseKind, LeaseOwner, MemoryLatchStore,
+    NoopLatchStore, ScopedOsBackend, SecretFiller, SurfacePolicy, SurfaceVerdict, TakeoverMonitor,
+    mask_rects, mask_secure_fields, pointer_taken_over,
 };
 pub use sf_overlay::{OverlayCommand, OverlayHandle, OverlayPhase};
 pub use skill_cache::{SkillCache, SkillRecord, normalize_task_key};

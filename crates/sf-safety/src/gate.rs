@@ -1,4 +1,6 @@
-use sf_protocol::{ActionCommand, Rect, SafetyAction, SafetyVerdict, UiNode, UiTreeSnapshot};
+use sf_protocol::{
+    ActionCommand, EffectClass, Rect, SafetyAction, SafetyVerdict, UiNode, UiTreeSnapshot,
+};
 use std::time::Instant;
 
 #[derive(Debug, Default)]
@@ -30,7 +32,7 @@ impl SafetyGate {
     ) -> SafetyVerdict {
         let start = Instant::now();
         let nodes = tree.map_or(&[][..], |t| t.nodes.as_slice());
-        let (action, rule, risk_score, reason) = if tree.is_some()
+        let (action, rule, risk_score, reason, effect_class) = if tree.is_some()
             && cmd
                 .target_ref()
                 .is_some_and(|id| !nodes.iter().any(|node| node.ref_id == id))
@@ -40,6 +42,7 @@ impl SafetyGate {
                 "target.stale",
                 1.0,
                 "Target is absent from the current snapshot",
+                None,
             )
         } else {
             classify(cmd, nodes, intent)
@@ -49,25 +52,47 @@ impl SafetyGate {
             rule_id: rule.into(),
             risk_score,
             reason: reason.into(),
+            effect_class,
             elapsed_us: start.elapsed().as_micros() as u64,
         }
     }
 }
 
-type Rule = (SafetyAction, &'static str, f32, &'static str);
+type Rule = (
+    SafetyAction,
+    &'static str,
+    f32,
+    &'static str,
+    Option<EffectClass>,
+);
 const SECURE: Rule = (
     SafetyAction::Deny,
     "secure.read",
     1.0,
     "Secure content is protected",
+    None,
 );
-const RISKY: Rule = (
-    SafetyAction::Confirm,
-    "semantic.irreversible",
-    0.9,
-    "Confirm a potentially irreversible action",
-);
-const NAV: Rule = (SafetyAction::Allow, "navigation.safe", 0.0, "Navigation");
+const NAV: Rule = (SafetyAction::Allow, "navigation.safe", 0.0, "Navigation", None);
+
+fn risky_rule(class: EffectClass) -> Rule {
+    let rule_id = match class {
+        EffectClass::Delete => "semantic.delete",
+        EffectClass::Send => "semantic.send",
+        EffectClass::Pay => "semantic.pay",
+        EffectClass::SignIn => "semantic.sign-in",
+        EffectClass::Settings => "semantic.settings",
+        EffectClass::Publish => "semantic.publish",
+        EffectClass::Install => "semantic.install",
+        EffectClass::Command => "semantic.command",
+    };
+    (
+        SafetyAction::Confirm,
+        rule_id,
+        0.9,
+        "Confirm a potentially irreversible action",
+        Some(class),
+    )
+}
 
 fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule {
     use ActionCommand::*;
@@ -76,6 +101,33 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
         cmd.target_ref()
             .map_or(node.focused, |id| id == node.ref_id)
     };
+    if let FillSecret { target, origin, .. } = cmd {
+        if target.trim().is_empty() || origin.trim().is_empty() {
+            return (
+                Deny,
+                "fill_secret.invalid",
+                1.0,
+                "Target and origin are required for secret fill",
+                Some(EffectClass::SignIn),
+            );
+        }
+        for text in [target.as_str(), origin.as_str()] {
+            if nodes.iter().filter(|node| node.secure).any(|node| {
+                node.value
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty() && text.contains(v))
+            }) {
+                return SECURE;
+            }
+        }
+        return (
+            Allow,
+            "secret.fill",
+            0.2,
+            "Delegated host secret fill",
+            Some(EffectClass::SignIn),
+        );
+    }
     let outputs: [Option<&str>; 2] = match cmd {
         Type { text }
         | TypeRef { text, .. }
@@ -114,7 +166,13 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
         }
         Type { text } | TypeRef { text, .. } | Paste { text } | PasteRef { text, .. } => {
             if destructive(text) {
-                return (Deny, "shell.destructive", 1.0, "Destructive shell command");
+                return (
+                    Deny,
+                    "shell.destructive",
+                    1.0,
+                    "Destructive shell command",
+                    Some(EffectClass::Command),
+                );
             }
             if let Some(node) = nodes.iter().filter(targeted).find(|n| n.secure) {
                 if intent != Some(&node.ref_id) || placeholder(text) {
@@ -125,62 +183,98 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
                     "secure.type",
                     0.95,
                     "Confirm user-requested secure input",
+                    Some(EffectClass::SignIn),
                 );
             }
         }
-        ClickRef { .. } | FocusRef { .. } if nodes.iter().filter(targeted).any(risky) => {
-            return RISKY;
+        ClickRef { .. } | FocusRef { .. } => {
+            if let Some(class) = nodes.iter().filter(targeted).find_map(risky_effect) {
+                return risky_rule(class);
+            }
         }
         ClickTarget { target, count, .. } => {
             if target.trim().is_empty() {
-                return (Deny, "target.empty", 1.0, "Target label is required");
+                return (Deny, "target.empty", 1.0, "Target label is required", None);
             }
             if *count == 0 {
-                return (Deny, "click.count", 1.0, "Click count must be positive");
+                return (
+                    Deny,
+                    "click.count",
+                    1.0,
+                    "Click count must be positive",
+                    None,
+                );
             }
-            if risky_label(target) {
-                return RISKY;
+            if let Some(class) = classify_effect_label(target) {
+                return risky_rule(class);
             }
         }
         FocusTarget { target } => {
             if target.trim().is_empty() {
-                return (Deny, "target.empty", 1.0, "Target label is required");
+                return (Deny, "target.empty", 1.0, "Target label is required", None);
             }
-            if risky_label(target) {
-                return RISKY;
+            if let Some(class) = classify_effect_label(target) {
+                return risky_rule(class);
             }
         }
         TypeTarget { target, text } | PasteTarget { target, text } => {
             if target.trim().is_empty() {
-                return (Deny, "target.empty", 1.0, "Target label is required");
+                return (Deny, "target.empty", 1.0, "Target label is required", None);
             }
             if destructive(text) {
-                return (Deny, "shell.destructive", 1.0, "Destructive shell command");
+                return (
+                    Deny,
+                    "shell.destructive",
+                    1.0,
+                    "Destructive shell command",
+                    Some(EffectClass::Command),
+                );
             }
-            if risky_label(target) {
-                return RISKY;
+            if let Some(class) = classify_effect_label(target) {
+                return risky_rule(class);
             }
         }
-        Click { x, y, .. } | DoubleClick { x, y }
-            if nodes
+        Click { x, y, .. } | DoubleClick { x, y } => {
+            if let Some(class) = nodes
                 .iter()
-                .any(|n| overlaps(Rect::new(*x, *y, 1, 1), n.bounds) && risky(n)) =>
-        {
-            return RISKY;
+                .filter(|n| overlaps(Rect::new(*x, *y, 1, 1), n.bounds))
+                .find_map(risky_effect)
+            {
+                return risky_rule(class);
+            }
         }
-        Drag { .. } => return (Confirm, "pointer.drag", 0.7, "Confirm drag"),
+        Drag { .. } => return (Confirm, "pointer.drag", 0.7, "Confirm drag", None),
         Hold { .. } | HoldMouse { .. } => {
-            return (Confirm, "input.hold", 0.7, "Confirm held input");
+            return (Confirm, "input.hold", 0.7, "Confirm held input", None);
         }
         Press { keys } => return shortcut(keys, nodes),
         Shell { command } => {
             if destructive(command) {
-                return (Deny, "shell.destructive", 1.0, "Destructive shell command");
+                return (
+                    Deny,
+                    "shell.destructive",
+                    1.0,
+                    "Destructive shell command",
+                    Some(EffectClass::Command),
+                );
             }
+            return (
+                Allow,
+                "default",
+                0.1,
+                "No restricted action matched",
+                Some(EffectClass::Command),
+            );
         }
         OpenApp { app } | FocusApp { app } => {
             if app.trim().is_empty() {
-                return (Deny, "app.empty", 1.0, "Application name is required");
+                return (
+                    Deny,
+                    "app.empty",
+                    1.0,
+                    "Application name is required",
+                    None,
+                );
             }
             return NAV;
         }
@@ -190,13 +284,14 @@ fn classify(cmd: &ActionCommand, nodes: &[UiNode], intent: Option<&str>) -> Rule
                 return NAV;
             }
             if lower.is_empty() || lower.starts_with("javascript:") || lower.starts_with("data:") {
-                return (Deny, "url.unsafe", 1.0, "Unsafe URL scheme");
+                return (Deny, "url.unsafe", 1.0, "Unsafe URL scheme", None);
             }
             return (
                 Confirm,
                 "url.scheme",
                 0.7,
                 "Confirm opening non-HTTP URL scheme",
+                None,
             );
         }
         Screenshot => return NAV,
@@ -210,6 +305,7 @@ const DEFAULT: Rule = (
     "default",
     0.1,
     "No restricted action matched",
+    None,
 );
 
 fn locks_the_session(keys: &[String], macos: bool) -> bool {
@@ -235,6 +331,7 @@ fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
             "clipboard.paste",
             0.8,
             "Confirm clipboard paste",
+            None,
         );
     }
     if locks_the_session(keys, cfg!(target_os = "macos")) {
@@ -243,6 +340,7 @@ fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
             "keyboard.lock",
             0.9,
             "Confirm locking the screen",
+            Some(EffectClass::Command),
         );
     }
     if (command && (has("q") || delete)) || (alt && has("f4")) || (control && alt && delete) {
@@ -251,10 +349,16 @@ fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
             "keyboard.irreversible",
             0.9,
             "Confirm system shortcut",
+            Some(EffectClass::Command),
         );
     }
-    if (enter || has("space")) && nodes.iter().any(|n| n.focused && risky(n)) {
-        return RISKY;
+    if (enter || has("space"))
+        && let Some(class) = nodes
+            .iter()
+            .filter(|n| n.focused)
+            .find_map(risky_effect)
+    {
+        return risky_rule(class);
     }
     if keys.len() == 1
         && (enter
@@ -287,34 +391,45 @@ fn shortcut(keys: &[String], nodes: &[UiNode]) -> Rule {
     DEFAULT
 }
 
-fn risky_label(label: &str) -> bool {
+pub fn classify_effect_label(label: &str) -> Option<EffectClass> {
     let name = label.to_ascii_lowercase();
-    [
-        "send",
-        "delete",
-        "remove",
-        "erase",
-        "buy",
-        "purchase",
-        "pay",
-        "transfer",
-        "submit",
-        "publish",
-        "terminate",
-        "삭제",
-        "결제",
-        "송금",
-        "이체",
-        "구매",
-        "전송",
-        "게시",
-    ]
-    .iter()
-    .any(|word| name.contains(word))
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if has(&["delete", "remove", "erase", "terminate", "삭제"]) {
+        return Some(EffectClass::Delete);
+    }
+    if has(&["buy", "purchase", "pay", "transfer", "결제", "송금", "이체", "구매"]) {
+        return Some(EffectClass::Pay);
+    }
+    if has(&["send", "submit", "전송"]) {
+        return Some(EffectClass::Send);
+    }
+    if has(&["publish", "deploy", "게시", "배포"]) {
+        return Some(EffectClass::Publish);
+    }
+    if has(&["install", "uninstall", "설치"]) {
+        return Some(EffectClass::Install);
+    }
+    if has(&[
+        "sign in",
+        "sign-in",
+        "signin",
+        "log in",
+        "login",
+        "authorize",
+        "passkey",
+        "로그인",
+        "인증",
+    ]) {
+        return Some(EffectClass::SignIn);
+    }
+    if has(&["revoke", "permissions", "권한", "설정 변경", "설정 저장"]) {
+        return Some(EffectClass::Settings);
+    }
+    None
 }
 
-fn risky(node: &UiNode) -> bool {
-    risky_label(&node.name)
+fn risky_effect(node: &UiNode) -> Option<EffectClass> {
+    classify_effect_label(&node.name)
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
@@ -600,18 +715,21 @@ mod tests {
 
     #[test]
     fn irreversible_targets_include_keyboard_activation() {
-        for verb in [
-            "send",
-            "delete",
-            "remove",
-            "erase",
-            "buy",
-            "purchase",
-            "pay",
-            "transfer",
-            "submit",
-            "publish",
-            "terminate",
+        for (verb, expected_class) in [
+            ("send", EffectClass::Send),
+            ("delete", EffectClass::Delete),
+            ("remove", EffectClass::Delete),
+            ("erase", EffectClass::Delete),
+            ("buy", EffectClass::Pay),
+            ("purchase", EffectClass::Pay),
+            ("pay", EffectClass::Pay),
+            ("transfer", EffectClass::Pay),
+            ("submit", EffectClass::Send),
+            ("publish", EffectClass::Publish),
+            ("terminate", EffectClass::Delete),
+            ("install", EffectClass::Install),
+            ("authorize", EffectClass::SignIn),
+            ("revoke", EffectClass::Settings),
         ] {
             let snapshot = tree(&format!("Please {} now", verb.to_uppercase()), false);
             for cmd in [
@@ -627,11 +745,30 @@ mod tests {
                 DoubleClick { x: 11, y: 11 },
             ] {
                 let verdict = SafetyGate.assess(&cmd, Some(&snapshot));
-                assert_eq!(verdict.action, Confirm);
-                assert_eq!(verdict.rule_id, "semantic.irreversible");
+                assert_eq!(verdict.action, Confirm, "{verb}");
+                assert_eq!(verdict.effect_class, Some(expected_class), "{verb}");
+                assert_eq!(
+                    verdict.rule_id,
+                    format!("semantic.{}", expected_class.as_str()),
+                    "{verb}"
+                );
                 assert!(verdict.risk_score >= 0.8);
             }
         }
+        let fill = FillSecret {
+            target: "@e1".into(),
+            slot: sf_protocol::SecretSlot::Password,
+            origin: "claude.ai".into(),
+        };
+        let fill_verdict = SafetyGate.assess(&fill, Some(&tree("Password", true)));
+        assert_eq!(fill_verdict.action, Allow);
+        assert_eq!(fill_verdict.effect_class, Some(EffectClass::SignIn));
+        let invalid_fill = FillSecret {
+            target: " ".into(),
+            slot: sf_protocol::SecretSlot::Password,
+            origin: "claude.ai".into(),
+        };
+        assert_eq!(SafetyGate.assess(&invalid_fill, None).action, Deny);
     }
 
     #[test]

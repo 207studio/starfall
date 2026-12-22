@@ -1,5 +1,7 @@
 use axum::http::{HeaderMap, header, uri::Authority};
-use std::{collections::HashMap, net::IpAddr, sync::Mutex};
+use std::{collections::HashMap, net::IpAddr};
+
+pub use sf_execution::{AuditPhase, AuditReceipt, MemoryReceiptSink, ReceiptSink};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Principal {
@@ -47,13 +49,14 @@ pub trait HostAuthorizer: Send + Sync {
     ) -> Result<Principal, AuthError>;
 }
 
-pub struct ConstellationAuthPolicy {
+pub struct HostAuthPolicy {
     mode: AccessMode,
     workspace_id: String,
     tokens: HashMap<String, Principal>,
+    session_cookie: String,
 }
 
-impl ConstellationAuthPolicy {
+impl HostAuthPolicy {
     pub fn new(
         mode: AccessMode,
         workspace_id: impl Into<String>,
@@ -63,6 +66,7 @@ impl ConstellationAuthPolicy {
             mode,
             workspace_id: workspace_id.into(),
             tokens,
+            session_cookie: "sf_session".into(),
         }
     }
 
@@ -76,9 +80,15 @@ impl ConstellationAuthPolicy {
     ) -> Self {
         Self::new(AccessMode::Authenticated, workspace_id, tokens)
     }
+
+    pub fn with_session_cookie(mut self, cookie_name: impl Into<String>) -> Self {
+        self.session_cookie = cookie_name.into();
+        self
+    }
 }
 
-fn token(headers: &HeaderMap) -> Option<&str> {
+fn token<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    let prefix = format!("{cookie_name}=");
     let token = match headers.get(header::AUTHORIZATION) {
         Some(value) => {
             let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
@@ -89,7 +99,7 @@ fn token(headers: &HeaderMap) -> Option<&str> {
             .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(';'))
-            .find_map(|pair| pair.trim().strip_prefix("cst_session="))?,
+            .find_map(|pair| pair.trim().strip_prefix(&prefix))?,
     };
     (1..=16384).contains(&token.len()).then_some(token)
 }
@@ -103,7 +113,7 @@ fn loopback(host: &str) -> bool {
         })
 }
 
-impl HostAuthorizer for ConstellationAuthPolicy {
+impl HostAuthorizer for HostAuthPolicy {
     fn authorize(
         &self,
         headers: &HeaderMap,
@@ -116,7 +126,7 @@ impl HostAuthorizer for ConstellationAuthPolicy {
             }
             return Ok(Principal::local(&self.workspace_id));
         }
-        let principal = token(headers)
+        let principal = token(headers, &self.session_cookie)
             .and_then(|token| self.tokens.get(token))
             .filter(|p| p.workspace_id == self.workspace_id && !p.subject.trim().is_empty())
             .ok_or(AuthError::Unauthorized)?;
@@ -129,51 +139,5 @@ impl HostAuthorizer for ConstellationAuthPolicy {
         allowed
             .then(|| principal.clone())
             .ok_or(AuthError::Forbidden)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuditPhase {
-    Intent,
-    Result,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AuditReceipt {
-    pub run_id: String,
-    pub turn_id: String,
-    pub attempt_id: String,
-    pub seq: u64,
-    pub workspace_id: String,
-    pub subject: String,
-    pub command_verb: String,
-    pub target_hash: String,
-    pub phase: AuditPhase,
-    pub ok: bool,
-    pub via: String,
-    pub timestamp_ms: i64,
-}
-
-pub trait ReceiptSink: Send + Sync {
-    fn record(&self, receipt: AuditReceipt);
-}
-
-#[derive(Default)]
-pub struct MemoryReceiptSink(Mutex<Vec<AuditReceipt>>);
-
-impl MemoryReceiptSink {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn receipts(&self) -> Vec<AuditReceipt> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-impl ReceiptSink for MemoryReceiptSink {
-    fn record(&self, receipt: AuditReceipt) {
-        self.0.lock().unwrap().push(receipt);
     }
 }

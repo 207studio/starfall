@@ -326,6 +326,7 @@ pub fn describe_command(command: &ActionCommand) -> String {
         FocusApp { app } => format!("‘{}’ 앱으로 전환", shortened(app)),
         OpenUrl { url } => format!("웹 페이지 열기 · {}", shortened(host_of(url))),
         Shell { .. } => "터미널 명령 실행".to_string(),
+        FillSecret { origin, .. } => format!("저장된 인증 정보 입력 · {}", shortened(origin)),
         Screenshot => "화면 캡처".to_string(),
         AskUser { .. } => "직접 입력 요청".to_string(),
         Fail { .. } => "작업 중단".to_string(),

@@ -1,5 +1,5 @@
 use crate::{
-    ABSOLUTE_MAX_TURNS, AuthError, ConfirmBroker, ConstellationAuthPolicy, HostAuthorizer,
+    ABSOLUTE_MAX_TURNS, AuthError, ConfirmBroker, HostAuthPolicy, HostAuthorizer,
     HumanInputBroker, PendingHumanInput, Principal, StarfallBrain, brain::CheckpointError, classify_task_complexity,
 };
 use anyhow::Result;
@@ -834,7 +834,7 @@ pub fn mounted_routes(state: Arc<RuntimeState>, authorizer: Arc<dyn HostAuthoriz
 pub fn starfall_routes(state: Arc<RuntimeState>) -> Router {
     mounted_routes(
         state,
-        Arc::new(ConstellationAuthPolicy::local_only("local")),
+        Arc::new(HostAuthPolicy::local_only("local")),
     )
 }
 

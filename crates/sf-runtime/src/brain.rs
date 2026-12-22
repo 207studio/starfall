@@ -18,6 +18,10 @@ use sf_engine::{
     EngineError, EngineErrorKind, EngineImage, EngineManifest, EngineProbe, EngineRegistry,
     EngineSession, PlanContext, RoleResolver, TokenLedger, estimate_text_tokens,
 };
+use sf_execution::{
+    AllowAllSurfacePolicy, DenyAllSecretFiller, LatchAdmit, LatchStore, SecretFiller,
+    SurfacePolicy, SurfaceVerdict, mask_rects, mask_secure_fields,
+};
 use sf_os::{ExecOutcome, OsBackend, RawFrame, WindowProbe};
 use sf_overlay::{OverlayHandle, OverlayPhase};
 use sf_perception::{
@@ -29,10 +33,10 @@ use sf_perception::{
 };
 use sf_protocol::{
     ActionCommand, ActionTelemetry, AssessmentTier, AssessmentVerdict, DoctorReport,
-    EngineTransport, InputMode, MouseButton, PerceptionPacket, PerceptionTier, Point, Rect,
-    RolePlan, RunCheckpoint, RunState, SafetyAction, SafetyVerdict, SessionEvent, StepProfile,
-    StopReason, TaskRunRequest, TaskRunStatus, UiDelta, UiNode, UiTreeSnapshot, WindowSummary,
-    new_id,
+    EngineTransport, FillRequest, InputMode, MouseButton, PerceptionPacket, PerceptionTier, Point,
+    Rect, RolePlan, RunCheckpoint, RunState, SafetyAction, SafetyVerdict, SessionEvent,
+    StepProfile, StopReason, TaskRunRequest, TaskRunStatus, UiDelta, UiNode, UiTreeSnapshot,
+    WindowSummary, new_id,
 };
 use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate};
 use std::{
@@ -473,11 +477,14 @@ pub struct StarfallBrain {
     backend: Arc<dyn OsBackend>,
     perception: Mutex<PerceptionEngine>,
     gate: SafetyGate,
-    pub killswitch: KillSwitch,
+    pub killswitch: Arc<KillSwitch>,
     pause_requested: AtomicBool,
     wake: Notify,
     registry: EngineRegistry,
     sink: Option<Arc<dyn ReceiptSink>>,
+    secret_filler: Arc<dyn SecretFiller>,
+    surface_policy: Arc<dyn SurfacePolicy>,
+    latch_store: Option<(Arc<dyn LatchStore>, String)>,
     confirmations: Arc<Mutex<Option<ConfirmBroker>>>,
     checkpoints: Arc<Mutex<CheckpointStore>>,
     events: broadcast::Sender<SessionEvent>,
@@ -1359,7 +1366,8 @@ impl<'a> AuditLog<'a> {
         receipt.timestamp_ms = timestamp_ms();
         receipt.via = match outcome.via.as_str() {
             via @ ("dry_run" | "local" | "blocked" | "release" | "hid" | "post_to_pid"
-            | "open_app" | "focus_app" | "open_url" | "shell"
+            | "open_app" | "focus_app" | "open_url" | "shell" | "browser" | "vault"
+            | "secret" | "secret_refused"
             | "AXFocus" | "AXValue" | "AXPress" | "CGEventPostToPid" | "CGEventPost"
             | "SendInput" | "PostMessage" | "UIA") => via,
             _ => "backend",
@@ -1371,38 +1379,6 @@ impl<'a> AuditLog<'a> {
 
 fn micros(start: Instant) -> u64 {
     start.elapsed().as_micros() as u64
-}
-
-fn mask_secure_fields(frame: &mut RawFrame, tree: &UiTreeSnapshot) -> Result<()> {
-    let d = &frame.display;
-    ensure!(
-        d.width_pt > 0.0 && d.height_pt > 0.0,
-        "Invalid display dimensions"
-    );
-    let range = |start: i32, length: u32, origin: i32, pts: f32, px: u32| {
-        let scale = f64::from(px) / f64::from(pts);
-        let offset = f64::from(start) - f64::from(origin);
-        let lo = (offset * scale).floor() as usize;
-        let hi = ((offset + f64::from(length)) * scale).ceil() as usize;
-        lo.min(px as usize)..hi.min(px as usize)
-    };
-    for node in tree.nodes.iter().filter(|node| node.secure) {
-        let r = node.bounds;
-        let x = range(r.x, r.w, d.origin_x, d.width_pt, frame.width);
-        let y = range(r.y, r.h, d.origin_y, d.height_pt, frame.height);
-        for row in y {
-            let offset = row
-                .checked_mul(frame.bytes_per_row)
-                .context("Invalid stride")?;
-            let pixels = frame
-                .bgra
-                .get_mut(offset..)
-                .and_then(|line| line.get_mut(x.start * 4..x.end * 4))
-                .context("Invalid frame")?;
-            pixels.fill(0);
-        }
-    }
-    Ok(())
 }
 
 impl StarfallBrain {
@@ -1420,11 +1396,14 @@ impl StarfallBrain {
             backend,
             perception: Mutex::default(),
             gate: SafetyGate::new(),
-            killswitch: KillSwitch::new(),
+            killswitch: Arc::new(KillSwitch::new()),
             pause_requested: AtomicBool::new(false),
             wake: Notify::new(),
             registry,
             sink: None,
+            secret_filler: Arc::new(DenyAllSecretFiller),
+            surface_policy: Arc::new(AllowAllSurfacePolicy),
+            latch_store: None,
             confirmations: Arc::default(),
             checkpoints: Arc::default(),
             events: broadcast::channel(256).0,
@@ -1463,6 +1442,34 @@ impl StarfallBrain {
 
     pub fn with_dispatch_shield(mut self, shield: Arc<dyn DispatchShield>) -> Self {
         self.dispatch_shield = Some(shield);
+        self
+    }
+
+    pub fn with_killswitch(mut self, killswitch: Arc<KillSwitch>) -> Self {
+        self.killswitch = killswitch;
+        self
+    }
+
+    pub fn killswitch_handle(&self) -> Arc<KillSwitch> {
+        self.killswitch.clone()
+    }
+
+    pub fn with_secret_filler(mut self, filler: Arc<dyn SecretFiller>) -> Self {
+        self.secret_filler = filler;
+        self
+    }
+
+    pub fn with_surface_policy(mut self, policy: Arc<dyn SurfacePolicy>) -> Self {
+        self.surface_policy = policy;
+        self
+    }
+
+    pub fn with_latch_store(
+        mut self,
+        store: Arc<dyn LatchStore>,
+        actor_id: impl Into<String>,
+    ) -> Self {
+        self.latch_store = Some((store, actor_id.into()));
         self
     }
 
@@ -1760,6 +1767,11 @@ impl StarfallBrain {
         let start = Instant::now();
         let mut fallback_note = None;
         let mut effective_force = force || inspect_crop_pt.is_some();
+        if let Some(app) = target
+            && let SurfaceVerdict::Deny { code, reason } = self.surface_policy.check_app(app)
+        {
+            bail!("surface_denied:{code}: {reason}");
+        }
         let tree = match self.backend.capture_tree(target, 1500) {
             Ok(tree) => tree,
             Err(err) if allow_desktop_fallback && target.is_some() => {
@@ -1772,20 +1784,43 @@ impl StarfallBrain {
             }
             Err(err) => return Err(err),
         };
-        let windows = self
+        if let SurfaceVerdict::Deny { code, reason } =
+            self.surface_policy.check_app(&tree.app_name)
+        {
+            bail!("surface_denied:{code}: {reason}");
+        }
+        let raw_windows = self
             .backend
             .windows(target)
             .or_else(|_| self.backend.windows(None))
-            .map(|list| sf_os::window_summaries(&list))
             .unwrap_or_default();
+        let denied_rects: Vec<Rect> = raw_windows
+            .iter()
+            .filter(|w| !self.surface_policy.check_window(w).is_allowed())
+            .map(|w| w.bounds)
+            .collect();
+        let allowed_windows: Vec<_> = raw_windows
+            .into_iter()
+            .filter(|w| self.surface_policy.check_window(w).is_allowed())
+            .collect();
+        let windows = sf_os::window_summaries(&allowed_windows);
         let needs_vision = effective_force || ax_coverage(&tree) < 0.35 || tree.nodes.is_empty();
         let frame = if needs_vision {
+            let mut excluded = self.config.exclude_bundle_ids.clone();
+            for id in self.surface_policy.excluded_bundle_ids() {
+                if !excluded.iter().any(|e| e.eq_ignore_ascii_case(&id)) {
+                    excluded.push(id);
+                }
+            }
             match self
                 .backend
-                .capture_screen(Some(tree.display.id), &self.config.exclude_bundle_ids)
+                .capture_screen(Some(tree.display.id), &excluded)
             {
                 Ok(mut frame) => {
                     mask_secure_fields(&mut frame, &tree)?;
+                    if !denied_rects.is_empty() {
+                        mask_rects(&mut frame, &denied_rects)?;
+                    }
                     Some(frame)
                 }
                 Err(_) if allow_desktop_fallback => None,
@@ -2230,6 +2265,16 @@ impl StarfallBrain {
         )
         .with_context_limit_enforced(enforce_context_limit);
 
+        if request.mode != InputMode::DryRun
+            && let Some((store, actor_id)) = &self.latch_store
+        {
+            match store.admit(actor_id, None)? {
+                LatchAdmit::Paused { .. } => bail!("human_takeover_paused"),
+                LatchAdmit::Ended { .. } => bail!("human_takeover_ended"),
+                LatchAdmit::Allow | LatchAdmit::Cleared => {}
+            }
+        }
+
         self.killswitch.reset();
         self.pause_requested.store(false, Ordering::SeqCst);
         let reserved_id = self.reserve_run_id();
@@ -2561,6 +2606,7 @@ impl StarfallBrain {
         let mut entry_app_name = String::new();
         let mut last_app_name = String::new();
         let mut handed_off = false;
+        let mut used_secret_fill = false;
 
         if allow_desktop_fallback
             && req.mode != InputMode::DryRun
@@ -3603,6 +3649,51 @@ impl StarfallBrain {
                         let mut extra_note = None;
                         let mut outcome = if let Some(failed) = resolve_failure {
                             failed
+                        } else if let ActionCommand::FillSecret {
+                            target,
+                            slot,
+                            origin,
+                        } = &resolved_cmd
+                        {
+                            used_secret_fill = true;
+                            if let Some(log) = &audit {
+                                log.intent(
+                                    "fill_secret",
+                                    Some((turn, attempt, exec_tree.hash.as_str())),
+                                );
+                            }
+                            let out = if req.mode == InputMode::DryRun {
+                                ExecOutcome {
+                                    ok: true,
+                                    via: "dry_run".into(),
+                                    ..Default::default()
+                                }
+                            } else {
+                                let fill_req = FillRequest {
+                                    target: target.clone(),
+                                    slot: *slot,
+                                    origin: origin.clone(),
+                                    actor: Some(run.owner.subject.clone()),
+                                    run_id: Some(run.status.run_id.clone()),
+                                };
+                                match self.secret_filler.fill(&fill_req) {
+                                    Ok(receipt) => ExecOutcome {
+                                        ok: true,
+                                        via: receipt.via,
+                                        ..Default::default()
+                                    },
+                                    Err(refusal) => ExecOutcome {
+                                        ok: false,
+                                        via: "secret_refused".into(),
+                                        error: Some(refusal.to_string()),
+                                        ..Default::default()
+                                    },
+                                }
+                            };
+                            if let Some(log) = &audit {
+                                log.result(&out);
+                            }
+                            out
                         } else if let ActionCommand::Shell { command } = &resolved_cmd {
                             if let Some(log) = &audit {
                                 log.intent("shell", Some((turn, attempt, tree.hash.as_str())));
@@ -3901,6 +3992,7 @@ impl StarfallBrain {
                             if allow_desktop_fallback
                                 && req.mode != InputMode::DryRun
                                 && !handed_off
+                                && !used_secret_fill
                                 && !executed_trace.is_empty()
                             {
                                 self.skills.record_success_with_entry(
@@ -4264,14 +4356,14 @@ impl StarfallBrain {
                     continue;
                 }
                 let seq = u64::from(run.status.commands_executed) + 1;
-                let probe = match &step {
-                    ProfileStep::Done { summary } => ActionCommand::Done {
-                        summary: summary.clone(),
-                    },
-                    other => ActionCommand::Type {
-                        text: other.guarded_text().unwrap_or_default().to_owned(),
-                    },
-                };
+                if let ProfileStep::Browser(BrowserAction::Open { url }) = &step
+                    && let SurfaceVerdict::Deny { code, reason } =
+                        self.surface_policy.check_url(url)
+                {
+                    run.status.stop_reason = Some(StopReason::SafetyDenied);
+                    bail!("surface_denied:{code}: {reason}");
+                }
+                let probe = step.safety_command();
                 let verdict = self.gate.assess(&probe, None);
                 self.emit_for(
                     Some(run.owner.clone()),
@@ -4293,17 +4385,8 @@ impl StarfallBrain {
                         );
                         return Ok(());
                     };
-                    let shown = match &step {
-                        ProfileStep::Shell { command } => ActionCommand::Shell {
-                            command: command.clone(),
-                        },
-                        ProfileStep::Browser(BrowserAction::Open { url }) => {
-                            ActionCommand::OpenUrl { url: url.clone() }
-                        }
-                        _ => probe.clone(),
-                    };
                     if !self
-                        .approve(&run.owner, &mut run.status, &run.progress, broker, &shown, &verdict)
+                        .approve(&run.owner, &mut run.status, &run.progress, broker, &probe, &verdict)
                         .await
                     {
                         run.status.state = RunState::Stopped;
@@ -4382,16 +4465,24 @@ impl StarfallBrain {
                     match error {
                         Some(error) => format!("{label} failed: {error}"),
                         None => {
+                            let safe_output = if matches!(
+                                step,
+                                ProfileStep::Browser(BrowserAction::FillSecret { .. })
+                            ) {
+                                "secret filled".to_owned()
+                            } else {
+                                receipt.output
+                            };
                             if evidence.before_hash.is_empty() {
                                 evidence.before_hash.clone_from(&receipt.state_hash);
                             }
                             evidence.after_hash = receipt.state_hash;
                             evidence.dirty_changed = evidence.before_hash != evidence.after_hash;
-                            evidence.tree_text.clone_from(&receipt.output);
+                            evidence.tree_text.clone_from(&safe_output);
                             if receipt.receipt.is_some() {
                                 evidence.receipt_summary = receipt.receipt;
                             }
-                            last_output = receipt.output;
+                            last_output = safe_output;
                             tracker.record_verified(label.clone());
                             push_bounded_step(&mut run.confirmed_steps, label);
                             run.status.commands_executed += 1;

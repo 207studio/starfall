@@ -5,6 +5,7 @@ members = [
     "crates/sf-perception",
     "crates/sf-os",
     "crates/sf-safety",
+    "crates/sf-execution",
     "crates/sf-engine",
     "crates/sf-overlay",
     "crates/sf-runtime",

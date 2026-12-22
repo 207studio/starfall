@@ -4066,6 +4066,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sf-execution"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "sf-os",
+ "sf-perception",
+ "sf-protocol",
+ "sf-safety",
+ "tokio",
+]
+
+[[package]]
 name = "sf-hud"
 version = "0.1.0"
 dependencies = [
@@ -4141,6 +4155,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sf-engine",
+ "sf-execution",
  "sf-os",
  "sf-overlay",
  "sf-perception",

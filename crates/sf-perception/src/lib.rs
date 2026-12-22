@@ -19,6 +19,7 @@ pub use pipeline::{
 };
 pub use resolve::{TargetResolution, resolve_ax_target};
 pub use ring::{AdaptiveCadence, BoundedFrameRing, FrameEntry};
+pub use sf_protocol::escape_screen_fence;
 pub use semantic::{
     ax_coverage, diff_trees, normalize_and_hash, render_delta, render_ir, summarize_delta,
 };

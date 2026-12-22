@@ -1118,6 +1118,7 @@ mod tests {
                 rule_id: "semantic.irreversible".into(),
                 risk_score: 0.9,
                 reason: "Confirm a potentially irreversible action".into(),
+                effect_class: Some(sf_protocol::EffectClass::Delete),
                 elapsed_us: 1,
             },
             timeout_ms: 1,

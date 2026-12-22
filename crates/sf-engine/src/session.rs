@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sf_protocol::{
     ActionCommand, EngineTransport, Rect, UiNode, UiRole, UiTreeSnapshot, WindowSummary,
+    escape_screen_fence,
 };
 use std::{
     collections::{BTreeSet, hash_map::DefaultHasher},
@@ -476,8 +477,8 @@ fn append_windows(prompt: &mut String, windows: &[WindowSummary]) {
         let active = if w.is_target { " *" } else { "" };
         prompt.push_str(&format!(
             "- {} {} [{},{},{},{}]{}\n",
-            json!(w.app_name),
-            json!(w.title),
+            json!(escape_screen_fence(&w.app_name)),
+            json!(escape_screen_fence(&w.title)),
             w.bounds.x,
             w.bounds.y,
             w.bounds.w,
@@ -568,13 +569,13 @@ fn append_compact_node(prompt: &mut String, node: &UiNode) {
         .value
         .as_deref()
         .filter(|v| !v.is_empty())
-        .map(|v| format!(" ={}", json!(v)))
+        .map(|v| format!(" ={}", json!(escape_screen_fence(v))))
         .unwrap_or_default();
     prompt.push_str(&format!(
         "{} {} {}{} [{},{},{},{}]{}\n",
         node.ref_id,
         node.role.short_tag(),
-        json!(node.name),
+        json!(escape_screen_fence(&node.name)),
         val,
         b.x,
         b.y,
@@ -690,7 +691,7 @@ impl EngineSession {
             if delta.is_empty() {
                 prompt.push_str("(unchanged)\n");
             } else {
-                prompt.push_str(delta);
+                prompt.push_str(&escape_screen_fence(delta));
                 prompt.push('\n');
             }
             return prompt;

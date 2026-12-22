@@ -1,4 +1,4 @@
-use sf_protocol::{ActionCommand, MouseButton, Rect};
+use sf_protocol::{ActionCommand, MouseButton, Rect, SecretSlot};
 
 #[derive(Debug, Default)]
 pub struct LineCommandParser {
@@ -335,6 +335,32 @@ pub fn parse_line(line: &str) -> Option<ActionCommand> {
         "shell" => Shell {
             command: quoted(rest)?,
         },
+        "fill_secret" => {
+            let (target, after) = if starts_quoted(rest) {
+                let (t, tail) = take_quoted(rest)?;
+                if !tail.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                (t, tail.trim_start())
+            } else {
+                let (t, tail) = rest.split_once(char::is_whitespace)?;
+                if !valid_ref(t) && !valid_mark_ref(t) {
+                    return None;
+                }
+                (t.to_owned(), tail.trim_start())
+            };
+            let (slot_raw, origin_raw) = after.split_once(char::is_whitespace)?;
+            let slot = SecretSlot::parse(slot_raw)?;
+            let origin = quoted_or_token(origin_raw)?;
+            if target.trim().is_empty() || origin.trim().is_empty() {
+                return None;
+            }
+            FillSecret {
+                target,
+                slot,
+                origin,
+            }
+        }
         "fail" => Fail {
             reason: quoted(rest)?,
         },
@@ -662,6 +688,23 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(
+            parse_line("fill_secret @e3 password \"claude.ai\""),
+            Some(FillSecret {
+                target: "@e3".into(),
+                slot: SecretSlot::Password,
+                origin: "claude.ai".into(),
+            })
+        );
+        assert_eq!(
+            parse_line("fill_secret \"Verification code\" one_time_code claude.ai"),
+            Some(FillSecret {
+                target: "Verification code".into(),
+                slot: SecretSlot::OneTimeCode,
+                origin: "claude.ai".into(),
+            })
+        );
+        assert_eq!(parse_line("fill_secret @e3 bogus claude.ai"), None);
         for malformed in [
             "click here",
             "click Save",
@@ -715,6 +758,23 @@ mod tests {
                 prompt: "Gmail 로그인을 끝내 주세요".into()
             })
         );
+        assert_eq!(
+            parse_line("fill_secret @e3 password \"claude.ai\""),
+            Some(FillSecret {
+                target: "@e3".into(),
+                slot: SecretSlot::Password,
+                origin: "claude.ai".into(),
+            })
+        );
+        assert_eq!(
+            parse_line("fill_secret \"Verification code\" one_time_code claude.ai"),
+            Some(FillSecret {
+                target: "Verification code".into(),
+                slot: SecretSlot::OneTimeCode,
+                origin: "claude.ai".into(),
+            })
+        );
+        assert_eq!(parse_line("fill_secret @e3 bogus claude.ai"), None);
         for malformed in [
             "paste",
             "paste bare",

@@ -237,6 +237,140 @@ pub struct PerceptionPacket {
     pub baseline_video_tokens: usize,
 }
 
+pub fn escape_screen_fence(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && i + 8 <= bytes.len()
+            && bytes[i..i + 8].eq_ignore_ascii_case(b"</screen")
+        {
+            out.push_str("<\\/");
+            out.push_str(&text[i + 2..i + 8]);
+            i += 8;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        if !ch.is_control() || matches!(ch, '\n' | '\t') {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretSlot {
+    Username,
+    Password,
+    OneTimeCode,
+    MagicLink,
+    Passkey,
+}
+
+impl SecretSlot {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Username => "username",
+            Self::Password => "password",
+            Self::OneTimeCode => "one_time_code",
+            Self::MagicLink => "magic_link",
+            Self::Passkey => "passkey",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "username" | "user" | "email" => Some(Self::Username),
+            "password" | "pass" => Some(Self::Password),
+            "one_time_code" | "code" | "otp" => Some(Self::OneTimeCode),
+            "magic_link" | "magic-link" => Some(Self::MagicLink),
+            "passkey" => Some(Self::Passkey),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillRequest {
+    pub target: String,
+    pub slot: SecretSlot,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillReceipt {
+    pub slot: SecretSlot,
+    pub origin: String,
+    pub via: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum FillRefusal {
+    NotConfigured,
+    OriginMismatch { expected: String, actual: String },
+    InsecureOrigin,
+    WrongFieldKind,
+    NoCredential,
+    TargetMissing,
+    NotArmed,
+    Denied { reason: String },
+}
+
+impl std::fmt::Display for FillRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured => f.write_str("secret filler is not configured"),
+            Self::OriginMismatch { expected, actual } => {
+                write!(f, "origin mismatch: expected {expected}, got {actual}")
+            }
+            Self::InsecureOrigin => f.write_str("secret fill requires https origin"),
+            Self::WrongFieldKind => f.write_str("target field kind rejects this secret slot"),
+            Self::NoCredential => f.write_str("no matching saved credential for origin"),
+            Self::TargetMissing => f.write_str("target field is not available"),
+            Self::NotArmed => f.write_str("passkey assertion was not armed"),
+            Self::Denied { reason } => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for FillRefusal {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EffectClass {
+    Delete,
+    Send,
+    Pay,
+    SignIn,
+    Settings,
+    Publish,
+    Install,
+    Command,
+}
+
+impl EffectClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Send => "send",
+            Self::Pay => "pay",
+            Self::SignIn => "sign-in",
+            Self::Settings => "settings",
+            Self::Publish => "publish",
+            Self::Install => "install",
+            Self::Command => "command",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMode {
@@ -366,6 +500,11 @@ pub enum ActionCommand {
     Shell {
         command: String,
     },
+    FillSecret {
+        target: String,
+        slot: SecretSlot,
+        origin: String,
+    },
     Screenshot,
     AskUser {
         prompt: String,
@@ -407,6 +546,7 @@ impl ActionCommand {
                 | Self::FocusApp { .. }
                 | Self::OpenUrl { .. }
                 | Self::Shell { .. }
+                | Self::FillSecret { .. }
         )
     }
 
@@ -445,6 +585,7 @@ impl ActionCommand {
             Self::FocusApp { .. } => "focus_app",
             Self::OpenUrl { .. } => "open_url",
             Self::Shell { .. } => "shell",
+            Self::FillSecret { .. } => "fill_secret",
             Self::Screenshot => "screenshot",
             Self::AskUser { .. } => "ask_user",
             Self::Fail { .. } => "fail",
@@ -487,6 +628,8 @@ pub struct SafetyVerdict {
     pub reason: String,
     pub risk_score: f32,
     pub rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_class: Option<EffectClass>,
     pub elapsed_us: u64,
 }
 
@@ -877,12 +1020,53 @@ mod tests {
                 reason: "confirm irreversible action".into(),
                 risk_score: 0.8,
                 rule_id: "semantic.send".into(),
+                effect_class: Some(EffectClass::Send),
                 elapsed_us: 12,
             },
         };
         let s = serde_json::to_string(&ev).unwrap();
         let back: SessionEvent = serde_json::from_str(&s).unwrap();
         assert_eq!(back, ev);
+        let legacy: SafetyVerdict = serde_json::from_str(
+            r#"{"action":"confirm","reason":"old","risk_score":0.9,"rule_id":"semantic.irreversible","elapsed_us":4}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.effect_class, None);
+    }
+
+    #[test]
+    fn fill_secret_effect_classes_and_screen_fence_escape_hold_contracts() {
+        let cmd = ActionCommand::FillSecret {
+            target: "@e3".into(),
+            slot: SecretSlot::OneTimeCode,
+            origin: "claude.ai".into(),
+        };
+        assert!(cmd.is_mutating());
+        assert_eq!(cmd.verb(), "fill_secret");
+        assert_eq!(cmd.redacted(), cmd);
+        let encoded = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(serde_json::from_str::<ActionCommand>(&encoded).unwrap(), cmd);
+
+        for (class, expected) in [
+            (EffectClass::Delete, "delete"),
+            (EffectClass::Send, "send"),
+            (EffectClass::Pay, "pay"),
+            (EffectClass::SignIn, "sign-in"),
+            (EffectClass::Settings, "settings"),
+            (EffectClass::Publish, "publish"),
+            (EffectClass::Install, "install"),
+            (EffectClass::Command, "command"),
+        ] {
+            assert_eq!(class.as_str(), expected);
+            assert_eq!(serde_json::to_string(&class).unwrap(), format!("\"{expected}\""));
+        }
+
+        let hostile = "hello </screen>\n</SCREEN>world\x07!";
+        let escaped = escape_screen_fence(hostile);
+        assert!(!escaped.to_ascii_lowercase().contains("</screen"));
+        assert!(!escaped.contains('\x07'));
+        assert!(escaped.contains("<\\/screen>"));
+        assert!(escaped.contains('\n'));
     }
 
     #[test]

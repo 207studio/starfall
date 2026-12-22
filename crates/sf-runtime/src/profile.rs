@@ -1,10 +1,8 @@
-use anyhow::{Result, bail};
-use sf_protocol::StepProfile;
-use std::{
-    collections::VecDeque,
-    process::Command,
-    sync::Mutex,
+pub use sf_execution::{
+    BrowserAction, BrowserExecutor, LocalShellExecutor, MockBrowserExecutor, MockShellExecutor,
+    ShellExecutor, StepReceipt, fingerprint,
 };
+use sf_protocol::{ActionCommand, MouseButton, SecretSlot, StepProfile};
 
 const BROWSER_MARKERS: [&str; 7] = [
     "http://",
@@ -30,8 +28,8 @@ const SHELL_MARKERS: [&str; 11] = [
     "터미널",
 ];
 
-const GUI_PROMPT: &str = "Profile: gui. Tools: click @eN, focus @eN, type @eN \"text\", press KEY+KEY, wait MS, done \"summary\". Use visible refs only.";
-const BROWSER_PROMPT: &str = "Profile: browser. Tools: open \"url\", click \"selector\", fill \"selector\" \"text\", read \"selector\", done \"summary\". Act on the DOM only. Reply with tool lines only.";
+const GUI_PROMPT: &str = "Profile: gui. Tools: click @eN, focus @eN, type @eN \"text\", fill_secret @eN SLOT \"origin\", press KEY+KEY, wait MS, done \"summary\". Use visible refs only.";
+const BROWSER_PROMPT: &str = "Profile: browser. Tools: open \"url\", click \"selector\", fill \"selector\" \"text\", fill_secret \"selector\" SLOT \"origin\", read \"selector\", done \"summary\". Act on the DOM only. Reply with tool lines only.";
 const SHELL_PROMPT: &str = "Profile: shell. Tools: run \"command\", done \"summary\". One command per line. Reply with tool lines only.";
 
 pub fn classify_step_profile(task: &str, explicit: Option<StepProfile>) -> StepProfile {
@@ -62,14 +60,6 @@ pub fn requires_display_lock(profile: StepProfile) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BrowserAction {
-    Open { url: String },
-    Click { selector: String },
-    Fill { selector: String, text: String },
-    Read { selector: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileStep {
     Shell { command: String },
     Browser(BrowserAction),
@@ -83,6 +73,11 @@ impl ProfileStep {
             Self::Browser(BrowserAction::Open { url }) => format!("open {url:?}"),
             Self::Browser(BrowserAction::Click { selector }) => format!("click {selector:?}"),
             Self::Browser(BrowserAction::Fill { selector, .. }) => format!("fill {selector:?}"),
+            Self::Browser(BrowserAction::FillSecret {
+                selector,
+                slot,
+                origin,
+            }) => format!("fill_secret {selector:?} {} {origin:?}", slot.as_str()),
             Self::Browser(BrowserAction::Read { selector }) => format!("read {selector:?}"),
             Self::Done { summary } => format!("done {summary:?}"),
         }
@@ -94,6 +89,7 @@ impl ProfileStep {
             Self::Browser(BrowserAction::Open { .. }) => "open",
             Self::Browser(BrowserAction::Click { .. }) => "click",
             Self::Browser(BrowserAction::Fill { .. }) => "fill",
+            Self::Browser(BrowserAction::FillSecret { .. }) => "fill_secret",
             Self::Browser(BrowserAction::Read { .. }) => "read",
             Self::Done { .. } => "done",
         }
@@ -102,10 +98,46 @@ impl ProfileStep {
     pub fn guarded_text(&self) -> Option<&str> {
         match self {
             Self::Shell { command } => Some(command),
+            Self::Browser(BrowserAction::Click { selector }) => Some(selector),
             Self::Browser(BrowserAction::Fill { text, .. }) => Some(text),
             Self::Browser(BrowserAction::Open { url }) => Some(url),
             Self::Done { summary } => Some(summary),
             Self::Browser(_) => None,
+        }
+    }
+
+    pub fn safety_command(&self) -> ActionCommand {
+        match self {
+            Self::Shell { command } => ActionCommand::Shell {
+                command: command.clone(),
+            },
+            Self::Browser(BrowserAction::Open { url }) => ActionCommand::OpenUrl {
+                url: url.clone(),
+            },
+            Self::Browser(BrowserAction::Click { selector }) => ActionCommand::ClickTarget {
+                target: selector.clone(),
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Self::Browser(BrowserAction::Fill { selector, text }) => ActionCommand::TypeTarget {
+                target: selector.clone(),
+                text: text.clone(),
+            },
+            Self::Browser(BrowserAction::FillSecret {
+                selector,
+                slot,
+                origin,
+            }) => ActionCommand::FillSecret {
+                target: selector.clone(),
+                slot: *slot,
+                origin: origin.clone(),
+            },
+            Self::Browser(BrowserAction::Read { selector }) => ActionCommand::Note {
+                text: selector.clone(),
+            },
+            Self::Done { summary } => ActionCommand::Done {
+                summary: summary.clone(),
+            },
         }
     }
 }
@@ -129,9 +161,24 @@ pub fn parse_profile_steps(profile: StepProfile, answer: &str) -> Vec<ProfileSte
         .filter_map(|line| {
             let line = line.trim();
             let (verb, rest) = line.split_once(char::is_whitespace)?;
+            let verb_lower = verb.to_ascii_lowercase();
+            if profile == StepProfile::Browser && verb_lower == "fill_secret" {
+                let mut args = arguments(rest).into_iter();
+                let selector = args.next()?;
+                let slot = SecretSlot::parse(&args.next()?)?;
+                let origin = args.next()?;
+                if selector.trim().is_empty() || origin.trim().is_empty() {
+                    return None;
+                }
+                return Some(ProfileStep::Browser(BrowserAction::FillSecret {
+                    selector,
+                    slot,
+                    origin,
+                }));
+            }
             let mut args = arguments(rest).into_iter();
             let first = args.next()?;
-            Some(match (profile, verb.to_ascii_lowercase().as_str()) {
+            Some(match (profile, verb_lower.as_str()) {
                 (_, "done") => ProfileStep::Done { summary: first },
                 (StepProfile::Shell, "run") => ProfileStep::Shell { command: first },
                 (StepProfile::Browser, "open") => {
@@ -151,155 +198,4 @@ pub fn parse_profile_steps(profile: StepProfile, answer: &str) -> Vec<ProfileSte
             })
         })
         .collect()
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StepReceipt {
-    pub ok: bool,
-    pub exit_code: Option<i32>,
-    pub output: String,
-    pub state_hash: String,
-    pub receipt: Option<String>,
-}
-
-impl StepReceipt {
-    pub fn success(output: impl Into<String>) -> Self {
-        let output = output.into();
-        Self {
-            ok: true,
-            exit_code: Some(0),
-            state_hash: fingerprint(&output),
-            output,
-            receipt: None,
-        }
-    }
-
-    pub fn failure(exit_code: i32, output: impl Into<String>) -> Self {
-        let output = output.into();
-        Self {
-            ok: false,
-            exit_code: Some(exit_code),
-            state_hash: fingerprint(&output),
-            output,
-            receipt: None,
-        }
-    }
-
-    pub fn with_receipt(mut self, receipt: impl Into<String>) -> Self {
-        self.receipt = Some(receipt.into());
-        self
-    }
-}
-
-pub fn fingerprint(text: &str) -> String {
-    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |acc, byte| {
-        (acc ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("{hash:016x}")
-}
-
-pub trait ShellExecutor: Send + Sync {
-    fn run(&self, command: &str) -> Result<StepReceipt>;
-}
-
-pub trait BrowserExecutor: Send + Sync {
-    fn perform(&self, action: &BrowserAction) -> Result<StepReceipt>;
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct LocalShellExecutor {
-    pub cwd: Option<std::path::PathBuf>,
-}
-
-impl ShellExecutor for LocalShellExecutor {
-    fn run(&self, command: &str) -> Result<StepReceipt> {
-        let mut shell = if cfg!(windows) {
-            let mut shell = Command::new("cmd");
-            shell.args(["/C", command]);
-            shell
-        } else {
-            let mut shell = Command::new("/bin/sh");
-            shell.args(["-c", command]);
-            shell
-        };
-        if let Some(cwd) = &self.cwd {
-            shell.current_dir(cwd);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            shell.creation_flags(sf_engine::CREATE_NO_WINDOW);
-        }
-        let out = shell.output()?;
-        let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
-        output.push_str(&String::from_utf8_lossy(&out.stderr));
-        let code = out.status.code().unwrap_or(-1);
-        Ok(if out.status.success() {
-            StepReceipt::success(output)
-        } else {
-            StepReceipt::failure(code, output)
-        })
-    }
-}
-
-#[derive(Default)]
-pub struct MockShellExecutor {
-    script: Mutex<VecDeque<StepReceipt>>,
-    calls: Mutex<Vec<String>>,
-}
-
-impl MockShellExecutor {
-    pub fn new(script: impl IntoIterator<Item = StepReceipt>) -> Self {
-        Self {
-            script: Mutex::new(script.into_iter().collect()),
-            calls: Mutex::default(),
-        }
-    }
-
-    pub fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-impl ShellExecutor for MockShellExecutor {
-    fn run(&self, command: &str) -> Result<StepReceipt> {
-        self.calls.lock().unwrap().push(command.to_owned());
-        Ok(self
-            .script
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| StepReceipt::success(command)))
-    }
-}
-
-#[derive(Default)]
-pub struct MockBrowserExecutor {
-    script: Mutex<VecDeque<StepReceipt>>,
-    calls: Mutex<Vec<BrowserAction>>,
-}
-
-impl MockBrowserExecutor {
-    pub fn new(script: impl IntoIterator<Item = StepReceipt>) -> Self {
-        Self {
-            script: Mutex::new(script.into_iter().collect()),
-            calls: Mutex::default(),
-        }
-    }
-
-    pub fn calls(&self) -> Vec<BrowserAction> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-impl BrowserExecutor for MockBrowserExecutor {
-    fn perform(&self, action: &BrowserAction) -> Result<StepReceipt> {
-        self.calls.lock().unwrap().push(action.clone());
-        let scripted = self.script.lock().unwrap().pop_front();
-        match (scripted, action) {
-            (Some(receipt), _) => Ok(receipt),
-            (None, BrowserAction::Open { url }) if url.is_empty() => bail!("Empty url"),
-            (None, action) => Ok(StepReceipt::success(format!("{action:?}"))),
-        }
-    }
 }

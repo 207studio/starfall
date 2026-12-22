@@ -1,6 +1,7 @@
 use crate::{
     ABSOLUTE_MAX_TURNS, AuthError, ConfirmBroker, HostAuthPolicy, HostAuthorizer,
-    HumanInputBroker, PendingHumanInput, Principal, StarfallBrain, brain::CheckpointError, classify_task_complexity,
+    HumanInputBroker, PendingHumanInput, Principal, RunIntent, StarfallBrain,
+    brain::CheckpointError, classify_task_complexity, intent::Steering,
 };
 use anyhow::Result;
 use axum::{
@@ -17,7 +18,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sf_protocol::{
-    DoctorReport, InputMode, RunCheckpoint, StepProfile, TaskRunRequest, TaskRunStatus,
+    DoctorReport, InputMode, Rect, RunCheckpoint, SessionEvent, StepProfile, TaskRunRequest,
+    TaskRunStatus,
 };
 use std::{
     collections::VecDeque,
@@ -34,7 +36,7 @@ struct RunEntry {
     owner: Principal,
     key: Option<String>,
     status: watch::Receiver<TaskRunStatus>,
-    steering: tokio::sync::mpsc::Sender<String>,
+    steering: tokio::sync::mpsc::Sender<Steering>,
 }
 
 impl RunEntry {
@@ -204,6 +206,7 @@ impl RuntimeState {
             StartPreflight::Ready => {}
         }
         let runs = &mut history.entries;
+        let intent = input.intent();
         let run = self
             .brain
             .prepare_with_parent_owner(
@@ -211,6 +214,7 @@ impl RuntimeState {
                 None,
                 owner.clone(),
                 checkpoint_owner,
+                intent,
             )
             .map_err(|e| {
                 if let Some(err) = e.downcast_ref::<CheckpointError>() {
@@ -416,17 +420,54 @@ impl RuntimeState {
     }
 
     pub fn resume_human_input(&self, caller: &Principal, request_id: &str, completed: bool) -> bool {
+        self.resume_human_input_controlled(caller, false, request_id, completed)
+    }
+
+    pub fn resume_human_input_controlled(
+        &self,
+        caller: &Principal,
+        allow_supervisor: bool,
+        request_id: &str,
+        completed: bool,
+    ) -> bool {
         if !caller.can_approve {
             return false;
         }
         let runs = self.runs.lock().unwrap();
-        runs.entries
-            .front()
-            .is_some_and(|entry| entry.active() && entry.owner.same_owner(caller))
-            && self.human_inputs.resolve(request_id, completed)
+        runs.entries.front().is_some_and(|entry| {
+            entry.active()
+                && (entry.owner.same_owner(caller)
+                    || (allow_supervisor && entry.owner.workspace_id == caller.workspace_id))
+        }) && self.human_inputs.resolve(request_id, completed)
+    }
+
+    fn snapshot_events(&self, caller: &Principal, allow_supervisor: bool) -> Vec<SessionEvent> {
+        let runs = self.runs.lock().unwrap();
+        let Some(entry) = runs.entries.front() else {
+            return Vec::new();
+        };
+        let status = entry.status.borrow().clone();
+        let run_id = status.run_id.clone();
+        let mut events = vec![SessionEvent::StatusChanged { status }];
+        if entry.active() {
+            events.extend(self.confirmations.pending_event());
+            events.extend(self.human_inputs.pending_event(&run_id));
+        }
+        events.retain(|event| event_visible(caller, allow_supervisor, Some(&entry.owner), event));
+        events
     }
 
     pub fn steer(&self, run_id: &str, note: &str) -> bool {
+        self.steer_with_intent(run_id, note, Vec::new(), Vec::new())
+    }
+
+    pub fn steer_with_intent(
+        &self,
+        run_id: &str,
+        note: &str,
+        targets: Vec<String>,
+        regions: Vec<Rect>,
+    ) -> bool {
         let history = self.runs.lock().unwrap();
         let note = note.trim();
         !history.closed
@@ -436,7 +477,14 @@ impl RuntimeState {
                 let status = entry.status.borrow();
                 status.run_id == run_id
                     && status.engine != "local"
-                    && entry.steering.try_send(note.to_owned()).is_ok()
+                    && entry
+                        .steering
+                        .try_send(Steering {
+                            note: note.to_owned(),
+                            targets,
+                            regions,
+                        })
+                        .is_ok()
             })
     }
 
@@ -474,10 +522,25 @@ impl RuntimeState {
     where
         F: Fn(&Principal) -> bool + Send + Sync + 'static,
     {
+        self.upgrade_ws_controlled(caller, false, can_approve, upgrade)
+    }
+
+    pub fn upgrade_ws_controlled<F>(
+        self: Arc<Self>,
+        caller: Principal,
+        allow_supervisor: bool,
+        can_approve: F,
+        upgrade: WebSocketUpgrade,
+    ) -> Response
+    where
+        F: Fn(&Principal) -> bool + Send + Sync + 'static,
+    {
         let events = self.brain.subscribe_scoped();
         upgrade
             .max_message_size(4096)
-            .on_upgrade(move |socket| stream(socket, events, self, caller, can_approve))
+            .on_upgrade(move |socket| {
+                stream(socket, events, self, caller, allow_supervisor, can_approve)
+            })
     }
 }
 
@@ -533,10 +596,26 @@ pub struct RunInput {
     #[serde(default)]
     pub annotated_targets: Vec<String>,
     #[serde(default)]
-    pub annotated_regions: Vec<sf_protocol::Rect>,
+    pub annotated_regions: Vec<Rect>,
+    #[serde(default)]
+    pub user_instruction: Option<String>,
+    #[serde(default)]
+    pub bot_authored: bool,
+    #[serde(default)]
+    pub human_message_at_ms: Option<i64>,
 }
 
 impl RunInput {
+    fn intent(&self) -> RunIntent {
+        RunIntent {
+            user_instruction: self.user_instruction.clone(),
+            bot_authored: self.bot_authored,
+            human_message_at_ms: self.human_message_at_ms,
+            annotated_targets: self.annotated_targets.clone(),
+            annotated_regions: self.annotated_regions.clone(),
+        }
+    }
+
     pub fn resolve(self, state: &RuntimeState) -> TaskRunRequest {
         let (max_turns, max_turns_hard) = match (self.max_turns, self.max_turns_hard) {
             (None, None) => {
@@ -710,49 +789,93 @@ async fn ws(
     state.upgrade_ws_with(caller, move |c| credentials.can_approve(c), upgrade)
 }
 
+fn event_visible(
+    caller: &Principal,
+    allow_supervisor: bool,
+    owner: Option<&Principal>,
+    event: &SessionEvent,
+) -> bool {
+    let same_workspace = owner.is_some_and(|o| o.workspace_id == caller.workspace_id);
+    let controls = owner.is_some_and(|o| o.same_owner(caller))
+        || (allow_supervisor && caller.can_approve && same_workspace);
+    (caller.can_write && controls)
+        || match event {
+            SessionEvent::Killed { .. } => true,
+            SessionEvent::ConfirmationRequired { .. } | SessionEvent::HumanInputRequired { .. } => {
+                same_workspace
+            }
+            _ => false,
+        }
+}
+
+async fn send_event(socket: &mut WebSocket, event: &SessionEvent) -> bool {
+    match serde_json::to_string(event) {
+        Ok(text) => socket.send(Message::text(text)).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+async fn send_snapshot(
+    socket: &mut WebSocket,
+    state: &RuntimeState,
+    caller: &Principal,
+    allow_supervisor: bool,
+) -> bool {
+    for event in state.snapshot_events(caller, allow_supervisor) {
+        if !send_event(socket, &event).await {
+            return false;
+        }
+    }
+    true
+}
+
 async fn stream<F>(
     mut socket: WebSocket,
-    mut events: broadcast::Receiver<(Option<Principal>, sf_protocol::SessionEvent)>,
+    mut events: broadcast::Receiver<(Option<Principal>, SessionEvent)>,
     state: Arc<RuntimeState>,
     caller: Principal,
+    allow_supervisor: bool,
     can_approve: F,
 ) where
     F: Fn(&Principal) -> bool + Send + Sync,
 {
+    if !send_snapshot(&mut socket, &state, &caller, allow_supervisor).await {
+        return;
+    }
     loop {
         tokio::select! {
             event = events.recv() => {
                 let (event_owner, event) = match event {
                     Ok(item) => item,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                };
-                if !caller.can_write || event_owner.as_ref().is_none_or(|o| !o.same_owner(&caller)) {
-                    let allow = match &event {
-                        sf_protocol::SessionEvent::Killed { .. } => true,
-                        sf_protocol::SessionEvent::ConfirmationRequired { .. }
-                        | sf_protocol::SessionEvent::HumanInputRequired { .. } => event_owner
-                            .as_ref()
-                            .is_some_and(|o| o.workspace_id == caller.workspace_id),
-                        _ => false,
-                    };
-                    if !allow {
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !send_snapshot(&mut socket, &state, &caller, allow_supervisor).await {
+                            break;
+                        }
                         continue;
                     }
+                    Err(_) => break,
+                };
+                if event_visible(&caller, allow_supervisor, event_owner.as_ref(), &event)
+                    && !send_event(&mut socket, &event).await
+                {
+                    break;
                 }
-                let Ok(text) = serde_json::to_string(&event) else { break };
-                if socket.send(Message::text(text)).await.is_err() { break; }
             }
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => {
                     let accepted = match serde_json::from_str(&text) {
                         Ok(ClientEvent::Confirm { confirmation_id, allow }) => {
                             can_approve(&caller)
-                                && state.confirm_for(&caller, &confirmation_id, allow)
+                                && state.confirm_controlled(&caller, allow_supervisor, &confirmation_id, allow)
                         }
                         Ok(ClientEvent::ResumeHumanInput { request_id, completed }) => {
                             can_approve(&caller)
-                                && state.resume_human_input(&caller, &request_id, completed)
+                                && state.resume_human_input_controlled(
+                                    &caller,
+                                    allow_supervisor,
+                                    &request_id,
+                                    completed,
+                                )
                         }
                         Err(_) => true,
                     };

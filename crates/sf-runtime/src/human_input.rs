@@ -1,3 +1,4 @@
+use sf_protocol::SessionEvent;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
@@ -29,6 +30,16 @@ impl HumanInputBroker {
 
     pub fn pending(&self) -> Option<PendingHumanInput> {
         self.0.lock().unwrap().as_ref().map(|w| w.meta.clone())
+    }
+
+    pub(crate) fn pending_event(&self, run_id: &str) -> Option<SessionEvent> {
+        self.pending()
+            .filter(|pending| pending.run_id == run_id)
+            .map(|pending| SessionEvent::HumanInputRequired {
+                request_id: pending.request_id,
+                run_id: pending.run_id,
+                prompt: pending.prompt,
+            })
     }
 
     pub fn resolve(&self, request_id: &str, completed: bool) -> bool {

@@ -6,6 +6,7 @@ pub mod decider;
 pub mod dispatch_shield;
 pub mod host_auth;
 pub mod human_input;
+pub mod intent;
 pub mod mcp;
 pub mod memo;
 pub mod profile;
@@ -32,6 +33,7 @@ pub use host_auth::{
     MemoryReceiptSink, Principal, ReceiptSink,
 };
 pub use human_input::{HumanInputBroker, PendingHumanInput};
+pub use intent::RunIntent;
 pub use memo::{MemoEntry, MemoKind, MemoStore};
 pub use profile::{
     BrowserAction, BrowserExecutor, LocalShellExecutor, MockBrowserExecutor, MockShellExecutor,

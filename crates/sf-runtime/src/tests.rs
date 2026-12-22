@@ -2089,6 +2089,7 @@ esac
             alice.clone(),
             cp("r2-paused", StopReason::UserPaused),
             Some((alice.clone(), "r1-paused".into())),
+            crate::RunIntent::default(),
         );
         brain.mark_completed_lineage(
             alice.clone(),

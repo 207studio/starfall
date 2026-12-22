@@ -29,8 +29,8 @@ const SHELL_MARKERS: [&str; 11] = [
 ];
 
 const GUI_PROMPT: &str = "Profile: gui. Tools: click @eN, focus @eN, type @eN \"text\", fill_secret @eN SLOT \"origin\", press KEY+KEY, wait MS, done \"summary\". Use visible refs only.";
-const BROWSER_PROMPT: &str = "Profile: browser. Tools: open \"url\", click \"selector\", fill \"selector\" \"text\", fill_secret \"selector\" SLOT \"origin\", read \"selector\", done \"summary\". Act on the DOM only. Reply with tool lines only.";
-const SHELL_PROMPT: &str = "Profile: shell. Tools: run \"command\", done \"summary\". One command per line. Reply with tool lines only.";
+const BROWSER_PROMPT: &str = "Profile: browser. Tools: open \"url\", click \"selector\", fill \"selector\" \"text\", fill_secret \"selector\" SLOT \"origin\", read \"selector\", ask_user \"reason\", done \"summary\". Act on the DOM only. Use ask_user for a CAPTCHA, a payment, or a sign-in or 2FA step that fill_secret cannot complete. Reply with tool lines only.";
+const SHELL_PROMPT: &str = "Profile: shell. Tools: run \"command\", ask_user \"reason\", done \"summary\". Use ask_user when only the person can complete a step. One command per line. Reply with tool lines only.";
 
 pub fn classify_step_profile(task: &str, explicit: Option<StepProfile>) -> StepProfile {
     if let Some(profile) = explicit {
@@ -63,6 +63,7 @@ pub fn requires_display_lock(profile: StepProfile) -> bool {
 pub enum ProfileStep {
     Shell { command: String },
     Browser(BrowserAction),
+    AskUser { prompt: String },
     Done { summary: String },
 }
 
@@ -79,6 +80,7 @@ impl ProfileStep {
                 origin,
             }) => format!("fill_secret {selector:?} {} {origin:?}", slot.as_str()),
             Self::Browser(BrowserAction::Read { selector }) => format!("read {selector:?}"),
+            Self::AskUser { prompt } => format!("ask_user {prompt:?}"),
             Self::Done { summary } => format!("done {summary:?}"),
         }
     }
@@ -91,6 +93,7 @@ impl ProfileStep {
             Self::Browser(BrowserAction::Fill { .. }) => "fill",
             Self::Browser(BrowserAction::FillSecret { .. }) => "fill_secret",
             Self::Browser(BrowserAction::Read { .. }) => "read",
+            Self::AskUser { .. } => "ask_user",
             Self::Done { .. } => "done",
         }
     }
@@ -101,6 +104,7 @@ impl ProfileStep {
             Self::Browser(BrowserAction::Click { selector }) => Some(selector),
             Self::Browser(BrowserAction::Fill { text, .. }) => Some(text),
             Self::Browser(BrowserAction::Open { url }) => Some(url),
+            Self::AskUser { prompt } => Some(prompt),
             Self::Done { summary } => Some(summary),
             Self::Browser(_) => None,
         }
@@ -134,6 +138,9 @@ impl ProfileStep {
             },
             Self::Browser(BrowserAction::Read { selector }) => ActionCommand::Note {
                 text: selector.clone(),
+            },
+            Self::AskUser { prompt } => ActionCommand::AskUser {
+                prompt: prompt.clone(),
             },
             Self::Done { summary } => ActionCommand::Done {
                 summary: summary.clone(),
@@ -179,6 +186,12 @@ pub fn parse_profile_steps(profile: StepProfile, answer: &str) -> Vec<ProfileSte
             let mut args = arguments(rest).into_iter();
             let first = args.next()?;
             Some(match (profile, verb_lower.as_str()) {
+                (StepProfile::Browser | StepProfile::Shell, "ask_user") => {
+                    if first.trim().is_empty() {
+                        return None;
+                    }
+                    ProfileStep::AskUser { prompt: first }
+                }
                 (_, "done") => ProfileStep::Done { summary: first },
                 (StepProfile::Shell, "run") => ProfileStep::Shell { command: first },
                 (StepProfile::Browser, "open") => {

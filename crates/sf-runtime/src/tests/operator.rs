@@ -2,6 +2,8 @@ use super::*;
 use crate::{brain::rebind_confirmed_target, DispatchShield};
 use std::{fs, path::PathBuf, sync::Mutex};
 
+mod provenance;
+
 struct Script {
     log: PathBuf,
     registry: EngineRegistry,

@@ -3,15 +3,17 @@ use crate::{
     CompletionGate, DEFAULT_EXTENSION_STEP, DEFAULT_HARD_MAX_TURNS, DEFAULT_MAX_CONTEXT_TOKENS,
     DEFAULT_STAGNATION_LIMIT, DEFAULT_TRANSIENT_RETRIES, DisplayLockTable, EvidenceBundle,
     BrowserAction, DispatchShield, HumanInputBroker, MemoKind, MemoStore, PartialReplanTracker,
-    PendingHumanInput, Principal, ProfileStep, RaisedShield, ReceiptSink, ShellExecutor,
-    SkillCache, StepReceipt,
+    PendingHumanInput, Principal, ProfileStep, RaisedShield, ReceiptSink, RunIntent,
+    ShellExecutor, SkillCache, StepReceipt,
     adaptive::{
         COMPACT_KEEP_STEPS, command_signature, compact_steps, format_step, format_step_detail,
         push_bounded_note, push_bounded_step,
     },
     classify_step_profile,
     decider::{DoneCheck, LocalDecider},
-    format_suffix_replan_prompt, parse_profile_steps, profile_tool_prompt, requires_display_lock,
+    format_suffix_replan_prompt,
+    intent::Steering,
+    parse_profile_steps, profile_tool_prompt, requires_display_lock,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sf_engine::{
@@ -38,7 +40,7 @@ use sf_protocol::{
     StepProfile, StopReason, TaskRunRequest, TaskRunStatus, UiDelta, UiNode, UiTreeSnapshot,
     WindowSummary, new_id,
 };
-use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate, UserIntent};
+use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -90,6 +92,7 @@ pub struct BrainConfig {
     pub max_transient_retries: u32,
     pub exclude_bundle_ids: Vec<String>,
     pub confirm_timeout_ms: u64,
+    pub allow_demo_fallback: bool,
 }
 
 impl Default for BrainConfig {
@@ -107,6 +110,7 @@ impl Default for BrainConfig {
             max_transient_retries: DEFAULT_TRANSIENT_RETRIES,
             exclude_bundle_ids: Vec::new(),
             confirm_timeout_ms: 15_000,
+            allow_demo_fallback: true,
         }
     }
 }
@@ -139,6 +143,7 @@ pub struct PendingConfirmation {
 
 struct Pending {
     meta: PendingConfirmation,
+    event: Option<(SessionEvent, Instant)>,
     reply: oneshot::Sender<bool>,
 }
 
@@ -160,6 +165,16 @@ impl ConfirmBroker {
         command: impl Into<String>,
         reason: impl Into<String>,
     ) -> oneshot::Receiver<bool> {
+        self.register_pending(id, command, reason, None)
+    }
+
+    fn register_pending(
+        &self,
+        id: impl Into<String>,
+        command: impl Into<String>,
+        reason: impl Into<String>,
+        event: Option<(SessionEvent, Instant)>,
+    ) -> oneshot::Receiver<bool> {
         let (reply, receiver) = oneshot::channel();
         *self.0.lock().unwrap() = Some(Pending {
             meta: PendingConfirmation {
@@ -167,6 +182,7 @@ impl ConfirmBroker {
                 command: command.into(),
                 reason: reason.into(),
             },
+            event,
             reply,
         });
         receiver
@@ -174,6 +190,18 @@ impl ConfirmBroker {
 
     pub fn pending(&self) -> Option<PendingConfirmation> {
         self.0.lock().unwrap().as_ref().map(|p| p.meta.clone())
+    }
+
+    pub(crate) fn pending_event(&self) -> Option<SessionEvent> {
+        let guard = self.0.lock().unwrap();
+        let (event, deadline) = guard.as_ref()?.event.as_ref()?;
+        let mut event = event.clone();
+        if let SessionEvent::ConfirmationRequired { timeout_ms, .. } = &mut event {
+            *timeout_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+        }
+        Some(event)
     }
 
     fn consume(&self, id: &str) -> Option<oneshot::Sender<bool>> {
@@ -209,6 +237,7 @@ impl ConfirmBroker {
 #[derive(Clone)]
 struct StoredCheckpoint {
     checkpoint: RunCheckpoint,
+    intent: RunIntent,
     parent: Option<(Principal, String)>,
     seq: u64,
 }
@@ -530,8 +559,9 @@ pub(crate) struct Run {
     _permit: OwnedMutexGuard<()>,
     _reserved_id: ReservedRunId,
     pub progress: watch::Sender<TaskRunStatus>,
-    pub steering: mpsc::Sender<String>,
-    guidance: mpsc::Receiver<String>,
+    pub steering: mpsc::Sender<Steering>,
+    guidance: mpsc::Receiver<Steering>,
+    intent: RunIntent,
     budget: AdaptiveBudget,
     confirmed_steps: Vec<String>,
     notes: Vec<String>,
@@ -1686,7 +1716,9 @@ impl StarfallBrain {
                 let browser = self.browser.clone().context("No browser executor")?;
                 tokio::task::spawn_blocking(move || browser.perform(&action)).await?
             }
-            ProfileStep::Done { .. } => bail!("Completion is not dispatchable"),
+            ProfileStep::AskUser { .. } | ProfileStep::Done { .. } => {
+                bail!("Step is not dispatchable")
+            }
         }
     }
 
@@ -1707,7 +1739,7 @@ impl StarfallBrain {
         self.active_cli.load(Ordering::Relaxed)
     }
 
-    fn emit_for(&self, owner: Option<Principal>, event: SessionEvent) {
+    pub(crate) fn emit_for(&self, owner: Option<Principal>, event: SessionEvent) {
         let _ = self.events.send(event.clone());
         let _ = self.scoped_events.send((owner, event));
     }
@@ -2041,6 +2073,16 @@ impl StarfallBrain {
         })
     }
 
+    fn stored_intent(&self, run_id: &str, owner: &Principal) -> Option<RunIntent> {
+        let guard = self.checkpoints.lock().unwrap();
+        guard
+            .find_owner(owner)?
+            .resumable
+            .iter()
+            .find(|s| s.checkpoint.run_id == run_id)
+            .map(|s| s.intent.clone())
+    }
+
     pub fn lookup_checkpoint(
         &self,
         run_id: Option<&str>,
@@ -2090,7 +2132,7 @@ impl StarfallBrain {
 
     #[cfg(all(test, unix))]
     pub(crate) fn save_checkpoint(&self, owner: Principal, checkpoint: RunCheckpoint) {
-        self.save_checkpoint_with_parent(owner, checkpoint, None);
+        self.save_checkpoint_with_parent(owner, checkpoint, None, RunIntent::default());
     }
 
     pub(crate) fn save_checkpoint_with_parent(
@@ -2098,6 +2140,7 @@ impl StarfallBrain {
         owner: Principal,
         checkpoint: RunCheckpoint,
         parent: Option<(Principal, String)>,
+        intent: RunIntent,
     ) {
         let mut guard = self.checkpoints.lock().unwrap();
         let seq = guard.next_seq();
@@ -2111,6 +2154,7 @@ impl StarfallBrain {
                 bucket,
                 StoredCheckpoint {
                     checkpoint,
+                    intent,
                     parent,
                     seq,
                 },
@@ -2177,7 +2221,8 @@ impl StarfallBrain {
         action: Option<ActionCommand>,
         owner: Principal,
     ) -> Result<Run> {
-        self.prepare_with_parent_owner(request, action, owner, None)
+        let intent = RunIntent::from_request(&request);
+        self.prepare_with_parent_owner(request, action, owner, None, intent)
     }
 
     pub(crate) fn prepare_with_parent_owner(
@@ -2186,6 +2231,7 @@ impl StarfallBrain {
         action: Option<ActionCommand>,
         owner: Principal,
         checkpoint_owner: Option<Principal>,
+        mut intent: RunIntent,
     ) -> Result<Run> {
         ensure!(
             !request.task.trim().is_empty() && request.max_turns > 0,
@@ -2203,11 +2249,18 @@ impl StarfallBrain {
             .or(self.config.engine.as_deref())
         {
             _ if action.is_some() => "local".into(),
-            None | Some("auto") => self
+            None | Some("auto") if self.config.allow_demo_fallback => self
                 .registry
                 .auto_select()
                 .or_else(|| self.registry.get("demo"))
                 .context("No eligible engine")?
+                .id
+                .clone(),
+            None | Some("auto") => self
+                .registry
+                .auto_select()
+                .filter(|m| !matches!(m.transport, EngineTransport::BuiltinDemo))
+                .context("engine_not_ready")?
                 .id
                 .clone(),
             Some(id) => self.registry.get(id).context("Unknown engine")?.id.clone(),
@@ -2232,6 +2285,9 @@ impl StarfallBrain {
             let cp = self
                 .lookup_checkpoint(Some(resume_id), &lookup_owner)
                 .map_err(anyhow::Error::new)?;
+            if let Some(stored) = self.stored_intent(resume_id, &lookup_owner) {
+                intent.inherit(&stored, request.task == cp.task);
+            }
             confirmed_steps = cp.confirmed_steps.clone();
             notes = cp.notes.clone();
             last_tree_hash = cp.last_tree_hash.clone();
@@ -2276,7 +2332,7 @@ impl StarfallBrain {
         if request.mode != InputMode::DryRun
             && let Some((store, actor_id)) = &self.latch_store
         {
-            match store.admit(actor_id, None)? {
+            match store.admit(actor_id, intent.latch_message_at(timestamp_ms()))? {
                 LatchAdmit::Paused { .. } => bail!("human_takeover_paused"),
                 LatchAdmit::Ended { .. } => bail!("human_takeover_ended"),
                 LatchAdmit::Allow | LatchAdmit::Cleared => {}
@@ -2313,6 +2369,7 @@ impl StarfallBrain {
             progress: watch::channel(status.clone()).0,
             steering,
             guidance,
+            intent,
             status,
             action,
             cleanup: Some(self.backend.clone()),
@@ -2478,6 +2535,7 @@ impl StarfallBrain {
                 run.owner.clone(),
                 checkpoint.clone(),
                 run.parent_checkpoint.clone(),
+                run.intent.clone(),
             );
             self.emit_for(
                 Some(run.owner.clone()),
@@ -2506,6 +2564,7 @@ impl StarfallBrain {
         retry_limit_hit: &mut bool,
     ) -> Result<()> {
         let mut req = run.request.clone();
+        let mut intent = run.intent.clone();
         let mut active_target = req.target_app.clone();
         let manifest = if run.action.is_none() {
             Some(
@@ -2687,13 +2746,7 @@ impl StarfallBrain {
                         }
                     }
                     let seq = u64::from(run.status.commands_executed) + 1;
-                    let cached_intent = UserIntent {
-                        instruction: Some(run.request.task.as_str()),
-                        annotated_targets: &run.request.annotated_targets,
-                        annotated_regions: &run.request.annotated_regions,
-                        secure_target_ref: None,
-                        ambiguous_target: false,
-                    };
+                    let cached_intent = intent.user_intent(&run.request.task);
                     let pre_verdict = self.gate.assess_with_intent(
                         step,
                         cached_tree.as_ref(),
@@ -2989,7 +3042,10 @@ impl StarfallBrain {
                 OverlayPhase::Thinking,
                 format!("Turn {turn} · {} · Thinking", tree.app_name),
             );
-            while let Ok(note) = run.guidance.try_recv() {
+            while let Ok(steering) = run.guidance.try_recv() {
+                intent.steer(&req.task, &steering, is_demo);
+                run.intent.clone_from(&intent);
+                let note = steering.note;
                 push_bounded_note(&mut run.notes, &note);
                 if req.mode != InputMode::DryRun {
                     self.memo.add(
@@ -3301,13 +3357,7 @@ impl StarfallBrain {
                         }
 
                         let seq = u64::from(run.status.commands_executed) + 1;
-                        let user_intent = UserIntent {
-                            instruction: Some(req.task.as_str()),
-                            annotated_targets: &req.annotated_targets,
-                            annotated_regions: &req.annotated_regions,
-                            secure_target_ref: None,
-                            ambiguous_target: false,
-                        };
+                        let user_intent = intent.user_intent(&req.task);
                         let mut verdict =
                             self.gate.assess_with_intent(&cmd, Some(&tree), &user_intent);
                         if verdict.action != SafetyAction::Deny {
@@ -4182,51 +4232,25 @@ impl StarfallBrain {
             }
 
             if let Some((seq, prompt)) = handoff {
-                let waited = Instant::now();
-                let completed = broker.is_some() && self.hand_off(run, &prompt).await;
-                if self.is_interrupted() {
+                let telemetry = ActionTelemetry {
+                    seq,
+                    command_verb: "ask_user".into(),
+                    via: "user".into(),
+                    observe_us: obs.observe_us,
+                    diff_us: obs.diff_us,
+                    infer_us: 0,
+                    safety_us: 0,
+                    dispatch_us: 0,
+                    settle_us: 0,
+                    tokens_used: used,
+                    tokens_saved: saved,
+                };
+                if !self
+                    .settle_handoff(run, &prompt, broker.is_some(), telemetry)
+                    .await
+                {
                     return Ok(());
                 }
-                self.emit_for(
-                    Some(run.owner.clone()),
-                    SessionEvent::CommandExecuted {
-                        seq,
-                        ok: completed,
-                        via: "user".into(),
-                        error: (!completed).then(|| "declined by user".into()),
-                        observed: Default::default(),
-                        telemetry: ActionTelemetry {
-                            seq,
-                            command_verb: "ask_user".into(),
-                            via: "user".into(),
-                            observe_us: obs.observe_us,
-                            diff_us: obs.diff_us,
-                            infer_us: 0,
-                            safety_us: 0,
-                            dispatch_us: micros(waited),
-                            settle_us: 0,
-                            tokens_used: used,
-                            tokens_saved: saved,
-                        },
-                    },
-                );
-                if !completed {
-                    push_bounded_note(&mut run.notes, &format!("User declined: {prompt}"));
-                    run.status.state = RunState::Stopped;
-                    if broker.is_some() {
-                        run.status.stop_reason = Some(StopReason::UserCancelled);
-                        run.status.summary =
-                            "요청드린 단계를 진행하지 않아 작업을 여기서 멈췄어요.".into();
-                    } else {
-                        run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
-                        run.status.error = Some(format!(
-                            "직접 해 주셔야 하는 단계가 있는데 이 실행에는 답을 받을 창구가 없어 멈췄어요: {prompt}"
-                        ));
-                    }
-                    return Ok(());
-                }
-                run.status.commands_executed += 1;
-                run.progress.send_replace(run.status.clone());
                 if session.is_none() {
                     run.status.state = RunState::Done;
                     run.status.stop_reason = Some(StopReason::Completed);
@@ -4319,6 +4343,7 @@ impl StarfallBrain {
             _ => "shell",
         };
         let mut task = run.request.task.clone();
+        let mut intent = run.intent.clone();
         let mut tracker = PartialReplanTracker::new(gate.max_replans);
         let mut banner = run.resume_banner.take();
         let mut evidence = EvidenceBundle::default();
@@ -4336,7 +4361,10 @@ impl StarfallBrain {
                 return Ok(());
             }
             run.status.turn = turn;
-            while let Ok(note) = run.guidance.try_recv() {
+            while let Ok(steering) = run.guidance.try_recv() {
+                intent.steer(&task, &steering, false);
+                run.intent.clone_from(&intent);
+                let note = steering.note;
                 push_bounded_note(&mut run.notes, &note);
                 task.push_str("\n[Live Steering Instruction]\n");
                 task.push_str(&note);
@@ -4389,13 +4417,7 @@ impl StarfallBrain {
                     bail!("surface_denied:{code}: {reason}");
                 }
                 let probe = step.safety_command();
-                let user_intent = UserIntent {
-                    instruction: Some(task.as_str()),
-                    annotated_targets: &run.request.annotated_targets,
-                    annotated_regions: &run.request.annotated_regions,
-                    secure_target_ref: None,
-                    ambiguous_target: false,
-                };
+                let user_intent = intent.user_intent(&task);
                 let verdict = self.gate.assess_with_intent(&probe, None, &user_intent);
                 self.emit_for(
                     Some(run.owner.clone()),
@@ -4426,6 +4448,39 @@ impl StarfallBrain {
                         run.status.summary = "Confirmation declined or expired".into();
                         return Ok(());
                     }
+                }
+                if let ProfileStep::AskUser { prompt } = &step
+                    && mode != InputMode::DryRun
+                {
+                    let telemetry = ActionTelemetry {
+                        seq,
+                        command_verb: step.verb().into(),
+                        via: "user".into(),
+                        observe_us: 0,
+                        diff_us: 0,
+                        infer_us: std::mem::take(&mut infer_us),
+                        safety_us: verdict.elapsed_us,
+                        dispatch_us: 0,
+                        settle_us: 0,
+                        tokens_used: tokens,
+                        tokens_saved: 0,
+                    };
+                    if !self
+                        .settle_handoff(run, prompt, broker.is_some(), telemetry)
+                        .await
+                    {
+                        return Ok(());
+                    }
+                    let done = format!(
+                        "The user finished the step you asked for ({prompt}). The state has changed: check the current state again before done, then continue the task."
+                    );
+                    push_bounded_note(&mut run.notes, &done);
+                    banner = Some(done);
+                    evidence = EvidenceBundle::default();
+                    last_output.clear();
+                    tracker.verified_prefix.clear();
+                    turn -= 1;
+                    break;
                 }
                 let failure = if let ProfileStep::Done { summary } = &step {
                     evidence.model_summary.clone_from(summary);
@@ -4535,6 +4590,49 @@ impl StarfallBrain {
         }
     }
 
+    async fn settle_handoff(
+        &self,
+        run: &mut Run,
+        prompt: &str,
+        answerable: bool,
+        mut telemetry: ActionTelemetry,
+    ) -> bool {
+        let waited = Instant::now();
+        let completed = answerable && self.hand_off(run, prompt).await;
+        if self.is_interrupted() {
+            return false;
+        }
+        telemetry.dispatch_us = micros(waited);
+        self.emit_for(
+            Some(run.owner.clone()),
+            SessionEvent::CommandExecuted {
+                seq: telemetry.seq,
+                ok: completed,
+                via: "user".into(),
+                error: (!completed).then(|| "declined by user".into()),
+                observed: Default::default(),
+                telemetry,
+            },
+        );
+        if completed {
+            run.status.commands_executed += 1;
+            run.progress.send_replace(run.status.clone());
+            return true;
+        }
+        push_bounded_note(&mut run.notes, &format!("User declined: {prompt}"));
+        run.status.state = RunState::Stopped;
+        if answerable {
+            run.status.stop_reason = Some(StopReason::UserCancelled);
+            run.status.summary = "요청드린 단계를 진행하지 않아 작업을 여기서 멈췄어요.".into();
+        } else {
+            run.status.stop_reason = Some(StopReason::ConfirmationDeclined);
+            run.status.error = Some(format!(
+                "직접 해 주셔야 하는 단계가 있는데 이 실행에는 답을 받을 창구가 없어 멈췄어요: {prompt}"
+            ));
+        }
+        false
+    }
+
     async fn hand_off(&self, run: &mut Run, prompt: &str) -> bool {
         let _ = self.backend.release_all();
         self.overlay.hide();
@@ -4582,26 +4680,29 @@ impl StarfallBrain {
         verdict: &SafetyVerdict,
     ) -> bool {
         let id = new_id();
-        let reply = broker.register_with(&id, format_step(cmd), verdict.reason.clone());
+        let timeout_ms = self.config.confirm_timeout_ms;
+        let limit = Duration::from_millis(timeout_ms);
+        let start = Instant::now();
+        let event = SessionEvent::ConfirmationRequired {
+            confirmation_id: id.clone(),
+            command: cmd.redacted(),
+            verdict: verdict.clone(),
+            timeout_ms,
+        };
+        let reply = broker.register_pending(
+            &id,
+            format_step(cmd),
+            verdict.reason.clone(),
+            Some((event.clone(), start + limit)),
+        );
         if self.is_interrupted() {
             broker.clear();
             return false;
         }
-        let timeout_ms = self.config.confirm_timeout_ms;
-        let limit = Duration::from_millis(timeout_ms);
-        let start = Instant::now();
         status.state = RunState::NeedsConfirmation;
         progress.send_replace(status.clone());
         self.status_for(owner, status);
-        self.emit_for(
-            Some(owner.clone()),
-            SessionEvent::ConfirmationRequired {
-                confirmation_id: id.clone(),
-                command: cmd.redacted(),
-                verdict: verdict.clone(),
-                timeout_ms,
-            },
-        );
+        self.emit_for(Some(owner.clone()), event);
         let allowed = matches!(tokio::time::timeout(limit, reply).await, Ok(Ok(true)))
             && start.elapsed() < limit;
         broker.consume(&id);

@@ -4439,6 +4439,8 @@ esac"#,
                             value: None,
                             actions: Vec::new(),
                             children_count: 0,
+                            parent: None,
+                            depth: 0,
                         });
                     }
                     Ok(tree)
@@ -4516,6 +4518,8 @@ respond 'done \"all turns completed\"'"#,
                 value: None,
                 actions: vec!["AXPress".into()],
                 children_count: 0,
+                parent: None,
+                depth: 0,
             };
             let before = UiTreeSnapshot {
                 app_name: "ego lite".into(),
@@ -4534,6 +4538,8 @@ respond 'done \"all turns completed\"'"#,
                         value: None,
                         actions: Vec::new(),
                         children_count: 0,
+                        parent: None,
+                        depth: 0,
                     },
                     delete_btn.clone(),
                 ],
@@ -4562,6 +4568,8 @@ respond 'done \"all turns completed\"'"#,
                         value: None,
                         actions: Vec::new(),
                         children_count: 0,
+                        parent: None,
+                        depth: 0,
                     },
                     shifted_btn,
                 ],
@@ -4634,6 +4642,70 @@ respond 'done \"all turns completed\"'"#,
                 rebind_confirmed_target(&before, &after_pid_change, &shell),
                 Ok(shell)
             );
+        }
+
+        #[tokio::test]
+        async fn unknown_after_dispatch_never_auto_retries_or_replans() -> Result<()> {
+            let mut cfg = sf_os::ScenarioConfig::default();
+            cfg.app_name = "Billing".into();
+            cfg.window_title = "Checkout".into();
+            let backend = Arc::new(sf_os::ScenarioBackend::new(
+                cfg,
+                vec![UiNode {
+                    ref_id: "@e1".into(),
+                    role: UiRole::Button,
+                    name: "Continue".into(),
+                    value: None,
+                    bounds: Rect::new(100, 100, 120, 40),
+                    enabled: true,
+                    focused: false,
+                    secure: false,
+                    actions: vec!["AXPress".into()],
+                    children_count: 0,
+                    parent: None,
+                    depth: 0,
+                }],
+            ));
+            backend.push_outcome(sf_os::ExecOutcome::unknown_after_dispatch(
+                "AXPress",
+                Some(sf_protocol::Rung::AxAction),
+                "transport dropped after dispatch",
+            ));
+            let cli = Cli::new(
+                "claude-code",
+                "receive\nrespond 'click @e1'\nreceive\nrespond 'click @e1'",
+            )?;
+            let receipts = Arc::new(MemoryReceiptSink::new());
+            let brain = StarfallBrain::with_registry(
+                backend.clone(),
+                BrainConfig::default(),
+                cli.registry.clone(),
+            )
+            .with_receipt_sink(receipts.clone())
+            .with_completion_gate(crate::CompletionGate::default().with_max_replans(3));
+            let mut req = cli.request("Click Continue");
+            req.mode = InputMode::Background;
+            req.max_turns = 4;
+            let status = run(&brain, req).await?;
+            assert_eq!(status.state, RunState::Failed, "{status:?}");
+            assert_eq!(status.stop_reason, Some(StopReason::ActionFailed));
+            assert!(
+                status
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("unknown_after_dispatch")),
+                "{status:?}"
+            );
+            assert_eq!(backend.executed_actions().len(), 1);
+            assert_eq!(cli.counts()?, (1, 1));
+            assert!(receipts.receipts().iter().any(|r| matches!(
+                r.dispatch_outcome,
+                Some(sf_protocol::DispatchOutcome::UnknownAfterDispatch {
+                    rung: Some(sf_protocol::Rung::AxAction),
+                    ..
+                })
+            )));
+            Ok(())
         }
     }
 }

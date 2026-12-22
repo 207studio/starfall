@@ -81,6 +81,8 @@ impl State {
                     _ => vec![],
                 },
                 children_count: u32::from(i == 3 && self.searched),
+                parent: None,
+                depth: 0,
             })
             .collect()
     }

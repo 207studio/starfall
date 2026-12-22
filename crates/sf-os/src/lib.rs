@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use sf_protocol::{
-    ActionCommand, DisplayInfo, InputMode, MouseButton, PermissionState, Point, Rect, UiNode,
-    UiRole, UiTreeSnapshot, WindowSummary,
+    ActionCommand, DispatchOutcome, DisplayInfo, InputMode, MouseButton, PermissionState, Point,
+    Rect, Rung, UiNode, UiRole, UiTreeSnapshot, WindowSummary,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod desktop;
 pub mod mock;
+pub mod scenario;
 pub use mock::MockOsBackend;
+pub use scenario::{ScenarioBackend, ScenarioConfig};
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -46,14 +48,31 @@ pub struct WindowProbe {
     pub frontmost_bounds: Rect,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub ok: bool,
+    pub outcome: DispatchOutcome,
     pub via: String,
     pub error: Option<String>,
     pub observed: BTreeMap<String, String>,
     pub cursor: Option<Point>,
     pub local_note: Option<String>,
+}
+
+impl Default for ExecOutcome {
+    fn default() -> Self {
+        Self {
+            ok: false,
+            outcome: DispatchOutcome::NotDispatched {
+                reason: String::new(),
+            },
+            via: String::new(),
+            error: None,
+            observed: BTreeMap::new(),
+            cursor: None,
+            local_note: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -177,6 +196,8 @@ fn snapshot(
         node.secure.hash(&mut hasher);
         node.actions.hash(&mut hasher);
         node.children_count.hash(&mut hasher);
+        node.parent.hash(&mut hasher);
+        node.depth.hash(&mut hasher);
     }
     Ok(UiTreeSnapshot {
         epoch: window.pid.into(),
@@ -458,21 +479,68 @@ fn points(cmd: &ActionCommand, node: Option<&UiNode>) -> Vec<Point> {
 }
 
 impl ExecOutcome {
-    fn success(via: &str, cursor: Option<Point>) -> Self {
+    pub fn infer_rung(via: &str) -> Option<Rung> {
+        match via {
+            "AXPress" => Some(Rung::AxAction),
+            "AXFocus" | "AXValue" | "UIA" => Some(Rung::AxAttribute),
+            "menu" | "AXMenu" => Some(Rung::Menu),
+            "post_to_pid" | "CGEventPostToPid" | "PostMessage" => Some(Rung::PostToPid),
+            "hid" | "CGEventPost" | "SendInput" => Some(Rung::Hid),
+            _ => None,
+        }
+    }
+
+    pub fn confirmed(via: impl Into<String>, rung: Option<Rung>, cursor: Option<Point>) -> Self {
+        let via = via.into();
+        let rung = rung.or_else(|| Self::infer_rung(&via));
         Self {
             ok: true,
-            via: via.into(),
+            outcome: DispatchOutcome::Confirmed { rung },
+            via,
             cursor,
             ..Self::default()
         }
     }
 
-    fn refused(error: impl Into<String>) -> Self {
+    pub fn unknown_after_dispatch(
+        via: impl Into<String>,
+        rung: Option<Rung>,
+        reason: impl Into<String>,
+    ) -> Self {
+        let via = via.into();
+        let rung = rung.or_else(|| Self::infer_rung(&via));
+        let reason = reason.into();
         Self {
-            via: "blocked".into(),
-            error: Some(error.into()),
+            ok: false,
+            outcome: DispatchOutcome::UnknownAfterDispatch {
+                rung,
+                reason: reason.clone(),
+            },
+            via,
+            error: Some(reason),
             ..Self::default()
         }
+    }
+
+    pub fn not_dispatched(via: impl Into<String>, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self {
+            ok: false,
+            outcome: DispatchOutcome::NotDispatched {
+                reason: reason.clone(),
+            },
+            via: via.into(),
+            error: Some(reason),
+            ..Self::default()
+        }
+    }
+
+    pub fn success(via: &str, cursor: Option<Point>) -> Self {
+        Self::confirmed(via, Self::infer_rung(via), cursor)
+    }
+
+    pub fn refused(error: impl Into<String>) -> Self {
+        Self::not_dispatched("blocked", error)
     }
 
     fn local(cmd: &ActionCommand, mode: InputMode, node: Option<&UiNode>) -> Option<Self> {
@@ -638,6 +706,8 @@ mod tests {
             secure,
             actions: vec!["AXValue".into()],
             children_count: 0,
+            parent: None,
+            depth: 0,
         }
     }
 
@@ -654,6 +724,8 @@ mod tests {
             secure,
             actions: Vec::new(),
             children_count: 0,
+            parent: None,
+            depth: 0,
         };
         let paste = ActionCommand::PasteRef {
             target_ref: "@e1".into(),

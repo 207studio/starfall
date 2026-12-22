@@ -1,3 +1,4 @@
+use sf_protocol::{DispatchOutcome, EffectClass};
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20,6 +21,10 @@ pub struct AuditReceipt {
     pub phase: AuditPhase,
     pub ok: bool,
     pub via: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_class: Option<EffectClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_outcome: Option<DispatchOutcome>,
     pub timestamp_ms: i64,
 }
 

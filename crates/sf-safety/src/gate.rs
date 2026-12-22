@@ -540,6 +540,8 @@ mod tests {
                 secure,
                 actions: vec![],
                 children_count: 0,
+                parent: None,
+                depth: 0,
             }],
         }
     }

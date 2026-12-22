@@ -1,0 +1,16 @@
+[package]
+name = "sf-script"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Deterministic UI script locator, outline, parser, runner, and Starfall execution adapter"
+
+[dependencies]
+regex = "1"
+sf-execution = { path = "../sf-execution" }
+sf-os = { path = "../sf-os" }
+sf-protocol = { path = "../sf-protocol" }
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+sf-perception = { path = "../sf-perception" }

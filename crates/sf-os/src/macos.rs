@@ -873,7 +873,7 @@ impl Element {
             .filter_map(|r| string(unsafe { CFType::wrap_under_get_rule(*r) }))
             .collect()
     }
-    fn node(&self, index: usize, children_count: u32) -> UiNode {
+    fn node(&self, index: usize, children_count: u32, parent: Option<usize>, depth: u16) -> UiNode {
         let role = self.text("AXRole").unwrap_or_default();
         let subrole = match self.get("AXSubrole") {
             Ok(v) => string(v),
@@ -922,6 +922,8 @@ impl Element {
             secure,
             actions: self.actions(),
             children_count,
+            parent,
+            depth,
         }
     }
     fn is_settable(&self, key: &str) -> bool {
@@ -1038,24 +1040,26 @@ fn walk(pid: u32, budget: usize) -> Result<Vec<(UiNode, Element)>> {
     } else {
         Vec::new()
     };
-    let mut pending = if roots.is_empty() {
-        VecDeque::from([app])
+    let mut pending: VecDeque<(Element, Option<usize>, u16)> = if roots.is_empty() {
+        VecDeque::from([(app, None, 0)])
     } else {
-        VecDeque::from(roots)
+        roots.into_iter().map(|e| (e, None, 0)).collect()
     };
     let mut result = Vec::new();
-    while let Some(element) = pending.pop_front() {
+    while let Some((element, parent, depth)) = pending.pop_front() {
         let children = element
             .get("AXChildren")
             .ok()
             .and_then(|v| v.downcast_into::<CFArray>());
         let count = children.as_ref().map_or(0, |c| c.len() as u32);
-        let node = element.node(result.len() + 1, count);
+        let my_idx = result.len();
+        let node = element.node(my_idx + 1, count, parent, depth);
         if !node.secure
             && let Some(children) = children
         {
             let remaining = budget.saturating_sub(result.len() + pending.len() + 1);
             if remaining > 0 {
+                let child_depth = depth.saturating_add(1);
                 pending.extend(
                     children
                         .iter()
@@ -1065,7 +1069,8 @@ fn walk(pid: u32, budget: usize) -> Result<Vec<(UiNode, Element)>> {
                                 .iter()
                                 .any(|r| unsafe { CFEqual(r.as_CFTypeRef(), child.raw()) })
                         })
-                        .take(remaining),
+                        .take(remaining)
+                        .map(|child| (child, Some(my_idx), child_depth)),
                 );
             }
         }
@@ -1670,7 +1675,7 @@ impl OsBackend for MacOsBackend {
             return None;
         }
         let element = unsafe { owned(raw) }.and_then(Element::from)?;
-        Some(sanitized_inspect_summary(element.node(0, 0)))
+        Some(sanitized_inspect_summary(element.node(0, 0, None, 0)))
     }
 }
 

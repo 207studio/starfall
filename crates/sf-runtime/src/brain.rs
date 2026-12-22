@@ -1338,9 +1338,15 @@ impl<'a> AuditLog<'a> {
                 phase: AuditPhase::Intent,
                 ok: false,
                 via: String::new(),
+                effect_class: None,
+                dispatch_outcome: None,
                 timestamp_ms: 0,
             }),
         }
+    }
+
+    fn set_effect_class(&self, effect_class: Option<sf_protocol::EffectClass>) {
+        self.receipt.lock().unwrap().effect_class = effect_class;
     }
 
     fn intent(&self, verb: &str, context: Option<(u32, u32, &str)>) {
@@ -1356,6 +1362,7 @@ impl<'a> AuditLog<'a> {
         receipt.timestamp_ms = timestamp_ms();
         receipt.ok = false;
         receipt.via.clear();
+        receipt.dispatch_outcome = None;
         self.sink.record(receipt.clone());
     }
 
@@ -1363,6 +1370,7 @@ impl<'a> AuditLog<'a> {
         let mut receipt = self.receipt.lock().unwrap();
         receipt.phase = AuditPhase::Result;
         receipt.ok = outcome.ok;
+        receipt.dispatch_outcome = Some(outcome.outcome.clone());
         receipt.timestamp_ms = timestamp_ms();
         receipt.via = match outcome.via.as_str() {
             via @ ("dry_run" | "local" | "blocked" | "release" | "hid" | "post_to_pid"
@@ -3647,6 +3655,9 @@ impl StarfallBrain {
                         }
                         let dispatch = Instant::now();
                         let mut extra_note = None;
+                        if let Some(log) = &audit {
+                            log.set_effect_class(verdict.effect_class);
+                        }
                         let mut outcome = if let Some(failed) = resolve_failure {
                             failed
                         } else if let ActionCommand::FillSecret {
@@ -3663,11 +3674,7 @@ impl StarfallBrain {
                                 );
                             }
                             let out = if req.mode == InputMode::DryRun {
-                                ExecOutcome {
-                                    ok: true,
-                                    via: "dry_run".into(),
-                                    ..Default::default()
-                                }
+                                ExecOutcome::confirmed("dry_run", None, None)
                             } else {
                                 let fill_req = FillRequest {
                                     target: target.clone(),
@@ -3677,17 +3684,10 @@ impl StarfallBrain {
                                     run_id: Some(run.status.run_id.clone()),
                                 };
                                 match self.secret_filler.fill(&fill_req) {
-                                    Ok(receipt) => ExecOutcome {
-                                        ok: true,
-                                        via: receipt.via,
-                                        ..Default::default()
-                                    },
-                                    Err(refusal) => ExecOutcome {
-                                        ok: false,
-                                        via: "secret_refused".into(),
-                                        error: Some(refusal.to_string()),
-                                        ..Default::default()
-                                    },
+                                    Ok(receipt) => ExecOutcome::confirmed(receipt.via, None, None),
+                                    Err(refusal) => {
+                                        ExecOutcome::not_dispatched("secret_refused", refusal.to_string())
+                                    }
                                 }
                             };
                             if let Some(log) = &audit {
@@ -3699,11 +3699,7 @@ impl StarfallBrain {
                                 log.intent("shell", Some((turn, attempt, tree.hash.as_str())));
                             }
                             let out = if req.mode == InputMode::DryRun {
-                                ExecOutcome {
-                                    ok: true,
-                                    via: "dry_run".into(),
-                                    ..Default::default()
-                                }
+                                ExecOutcome::confirmed("dry_run", None, None)
                             } else if let Some(shell) = self.shell.clone() {
                                 let cmd_text = command.clone();
                                 let receipt =
@@ -3724,35 +3720,25 @@ impl StarfallBrain {
                                 if !clipped.is_empty() {
                                     extra_note = Some(clipped.clone());
                                 }
-                                let mut out = ExecOutcome {
-                                    ok: receipt.ok,
-                                    via: "shell".into(),
-                                    error: (!receipt.ok).then(|| {
-                                        if clipped.is_empty() {
-                                            format!(
-                                                "exit code {}",
-                                                receipt.exit_code.unwrap_or(-1)
-                                            )
-                                        } else {
-                                            clipped
-                                        }
-                                    }),
-                                    ..Default::default()
+                                let mut out = if receipt.ok {
+                                    ExecOutcome::confirmed("shell", None, None)
+                                } else {
+                                    let reason = if clipped.is_empty() {
+                                        format!("exit code {}", receipt.exit_code.unwrap_or(-1))
+                                    } else {
+                                        clipped
+                                    };
+                                    ExecOutcome::not_dispatched("shell", reason)
                                 };
                                 if let Some(code) = receipt.exit_code {
                                     out.observed.insert("exit_code".into(), code.to_string());
                                 }
                                 out
                             } else {
-                                ExecOutcome {
-                                    ok: false,
-                                    via: "blocked".into(),
-                                    error: Some(
-                                        "shell executor is not enabled; use open_app or GUI actions"
-                                            .into(),
-                                    ),
-                                    ..Default::default()
-                                }
+                                ExecOutcome::not_dispatched(
+                                    "blocked",
+                                    "shell executor is not enabled; use open_app or GUI actions",
+                                )
                             };
                             if let Some(log) = &audit {
                                 log.result(&out);
@@ -3969,6 +3955,10 @@ impl StarfallBrain {
                             recovery.push_log(fail_msg);
                             force_vision = true;
                             turn_signatures.push(format!("fail:{}", command_signature(&cmd)));
+                            if outcome.outcome.is_unknown_after_dispatch() {
+                                run.status.stop_reason = Some(StopReason::ActionFailed);
+                                bail!("unknown_after_dispatch: {err_text}");
+                            }
                             if gate.is_some() && tracker.can_replan() {
                                 let reason = format!("{} failed: {err_text}", format_step(&cmd));
                                 let state = tracker.fail(reason);
@@ -4408,6 +4398,7 @@ impl StarfallBrain {
                     format!("Completion rejected: {}", assessed.reason)
                 } else {
                     if let Some(log) = audit {
+                        log.set_effect_class(verdict.effect_class);
                         log.intent(step.verb(), Some((turn, 1, evidence.after_hash.as_str())));
                     }
                     let dispatch = Instant::now();
@@ -4429,11 +4420,10 @@ impl StarfallBrain {
                             .take(PROFILE_OUTPUT_LIMIT)
                             .collect::<String>()
                     });
-                    let outcome = ExecOutcome {
-                        ok: receipt.ok,
-                        via: via.into(),
-                        error: error.clone(),
-                        ..Default::default()
+                    let outcome = if receipt.ok {
+                        ExecOutcome::confirmed(via, None, None)
+                    } else {
+                        ExecOutcome::not_dispatched(via, error.clone().unwrap_or_default())
                     };
                     if let Some(log) = audit {
                         log.result(&outcome);

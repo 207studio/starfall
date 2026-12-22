@@ -173,6 +173,58 @@ pub struct UiNode {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
     pub children_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<usize>,
+    #[serde(default)]
+    pub depth: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rung {
+    AxAction,
+    AxAttribute,
+    Menu,
+    PostToPid,
+    Hid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DispatchOutcome {
+    Confirmed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rung: Option<Rung>,
+    },
+    UnknownAfterDispatch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rung: Option<Rung>,
+        reason: String,
+    },
+    NotDispatched {
+        reason: String,
+    },
+}
+
+impl DispatchOutcome {
+    pub fn is_confirmed(&self) -> bool {
+        matches!(self, Self::Confirmed { .. })
+    }
+
+    pub fn may_retry(&self) -> bool {
+        matches!(self, Self::NotDispatched { .. })
+    }
+
+    pub fn is_unknown_after_dispatch(&self) -> bool {
+        matches!(self, Self::UnknownAfterDispatch { .. })
+    }
+
+    pub fn rung(&self) -> Option<Rung> {
+        match self {
+            Self::Confirmed { rung } | Self::UnknownAfterDispatch { rung, .. } => *rung,
+            Self::NotDispatched { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

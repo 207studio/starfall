@@ -133,7 +133,13 @@ impl Client {
         }
     }
 
-    fn node(&self, element: &IUIAutomationElement, ref_id: String) -> UiNode {
+    fn node(
+        &self,
+        element: &IUIAutomationElement,
+        ref_id: String,
+        parent: Option<usize>,
+        depth: u16,
+    ) -> UiNode {
         unsafe {
             let secure = element
                 .CachedIsPassword()
@@ -176,6 +182,8 @@ impl Client {
                 secure,
                 actions,
                 children_count: 0,
+                parent,
+                depth,
             }
         }
     }
@@ -186,11 +194,12 @@ impl Client {
             nodes: Vec::new(),
             document_children: None,
         };
-        let mut pending = vec![root];
+        let mut pending: Vec<(IUIAutomationElement, Option<usize>, u16)> = vec![(root, None, 0)];
         while walk.nodes.len() < limit
-            && let Some(element) = pending.pop()
+            && let Some((element, parent, depth)) = pending.pop()
         {
-            let mut node = self.node(&element, format!("@e{}", walk.nodes.len() + 1));
+            let my_idx = walk.nodes.len();
+            let mut node = self.node(&element, format!("@e{}", my_idx + 1), parent, depth);
             if !node.secure && walk.nodes.len() + 1 < limit {
                 let found = unsafe {
                     element.FindAllBuildCache(TreeScope_Children, &self.children, &self.cache)
@@ -202,10 +211,12 @@ impl Client {
                     .unwrap_or(0);
                 if let Ok(found) = found {
                     let wanted = i32::try_from(limit).unwrap_or(i32::MAX);
+                    let child_depth = depth.saturating_add(1);
                     pending.extend(
                         (0..count.min(wanted))
                             .rev()
-                            .filter_map(|index| unsafe { found.GetElement(index) }.ok()),
+                            .filter_map(|index| unsafe { found.GetElement(index) }.ok())
+                            .map(|child| (child, Some(my_idx), child_depth)),
                     );
                 }
                 node.children_count = count.max(0) as u32;
@@ -271,7 +282,7 @@ pub fn inspect_point(point: Point, app: Option<&str>) -> Result<Option<UiNode>> 
     let wanted = app.is_empty()
         || app.parse() == Ok(pid)
         || window::executable_name(pid).is_some_and(|name| name.eq_ignore_ascii_case(app));
-    Ok((wanted && pid != std::process::id()).then(|| client.node(&element, String::new())))
+    Ok((wanted && pid != std::process::id()).then(|| client.node(&element, String::new(), None, 0)))
 }
 
 fn is_unchanged(live: &UiNode, expected: &UiNode) -> bool {

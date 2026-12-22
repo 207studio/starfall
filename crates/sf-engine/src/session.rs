@@ -2332,6 +2332,8 @@ mod tests {
             secure,
             actions: vec![],
             children_count: 0,
+            parent: None,
+            depth: 0,
         })
         .collect();
         UiTreeSnapshot {
@@ -3137,6 +3139,8 @@ echo '{"id":6,"result":{"session_id":"s","final_text":"done \"ok\""}}'
                 secure: false,
                 actions: vec![],
                 children_count: 0,
+                parent: None,
+                depth: 0,
             });
         }
         nodes.push(UiNode {
@@ -3150,6 +3154,8 @@ echo '{"id":6,"result":{"session_id":"s","final_text":"done \"ok\""}}'
             secure: false,
             actions: vec![],
             children_count: 0,
+            parent: None,
+            depth: 0,
         });
         nodes.push(UiNode {
             ref_id: "@e257".into(),
@@ -3162,6 +3168,8 @@ echo '{"id":6,"result":{"session_id":"s","final_text":"done \"ok\""}}'
             secure: false,
             actions: vec![],
             children_count: 0,
+            parent: None,
+            depth: 0,
         });
         nodes.push(UiNode {
             ref_id: "@e258".into(),
@@ -3174,6 +3182,8 @@ echo '{"id":6,"result":{"session_id":"s","final_text":"done \"ok\""}}'
             secure: false,
             actions: vec![],
             children_count: 0,
+            parent: None,
+            depth: 0,
         });
         nodes.push(UiNode {
             ref_id: "@e259".into(),
@@ -3186,6 +3196,8 @@ echo '{"id":6,"result":{"session_id":"s","final_text":"done \"ok\""}}'
             secure: false,
             actions: vec![],
             children_count: 0,
+            parent: None,
+            depth: 0,
         });
         nodes.push(UiNode {
             ref_id: "@e260".into(),
@@ -3198,6 +3210,8 @@ echo '{"id":6,"result":{"session_id":"s","final_text":"done \"ok\""}}'
             secure: true,
             actions: vec![],
             children_count: 0,
+            parent: None,
+            depth: 0,
         });
         let snapshot = UiTreeSnapshot {
             epoch: 1,

@@ -545,6 +545,8 @@ mod tests {
             secure: false,
             actions: vec![],
             children_count: 0,
+            parent: None,
+            depth: 0,
         }
     }
 

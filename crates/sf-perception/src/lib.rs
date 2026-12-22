@@ -21,7 +21,8 @@ pub use resolve::{TargetResolution, resolve_ax_target};
 pub use ring::{AdaptiveCadence, BoundedFrameRing, FrameEntry};
 pub use sf_protocol::escape_screen_fence;
 pub use semantic::{
-    ax_coverage, diff_trees, normalize_and_hash, render_delta, render_ir, summarize_delta,
+    ax_coverage, diff_trees, normalize_and_hash, render_delta, render_ir, stable_regression_hash,
+    summarize_delta,
 };
 pub use som::{SomMark, SomOverlayResult, encode_som_overlay, render_som_legend};
 pub use tile::{encode_dirty_tile, encode_full_keyframe, encode_zoomed_crop};
@@ -53,6 +54,8 @@ mod tests {
                     secure: false,
                     actions: vec![],
                     children_count: 0,
+                    parent: None,
+                    depth: 0,
                 })
                 .collect(),
             hash: String::new(),
@@ -454,5 +457,37 @@ mod tests {
         assert_eq!(pkt.tile_bounds, Some(small_crop));
         assert_eq!(pkt.tile_encoded_size, Some([80, 60]));
         assert!(pkt.tile_jpeg_b64.is_some());
+    }
+
+    #[test]
+    fn stable_regression_hash_ignores_epoch_pid_display_and_secure_values() {
+        let mut a = tree(&["@e1", "@e2"]);
+        a.nodes[0].role = UiRole::Window;
+        a.nodes[0].name = "Main".into();
+        a.nodes[1].role = UiRole::TextField;
+        a.nodes[1].name = "Password".into();
+        a.nodes[1].secure = true;
+        a.nodes[1].value = Some("secret-one".into());
+        a.nodes[1].parent = Some(0);
+        a.nodes[1].depth = 1;
+
+        let mut b = a.clone();
+        b.epoch = 9999;
+        b.seq = 77;
+        b.timestamp_ms = 123_456_789;
+        b.app_pid = 8888;
+        b.display.id = 4;
+        b.display.scale_factor = 2.0;
+        b.display.origin_x = 1440;
+        b.nodes[1].value = Some("secret-two".into());
+
+        assert_ne!(
+            normalize_and_hash(a.clone()).hash,
+            normalize_and_hash(b.clone()).hash
+        );
+        assert_eq!(stable_regression_hash(&a), stable_regression_hash(&b));
+
+        b.nodes[1].name = "Confirm".into();
+        assert_ne!(stable_regression_hash(&a), stable_regression_hash(&b));
     }
 }

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 const HASH_DOMAIN: &[u8] = b"sf-tree-v2\0";
+const REGRESSION_HASH_DOMAIN: &[u8] = b"sf-regression-v1\0";
 
 fn hash_str(hasher: &mut blake3::Hasher, s: &str) {
     hasher.update(&(s.len() as u64).to_le_bytes());
@@ -78,6 +79,8 @@ fn hash_snapshot(snapshot: &UiTreeSnapshot) -> String {
             secure,
             actions,
             children_count,
+            parent,
+            depth,
         } = node;
         hash_str(&mut hasher, ref_id);
         hasher.update(&[role_tag(*role)]);
@@ -101,6 +104,63 @@ fn hash_snapshot(snapshot: &UiTreeSnapshot) -> String {
             hash_str(&mut hasher, action);
         }
         hasher.update(&children_count.to_le_bytes());
+        match parent {
+            None => {
+                hasher.update(&[0u8]);
+            }
+            Some(p) => {
+                hasher.update(&[1u8]);
+                hasher.update(&(*p as u64).to_le_bytes());
+            }
+        }
+        hasher.update(&depth.to_le_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+pub fn stable_regression_hash(snapshot: &UiTreeSnapshot) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(REGRESSION_HASH_DOMAIN);
+    hash_str(&mut hasher, &snapshot.app_name);
+    hash_str(&mut hasher, &snapshot.window_title);
+    hasher.update(&(snapshot.nodes.len() as u64).to_le_bytes());
+    for node in &snapshot.nodes {
+        hash_str(&mut hasher, &node.ref_id);
+        hasher.update(&[role_tag(node.role)]);
+        hash_str(&mut hasher, &node.name);
+        if node.secure {
+            hasher.update(&[0u8]);
+        } else {
+            match &node.value {
+                None => {
+                    hasher.update(&[0u8]);
+                }
+                Some(v) => {
+                    hasher.update(&[1u8]);
+                    hash_str(&mut hasher, v);
+                }
+            }
+        }
+        hasher.update(&[
+            u8::from(node.enabled),
+            u8::from(node.focused),
+            u8::from(node.secure),
+        ]);
+        hasher.update(&(node.actions.len() as u64).to_le_bytes());
+        for action in &node.actions {
+            hash_str(&mut hasher, action);
+        }
+        hasher.update(&node.children_count.to_le_bytes());
+        match node.parent {
+            None => {
+                hasher.update(&[0u8]);
+            }
+            Some(p) => {
+                hasher.update(&[1u8]);
+                hasher.update(&(p as u64).to_le_bytes());
+            }
+        }
+        hasher.update(&node.depth.to_le_bytes());
     }
     hasher.finalize().to_hex().to_string()
 }

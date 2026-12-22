@@ -402,6 +402,7 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
         resume_run_id: None,
         computer_id: None,
         step_profile: profile,
+        ..Default::default()
     };
     let status = brain.run_task(req, Some(broker)).await?;
     ctrl_c.abort();

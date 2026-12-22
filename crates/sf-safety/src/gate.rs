@@ -10,6 +10,7 @@ pub struct UserIntent<'a> {
     pub annotated_regions: &'a [Rect],
     pub secure_target_ref: Option<&'a str>,
     pub ambiguous_target: bool,
+    pub bot_authored: bool,
 }
 
 #[derive(Debug, Default)]
@@ -123,6 +124,9 @@ fn risky_or_allowed(
     nodes: &[UiNode],
     intent: &UserIntent<'_>,
 ) -> Rule {
+    if intent.bot_authored || matches!(class, EffectClass::Pay | EffectClass::SignIn) {
+        return risky_rule(class);
+    }
     if intent.ambiguous_target {
         return (
             SafetyAction::Confirm,
@@ -480,7 +484,7 @@ fn shortcut(keys: &[String], nodes: &[UiNode], intent: &UserIntent<'_>) -> Rule 
     let enter = has("return") || has("enter");
     let paste = ((command || control) && has("v")) || (has("shift") && has("insert"));
     let secure = || nodes.iter().any(|n| n.secure && n.focused);
-    if (command || control) && (has("c") || has("x") || has("insert")) && secure() {
+    if (paste || (command || control) && (has("c") || has("x") || has("insert"))) && secure() {
         return SECURE;
     }
     if paste {
@@ -724,22 +728,27 @@ fn is_ambiguous_risky_target(
     annotated: bool,
 ) -> bool {
     let instr = intent.instruction.unwrap_or_default();
-    if annotated {
-        if let Some(rect) = target_rect
-            && let Some(region) = intent
-                .annotated_regions
-                .iter()
-                .find(|r| overlaps(rect, **r))
-        {
-            let in_region = nodes
-                .iter()
-                .filter(|n| n.enabled && overlaps(n.bounds, *region) && risky_effect(n) == Some(class))
-                .count();
-            let uniquely_named =
-                target_label.is_some_and(|l| label_mentioned_in_instruction(l, instr));
-            return in_region > 1 && !uniquely_named;
-        }
-        return false;
+    if annotated
+        && let Some(rect) = target_rect
+        && let Some(region) = intent
+            .annotated_regions
+            .iter()
+            .find(|r| overlaps(rect, **r))
+    {
+        let candidates: Vec<&UiNode> = nodes
+            .iter()
+            .filter(|n| n.enabled && overlaps(n.bounds, *region) && risky_effect(n).is_some())
+            .collect();
+        let uniquely_named = target_label.is_some_and(|label| {
+            let nl = normalize_phrase(label);
+            label_mentioned_in_instruction(label, instr)
+                && candidates
+                    .iter()
+                    .filter(|n| normalize_phrase(&n.name) == nl)
+                    .count()
+                    == 1
+        });
+        return candidates.len() > 1 && !uniquely_named;
     }
     if let Some(label) = target_label
         && label_mentioned_in_instruction(label, instr)
@@ -1302,6 +1311,151 @@ mod tests {
                 .action,
             Deny
         );
+    }
+
+    fn click_first() -> ActionCommand {
+        ClickRef {
+            target_ref: "@e1".into(),
+            button: Default::default(),
+            count: 1,
+        }
+    }
+
+    fn tree_pair(first: &str, second: &str) -> UiTreeSnapshot {
+        let mut snapshot = tree(first, false);
+        let mut node = snapshot.nodes[0].clone();
+        node.ref_id = "@e2".into();
+        node.name = second.into();
+        node.bounds = Rect::new(50, 10, 20, 20);
+        node.focused = false;
+        snapshot.nodes.push(node);
+        snapshot
+    }
+
+    #[test]
+    fn pay_and_sign_in_always_confirm_despite_explicit_intent() {
+        let targets = ["결제하기".to_string(), "로그인".to_string()];
+        let regions = [Rect::new(0, 0, 40, 40)];
+        for (label, instruction, rule) in [
+            ("결제하기", "결제하기 눌러 줘", "semantic.pay"),
+            ("로그인", "로그인 눌러 줘", "semantic.sign-in"),
+        ] {
+            let snapshot = tree(label, false);
+            for ambiguous_target in [false, true] {
+                let intent = UserIntent {
+                    instruction: Some(instruction),
+                    annotated_targets: &targets,
+                    annotated_regions: &regions,
+                    ambiguous_target,
+                    ..Default::default()
+                };
+                for cmd in [
+                    click_first(),
+                    ClickTarget {
+                        target: label.into(),
+                        button: Default::default(),
+                        count: 1,
+                    },
+                    Click { x: 12, y: 12, button: Default::default(), count: 1 },
+                    press("return"),
+                ] {
+                    let verdict = SafetyGate.assess_with_intent(&cmd, Some(&snapshot), &intent);
+                    assert_eq!(verdict.action, Confirm, "{cmd:?}");
+                    assert_eq!(verdict.rule_id, rule, "{cmd:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_paste_into_a_focused_secure_field_is_denied() {
+        let secure = tree("PIN", true);
+        let plain = tree("Notes", false);
+        let mut unfocused = tree("PIN", true);
+        unfocused.nodes[0].focused = false;
+        for combo in ["cmd+v", "CTRL+V", "shift+insert"] {
+            let verdict = SafetyGate.assess_with_secure_intent(&press(combo), &secure, "@e1");
+            assert_eq!(verdict.action, Deny, "{combo}");
+            assert_eq!(verdict.rule_id, "secure.read", "{combo}");
+            for snapshot in [&plain, &unfocused] {
+                let verdict = SafetyGate.assess(&press(combo), Some(snapshot));
+                assert_eq!(verdict.action, Confirm, "{combo}");
+                assert_eq!(verdict.rule_id, "clipboard.paste", "{combo}");
+            }
+        }
+    }
+
+    #[test]
+    fn bot_authored_intent_never_earns_the_explicit_exemption() {
+        let snapshot = tree("배포 시작", false);
+        let targets = ["배포 시작".to_string()];
+        let regions = [Rect::new(0, 0, 40, 40)];
+        let human = UserIntent {
+            instruction: Some("배포 시작 눌러 줘"),
+            annotated_targets: &targets,
+            annotated_regions: &regions,
+            ..Default::default()
+        };
+        assert!(!human.bot_authored);
+        let bot = UserIntent { bot_authored: true, ..human.clone() };
+        for cmd in [click_first(), press("return")] {
+            let allowed = SafetyGate.assess_with_intent(&cmd, Some(&snapshot), &human);
+            assert_eq!(allowed.action, Allow, "{cmd:?}");
+            assert_eq!(allowed.rule_id, "explicit.intent", "{cmd:?}");
+            let gated = SafetyGate.assess_with_intent(&cmd, Some(&snapshot), &bot);
+            assert_eq!(gated.action, Confirm, "{cmd:?}");
+            assert_eq!(gated.rule_id, "semantic.publish", "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn annotated_region_must_narrow_to_one_risky_node() {
+        let both = [Rect::new(0, 0, 100, 40)];
+        let first_only = [Rect::new(0, 0, 40, 40)];
+        let mut disabled = tree_pair("Delete", "Send");
+        disabled.nodes[1].enabled = false;
+        for (snapshot, regions, instruction, expected) in [
+            (tree_pair("Delete", "Send"), &both, "여기 눌러 줘", Confirm),
+            (tree_pair("Delete", "Send"), &both, "Delete 눌러 줘", Allow),
+            (tree_pair("Delete", "Send"), &first_only, "여기 눌러 줘", Allow),
+            (tree_pair("Delete", "Open"), &both, "여기 눌러 줘", Allow),
+            (disabled, &both, "여기 눌러 줘", Allow),
+            (tree_pair("Delete", "Delete"), &both, "Delete 눌러 줘", Confirm),
+            (tree_pair("Delete", " DELETE "), &both, "Delete 눌러 줘", Confirm),
+            (tree_pair("Delete", "Delete"), &first_only, "Delete 눌러 줘", Allow),
+        ] {
+            let intent = UserIntent {
+                instruction: Some(instruction),
+                annotated_regions: regions,
+                ..Default::default()
+            };
+            let verdict = SafetyGate.assess_with_intent(&click_first(), Some(&snapshot), &intent);
+            let names: Vec<_> = snapshot.nodes.iter().map(|n| &n.name).collect();
+            assert_eq!(verdict.action, expected, "{names:?} {regions:?} {instruction}");
+            let rule = if expected == Confirm { "target.ambiguous" } else { "explicit.intent" };
+            assert_eq!(verdict.rule_id, rule, "{names:?} {regions:?} {instruction}");
+        }
+    }
+
+    #[test]
+    fn annotated_label_without_region_still_checks_ambiguity() {
+        let targets = ["초안 삭제".to_string()];
+        for (second, instruction, expected) in [
+            ("초안 삭제", None, Confirm),
+            ("초안 삭제", Some("초안 삭제 눌러 줘"), Confirm),
+            ("전체 삭제", Some("여기 눌러 줘"), Confirm),
+            ("전체 삭제", Some("초안 삭제 눌러 줘"), Allow),
+            ("열기", Some("여기 눌러 줘"), Allow),
+        ] {
+            let intent = UserIntent {
+                instruction,
+                annotated_targets: &targets,
+                ..Default::default()
+            };
+            let snapshot = tree_pair("초안 삭제", second);
+            let verdict = SafetyGate.assess_with_intent(&click_first(), Some(&snapshot), &intent);
+            assert_eq!(verdict.action, expected, "{second} {instruction:?}");
+        }
     }
 
     #[test]

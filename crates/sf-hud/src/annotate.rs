@@ -397,6 +397,10 @@ pub fn choose_panel_corner_staying(
     least_covering_corner(current, marks, stage_w, stage_h, panel_w, panel_h)
 }
 
+pub fn annotation_has_content(marks: &[AnnotationMark], summary_note: &str) -> bool {
+    !marks.is_empty() || !summary_note.trim().is_empty()
+}
+
 pub fn format_annotation_prompt(
     marks: &[AnnotationMark],
     summary_note: &str,

@@ -16,6 +16,9 @@ export component HudWindow inherits Window {
     in property <bool> is-running: false;
     in property <string> status-detail: "";
     in property <bool> fast-mode: false;
+    in property <bool> setup-available: true;
+    in property <string> connection-label: "";
+    in property <bool> connection-ready: false;
 
     in property <[BubbleRow]> bubbles;
     in property <int> bubble-count: 0;
@@ -64,6 +67,7 @@ export component HudWindow inherits Window {
     callback submit-composer(string);
     callback composer-edited(string);
     callback stop-requested();
+    callback resume-requested();
     callback drag-started();
     callback quit-requested();
     callback toggle-bubbles();
@@ -171,6 +175,8 @@ export component HudWindow inherits Window {
                 phase-label: root.phase-label;
                 phase-tone: root.phase-tone;
                 status-detail: root.status-detail;
+                connection-label: root.connection-label;
+                connection-ready: root.connection-ready;
                 glass-blur: root.glass-blur;
                 composer-text <=> root.composer-text;
                 toggle-bubbles => { root.toggle-bubbles(); }
@@ -178,6 +184,7 @@ export component HudWindow inherits Window {
                 submit(text) => { root.submit-composer(text); }
                 composer-edited(text) => { root.composer-edited(text); }
                 stop => { root.stop-requested(); }
+                resume => { root.resume-requested(); }
                 drag-started => { root.drag-started(); }
             }
 
@@ -231,6 +238,7 @@ export component HudWindow inherits Window {
                     fast-mode: root.fast-mode;
                     dark-theme: root.dark-theme;
                     glass-blur: root.glass-blur;
+                    setup-available: root.setup-available;
                     setup-enabled: !root.is-running;
                     open-setup => { root.open-onboarding(); }
                     toggle-pin(id) => { root.toggle-pin-bubble(id); }

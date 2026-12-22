@@ -237,6 +237,7 @@ export component BubbleStack inherits Rectangle {
     in property <bool> fast-mode;
     in property <bool> dark-theme;
     in property <bool> glass-blur;
+    in property <bool> setup-available: true;
     in property <bool> setup-enabled: true;
     in property <bool> shown: true;
     callback open-setup();
@@ -356,7 +357,7 @@ export component BubbleStack inherits Rectangle {
                     }
                 }
 
-                VerticalLayout {
+                if root.setup-available: VerticalLayout {
                     alignment: center;
 
                     SfIconButton {

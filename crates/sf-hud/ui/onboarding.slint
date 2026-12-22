@@ -145,7 +145,7 @@ component AppChip inherits Rectangle {
 }
 
 component ReadinessRow inherits Rectangle {
-    in property <string> ready-label: "✓ 허용됨";
+    in property <string> ready-label: "허용됨";
     in property <OnboardingItemRow> entry;
     callback activate();
 
@@ -419,7 +419,7 @@ export component OnboardingCard inherits Rectangle {
 
             for item in root.items: ReadinessRow {
                 entry: item;
-                ready-label: root.platform == "macos" ? "✓ 허용됨" : "✓ 준비됨";
+                ready-label: root.platform == "macos" ? "허용됨" : "준비됨";
                 activate => {
                     root.activate-item(item.id);
                 }

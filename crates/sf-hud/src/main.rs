@@ -3,13 +3,16 @@
     windows_subsystem = "windows"
 )]
 
+mod core_hud;
+
 use anyhow::{Result, bail};
-use sf_hud::annotate::{AnnotationMark, format_annotation_prompt};
+use core_hud::CoreHudController;
+use sf_hud::annotate::{AnnotationMark, annotation_has_content, format_annotation_prompt};
 use sf_hud::bubbles::{PinRequest, pin_request};
 use sf_hud::core_link::{
-    CoreClient, CoreLinkConfig, ends_run, hud_updates, marks_to_annotations, spawn_ws_bridge,
-    ws_confirm_payload, ws_resume_human_input_payload,
+    CoreAuth, CoreLinkConfig, ends_run, hud_updates, marks_to_annotations,
 };
+use sf_hud::instance::{InstanceLock, default_lock_path};
 use sf_hud::native;
 use sf_hud::onboarding::{
     self, ActivationOutcome, OnboardingAction, OnboardingRecord,
@@ -26,7 +29,7 @@ use sf_protocol::{
     ActionCommand, DisplayInfo, DoctorReport, EngineStatus, EngineTransport, InputMode,
     PermissionState, Point, Rect, SessionEvent, StepProfile,
 };
-use sf_runtime::server::RunInput;
+use sf_runtime::server::{ResumeInput, RunInput};
 use sf_runtime::{
     BrainConfig, LocalShellExecutor, MemoEntry, MemoKind, MemoStore, Principal, RuntimeState,
     SkillCache, StarfallBrain,
@@ -40,21 +43,24 @@ use tokio::sync::broadcast::error::RecvError;
 
 const FROZEN_FRAME_MAX_EDGE: u32 = 8192;
 const VEIL_BEFORE_CAPTURE: Duration = Duration::from_millis(120);
-const HELP: &str = "starfall-hud — Starfall 데스크톱 HUD
+const AUTH_WAIT: Duration = Duration::from_secs(5);
+const HELP: &str = r#"starfall-hud — Starfall 데스크톱 HUD
 
   --core-url <URL>       Constellation Core 서버에 직접 연결해요 (단일 TCC·세션 공유)
   --session <ID>         연결할 Constellation Starfall 세션 ID를 지정해요
   --bot <ID>             연결할 봇 ID를 지정해요 (bot-<ID> 세션 공유)
+  --auth-stdin           앱 인증을 표준 입력의 JSON 한 줄로 받아요 ({"cookie":"...","origin":"..."})
   --onboarding           설정 카드를 열면서 시작해요
   --preview-onboarding   예시 데이터로 설정 카드만 보여줘요 (에이전트를 실행하지 않아요)
   --preview-handoff      예시 데이터로 직접 입력 말풍선만 보여줘요 (에이전트를 실행하지 않아요)
-  --help                 이 도움말을 보여줘요";
+  --help                 이 도움말을 보여줘요"#;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Flags {
     core_url: Option<String>,
     session: Option<String>,
     bot: Option<String>,
+    auth_stdin: bool,
     onboarding: bool,
     preview_onboarding: bool,
     preview_handoff: bool,
@@ -92,6 +98,7 @@ impl Flags {
                             .ok_or_else(|| anyhow::anyhow!("--bot 뒤에 봇 ID가 필요해요\n\n{HELP}"))?;
                         flags.bot = Some(val);
                     }
+                    "--auth-stdin" => flags.auth_stdin = true,
                     "--onboarding" => flags.onboarding = true,
                     "--preview-onboarding" => flags.preview_onboarding = true,
                     "--preview-handoff" => flags.preview_handoff = true,
@@ -321,6 +328,31 @@ fn hand_keyboard_back(backend: &dyn OsBackend) {
             None,
         );
     }
+}
+
+fn composer_gaze(overlay: &OverlayHandle, state: &HudState, target: Option<Point>) {
+    let Some(gaze) = target else {
+        overlay.hide();
+        return;
+    };
+    if state.phase.is_active() {
+        return;
+    }
+    let bot = Point {
+        x: (gaze.x - 160).max(state.display_bounds.x + 60),
+        y: (gaze.y - 70).max(state.display_bounds.y + 60),
+    };
+    overlay.show_bot(
+        state.display_bounds,
+        None,
+        None,
+        Some(bot),
+        false,
+        Some(gaze),
+        OverlayPhase::Observing,
+        "STARFALL · 듣는 중...",
+        0,
+    );
 }
 
 fn live_backdrop_notice(err: &anyhow::Error) -> String {
@@ -590,6 +622,7 @@ impl LiveHudController {
                 step_profile: Some(StepProfile::Gui),
                 annotated_targets,
                 annotated_regions,
+                ..RunInput::default()
             };
             match runtime_state
                 .start_run(local_principal(), None, input)
@@ -755,6 +788,9 @@ impl HudController for LiveHudController {
                 });
             }
             HudAction::SendAnnotation { marks, note } => {
+                if !annotation_has_content(&marks, &note) {
+                    return;
+                }
                 let display = state.display_bounds;
                 let prompt = format_annotation_prompt(&marks, &note, display);
                 let was_running = state.phase.is_active();
@@ -774,242 +810,41 @@ impl HudController for LiveHudController {
                     self.start_task(prompt, fast, marks, display);
                 }
             }
-            HudAction::ComposerGaze { target } => {
-                if !state.phase.is_active() {
-                    if let Some(gaze_pt) = target {
-                        let bot_pt = Point {
-                            x: (gaze_pt.x - 160).max(state.display_bounds.x + 60),
-                            y: (gaze_pt.y - 70).max(state.display_bounds.y + 60),
-                        };
-                        self.overlay.show_bot(
-                            state.display_bounds,
-                            None,
-                            None,
-                            Some(bot_pt),
-                            false,
-                            Some(gaze_pt),
-                            OverlayPhase::Observing,
-                            "✦ STARFALL · 듣는 중...",
-                            0,
-                        );
-                    } else {
-                        self.overlay.hide();
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct CoreHudController {
-    rt: tokio::runtime::Runtime,
-    backend: Arc<dyn OsBackend>,
-    client: CoreClient,
-    overlay: OverlayHandle,
-    sender: Arc<Mutex<Option<HudEventSender>>>,
-    ws_cmd_tx: tokio::sync::mpsc::UnboundedSender<String>,
-    ws_cmd_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
-}
-
-impl CoreHudController {
-    fn new(config: CoreLinkConfig) -> Result<(Arc<Self>, HudLaunchConfig)> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        let backend = sf_os::default_backend();
-        let (display_bounds, displays) = display_layout(backend.as_ref());
-        let client = CoreClient::new(config);
-        let _ = client.ensure_session();
-        let initial_memos = client.fetch_memory().unwrap_or_default();
-        let overlay = OverlayHandle::spawn();
-        let (ws_cmd_tx, ws_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let launch = HudLaunchConfig {
-            title: "Constellation Starfall HUD".to_string(),
-            display_bounds,
-            displays,
-            initial_memos,
-            initial_messages: vec![HudChatMessage::assistant(
-                "Constellation Core 연결됨 — 화면에서 바로 지시하거나 영역을 표시해 보세요.",
-            )],
-            onboarding: None,
-            ..HudLaunchConfig::default()
-        };
-        let controller = Arc::new(Self {
-            rt,
-            backend,
-            client,
-            overlay,
-            sender: Arc::new(Mutex::new(None)),
-            ws_cmd_tx,
-            ws_cmd_rx: Mutex::new(Some(ws_cmd_rx)),
-        });
-        Ok((controller, launch))
-    }
-
-    fn attach_sender(self: &Arc<Self>, sender: HudEventSender) {
-        *self.sender.lock().unwrap() = Some(sender.clone());
-        if let Some(rx) = self.ws_cmd_rx.lock().unwrap().take() {
-            spawn_ws_bridge(&self.rt, self.client.clone(), sender, rx);
-        }
-    }
-
-    fn dispatch_run(&self, task: String, marks: Vec<AnnotationMark>, display: Rect) {
-        let client = self.client.clone();
-        let backend = Arc::clone(&self.backend);
-        let sender = self.sender.lock().unwrap().clone();
-        self.rt.spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || hand_keyboard_back(backend.as_ref())).await;
-            let result = tokio::task::spawn_blocking(move || client.run_task(&task, &marks, display)).await;
-            if let Ok(Err(err)) = result
-                && let Some(tx) = sender
-            {
-                let _ = tx.send(HudUpdate::SetPhase {
-                    phase: HudRunPhase::Error,
-                    detail: err.to_string(),
-                });
-                let _ = tx.send(HudUpdate::PushMessage(HudChatMessage::assistant(format!(
-                    "Core 실행 요청에 실패했어요: {err}"
-                ))));
-            }
-        });
-    }
-}
-
-impl HudController for CoreHudController {
-    fn on_action(&self, action: HudAction, state: &mut HudState) {
-        match action {
-            HudAction::RunTask { task, fast } => {
-                let display = state.display_bounds;
-                state.apply_local_action(&HudAction::RunTask {
-                    task: task.clone(),
-                    fast,
-                });
-                self.dispatch_run(task, Vec::new(), display);
-            }
-            HudAction::Steer { text } => {
-                let display = state.display_bounds;
-                state.apply_local_action(&HudAction::Steer { text: text.clone() });
-                self.dispatch_run(text, Vec::new(), display);
-            }
-            HudAction::Stop => {
-                state.apply_local_action(&HudAction::Stop);
-                let client = self.client.clone();
-                self.rt.spawn_blocking(move || {
-                    let _ = client.stop();
-                });
-            }
-            HudAction::Confirm { id, allow } => {
-                state.apply_local_action(&HudAction::Confirm {
-                    id: id.clone(),
-                    allow,
-                });
-                let _ = self.ws_cmd_tx.send(ws_confirm_payload(&id, allow));
-                let client = self.client.clone();
-                let backend = Arc::clone(&self.backend);
-                self.rt.spawn_blocking(move || {
-                    if allow {
-                        hand_keyboard_back(backend.as_ref());
-                    }
-                    let _ = client.confirm(&id, allow);
-                });
-            }
-            HudAction::ResumeHumanInput {
-                ref request_id,
-                completed,
-            } => {
-                if completed {
-                    hand_keyboard_back(self.backend.as_ref());
-                }
-                let sent = self
-                    .ws_cmd_tx
-                    .send(ws_resume_human_input_payload(request_id, completed))
-                    .is_ok();
-                if answer_handoff(state, &action, sent) {
-                    self.on_action(HudAction::Stop, state);
-                }
-            }
-            HudAction::AddMemo { text, kind } => {
-                state.apply_local_action(&HudAction::AddMemo {
-                    text: text.clone(),
-                    kind,
-                });
-                let client = self.client.clone();
-                let kind_name = match kind {
-                    HudMemoKind::Pinned => "pinned",
-                    HudMemoKind::Discovery => "finding",
-                    HudMemoKind::Annotation => "annotation",
-                    HudMemoKind::Steer => "steer",
-                    HudMemoKind::Note => "note",
-                };
-                self.rt.spawn_blocking(move || {
-                    let _ = client.add_memory(kind_name, &text);
-                });
-            }
-            HudAction::OpenAnnotate => {
-                state.apply_local_action(&HudAction::OpenAnnotate);
-                let backend = Arc::clone(&self.backend);
+            HudAction::ComposerGaze { target } => composer_gaze(&self.overlay, state, target),
+            HudAction::ResumeRun => {
+                let run_id = self.active_run_id.lock().unwrap().clone();
+                state.apply_local_action(&HudAction::ResumeRun);
+                let runtime_state = Arc::clone(&self.runtime_state);
+                let active_run_id = Arc::clone(&self.active_run_id);
                 let sender = self.sender.lock().unwrap().clone();
-                let target = state.display_bounds;
-                std::thread::spawn(move || {
-                    std::thread::sleep(VEIL_BEFORE_CAPTURE);
-                    let captured = capture_display(backend.as_ref(), target);
-                    let Some(tx) = sender else {
-                        return;
+                self.rt.spawn(async move {
+                    let input = ResumeInput {
+                        run_id,
+                        extra_turns: None,
+                        max_turns_hard: None,
+                        max_context_tokens: None,
+                        stagnation_limit: None,
+                        mode: None,
                     };
-                    let frame = captured.unwrap_or_else(|err| {
-                        let _ = tx.send(HudUpdate::PushMessage(HudChatMessage::assistant(
-                            live_backdrop_notice(&err),
-                        )));
-                        HudFrame::live_backdrop(target)
-                    });
-                    let _ = tx.send(HudUpdate::EnterAnnotate(frame));
-                });
-            }
-            HudAction::SendAnnotation { marks, note } => {
-                let display = state.display_bounds;
-                let prompt = format_annotation_prompt(&marks, &note, display);
-                state.apply_local_action(&HudAction::SendAnnotation {
-                    marks: marks.clone(),
-                    note,
-                });
-                let client = self.client.clone();
-                let prompt_note = prompt.clone();
-                self.rt.spawn_blocking(move || {
-                    let _ = client.annotate(&prompt_note);
-                });
-                self.dispatch_run(prompt, marks, display);
-            }
-            HudAction::ComposerGaze { target } => {
-                if !state.phase.is_active() {
-                    if let Some(gaze_pt) = target {
-                        let bot_pt = Point {
-                            x: (gaze_pt.x - 160).max(state.display_bounds.x + 60),
-                            y: (gaze_pt.y - 70).max(state.display_bounds.y + 60),
-                        };
-                        self.overlay.show_bot(
-                            state.display_bounds,
-                            None,
-                            None,
-                            Some(bot_pt),
-                            false,
-                            Some(gaze_pt),
-                            OverlayPhase::Observing,
-                            "✦ STARFALL · 듣는 중...",
-                            0,
-                        );
-                    } else {
-                        self.overlay.hide();
+                    match runtime_state.resume_run(local_principal(), input).await {
+                        Ok(status) => *active_run_id.lock().unwrap() = Some(status.run_id),
+                        Err((_, body)) => {
+                            if let Some(tx) = sender {
+                                let _ = tx.send(HudUpdate::SetPhase {
+                                    phase: HudRunPhase::Paused,
+                                    detail: body.0.to_string(),
+                                });
+                                let _ = tx.send(HudUpdate::PushMessage(
+                                    HudChatMessage::assistant(format!(
+                                        "작업을 이어가지 못했어요: {}",
+                                        body.0
+                                    )),
+                                ));
+                            }
+                        }
                     }
-                }
+                });
             }
-            HudAction::ToggleBubbles
-            | HudAction::TogglePinBubble { .. }
-            | HudAction::DismissBubble { .. }
-            | HudAction::DismissAllBubbles
-            | HudAction::ToggleTheme => {
-                state.apply_local_action(&action);
-            }
-            HudAction::OpenOnboarding | HudAction::Onboarding { .. } => {}
         }
     }
 }
@@ -1116,6 +951,19 @@ fn preview_config(flags: &Flags) -> HudLaunchConfig {
     }
 }
 
+fn read_auth_line() -> Result<CoreAuth> {
+    let (sent, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line);
+        let _ = sent.send(read.map(|_| line));
+    });
+    let line = received
+        .recv_timeout(AUTH_WAIT)
+        .map_err(|_| anyhow::anyhow!("--auth-stdin 입력을 기다리다 시간이 지났어요"))??;
+    CoreAuth::from_json_line(&line)
+}
+
 fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     sf_os::windows::attach_parent_console();
@@ -1124,13 +972,36 @@ fn main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
+    let auth = flags.auth_stdin.then(|| {
+        read_auth_line().unwrap_or_else(|err| {
+            eprintln!("{err}");
+            CoreAuth::default()
+        })
+    });
     ensure_desktop_path();
     native::install_backend()?;
     if flags.is_preview() {
         return run_hud(preview_config(&flags), Arc::new(StandaloneController));
     }
+    let mode = if flags.core_url.is_some() {
+        "core"
+    } else {
+        "standalone"
+    };
+    let _instance = match InstanceLock::acquire(&default_lock_path(mode)) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            eprintln!("Starfall HUD가 이미 실행 중이에요.");
+            return Ok(());
+        }
+        Err(err) => {
+            eprintln!("HUD 중복 실행을 확인하지 못했어요: {err}");
+            None
+        }
+    };
     if let Some(core_url) = flags.core_url {
-        let link = CoreLinkConfig::new(core_url, flags.session, flags.bot)?;
+        let link = CoreLinkConfig::new(core_url, flags.session, flags.bot)?
+            .with_auth(auth.unwrap_or_default());
         let (controller, config) = CoreHudController::new(link)?;
         let (window, sender) = create_hud_window(config, controller.clone())?;
         controller.attach_sender(sender);
@@ -1254,6 +1125,8 @@ mod tests {
         assert!(parse(&["--preview-handoff"]).unwrap().is_preview());
         assert!(parse(&["--preview-onboarding"]).unwrap().is_preview());
         assert!(parse(&["--help"]).unwrap().help);
+        assert!(parse(&["--auth-stdin"]).unwrap().auth_stdin);
+        assert!(parse(&["--auth-stdin={}"]).is_err());
         assert_eq!(
             parse(&["--core-url", "http://127.0.0.1:4207", "--bot", "kiwi"]).unwrap(),
             Flags {
@@ -1276,6 +1149,7 @@ mod tests {
             "--core-url",
             "--session",
             "--bot",
+            "--auth-stdin",
             "--onboarding",
             "--preview-onboarding",
             "--preview-handoff",

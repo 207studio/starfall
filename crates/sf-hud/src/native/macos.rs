@@ -1,6 +1,6 @@
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, class, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSColor, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
     NSDraggingSource, NSEvent, NSEventType, NSFloatingWindowLevel, NSStatusWindowLevel, NSView,
@@ -123,6 +123,22 @@ pub fn apply_veil(native: &winit::window::Window, veiled: bool) {
     }
 }
 
+pub fn activate_app(pid: u32) -> bool {
+    const ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let app: Option<Retained<NSObject>> = unsafe {
+        msg_send![
+            class!(NSRunningApplication),
+            runningApplicationWithProcessIdentifier: pid
+        ]
+    };
+    app.is_some_and(|app| unsafe {
+        msg_send![&app, activateWithOptions: ACTIVATE_IGNORING_OTHER_APPS]
+    })
+}
+
 pub fn desktop_scale(_native: &winit::window::Window) -> f64 {
     1.0
 }
@@ -230,6 +246,12 @@ fn start_bundle_drag(native: &winit::window::Window) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_that_is_not_an_app_is_never_activated() {
+        assert!(!activate_app(u32::MAX));
+        assert!(!activate_app(i32::MAX as u32));
+    }
 
     #[test]
     fn drags_the_bundle_that_holds_the_running_binary() {

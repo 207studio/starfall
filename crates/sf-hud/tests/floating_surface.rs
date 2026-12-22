@@ -571,6 +571,30 @@ fn a_run_collapses_the_stack_and_the_bar_keeps_out_of_the_way(platform: &Headles
     assert_eq!(harness.position(), BAR_HOME, "a late raise is dropped");
 }
 
+fn an_annotation_needs_content_and_its_note_never_leaks_into_the_next(platform: &HeadlessPlatform) {
+    let harness = Harness::launch(platform, Arc::new(StandaloneController), None);
+    harness.hud.invoke_open_annotate();
+    harness.fit(DISPLAY.w, DISPLAY.h);
+    harness.settle();
+    harness.hud.set_annotate_summary_note("   ".into());
+    harness.hud.invoke_annotate_send();
+    assert!(harness.hud.get_annotate_open());
+
+    for close in [
+        HudWindow::invoke_annotate_escape as fn(&HudWindow),
+        HudWindow::invoke_annotate_request_close,
+        HudWindow::invoke_annotate_discard_close,
+        HudWindow::invoke_annotate_send,
+    ] {
+        harness.hud.set_annotate_summary_note("이전 설명".into());
+        close(&harness.hud);
+        assert!(!harness.hud.get_annotate_open());
+        harness.hud.invoke_open_annotate();
+        assert!(harness.hud.get_annotate_open());
+        assert_eq!(harness.hud.get_annotate_summary_note(), "");
+    }
+}
+
 fn copied_text_reaches_the_clipboard(platform: &HeadlessPlatform) {
     let harness = Harness::launch(platform, Arc::new(StandaloneController), None);
     harness
@@ -589,5 +613,6 @@ fn hud_surfaces_behave_headlessly() {
     setup_card_appears_and_leaves_for_the_bar(&platform);
     handoff_bubble_answers_with_the_right_action(&platform);
     a_run_collapses_the_stack_and_the_bar_keeps_out_of_the_way(&platform);
+    an_annotation_needs_content_and_its_note_never_leaks_into_the_next(&platform);
     copied_text_reaches_the_clipboard(&platform);
 }

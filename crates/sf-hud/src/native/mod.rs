@@ -163,6 +163,18 @@ pub fn set_veiled(window: &Window, veiled: bool) {
     });
 }
 
+pub fn set_ghosted(window: &Window, ghosted: bool) {
+    window.with_winit_window(|native| platform::apply_veil(native, ghosted));
+}
+
+#[cfg(target_os = "macos")]
+pub use platform::activate_app;
+
+#[cfg(not(target_os = "macos"))]
+pub fn activate_app(_pid: u32) -> bool {
+    false
+}
+
 pub fn refresh_shadow(window: &Window) {
     window.with_winit_window(platform::invalidate_shadow);
 }

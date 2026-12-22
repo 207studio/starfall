@@ -1,9 +1,12 @@
-use crate::annotate::{AnnotationMark, AnnotationSession, format_annotation_prompt};
+use crate::annotate::{
+    AnnotationMark, AnnotationSession, annotation_has_content, format_annotation_prompt,
+};
 use crate::bubbles::{PinRequest, pin_request, project_bubbles};
 use crate::onboarding::{OnboardingAction, OnboardingSnapshot};
 use crate::placement::Park;
 use serde::{Deserialize, Serialize};
-use sf_protocol::{ActionCommand, MouseButton, Point, Rect, RunState};
+use sf_protocol::{ActionCommand, MouseButton, Point, Rect, RunState, TaskRunStatus};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -30,6 +33,8 @@ pub enum HudRunPhase {
     SkillReplay,
     Confirming,
     NeedsHuman,
+    Stopping,
+    Paused,
     Done,
     Error,
 }
@@ -44,6 +49,7 @@ impl HudRunPhase {
                 | Self::SkillReplay
                 | Self::Confirming
                 | Self::NeedsHuman
+                | Self::Stopping
         )
     }
 
@@ -56,6 +62,8 @@ impl HudRunPhase {
             Self::SkillReplay => "SkillReplay",
             Self::Confirming => "Confirming",
             Self::NeedsHuman => "NeedsHuman",
+            Self::Stopping => "Stopping",
+            Self::Paused => "Paused",
             Self::Done => "Done",
             Self::Error => "Error",
         }
@@ -68,7 +76,9 @@ impl HudRunPhase {
             | Self::Thinking
             | Self::Acting
             | Self::SkillReplay
-            | Self::NeedsHuman => 1,
+            | Self::NeedsHuman
+            | Self::Stopping
+            | Self::Paused => 1,
             Self::Done => 2,
             Self::Confirming | Self::Error => 3,
         }
@@ -76,12 +86,33 @@ impl HudRunPhase {
 
     pub const fn from_run_state(state: RunState) -> Self {
         match state {
-            RunState::Idle | RunState::Paused | RunState::Stopped => Self::Idle,
+            RunState::Idle | RunState::Stopped => Self::Idle,
+            RunState::Paused => Self::Paused,
             RunState::Running => Self::Acting,
             RunState::NeedsConfirmation => Self::Confirming,
             RunState::NeedsHumanInput => Self::NeedsHuman,
             RunState::Done => Self::Done,
             RunState::Failed => Self::Error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudConnection {
+    Connecting,
+    Connected,
+    AuthRequired,
+    Reconnecting,
+}
+
+impl HudConnection {
+    pub const fn label_ko(self) -> &'static str {
+        match self {
+            Self::Connecting => "연결 중",
+            Self::Connected => "연결됨",
+            Self::AuthRequired => "인증 필요",
+            Self::Reconnecting => "재연결 중",
         }
     }
 }
@@ -237,6 +268,57 @@ pub struct HudHandoff {
     pub prompt: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudRunSnapshot {
+    pub run: Option<TaskRunStatus>,
+    pub confirmation: Option<HudConfirmation>,
+    pub handoff: Option<HudHandoff>,
+    pub handoff_known: bool,
+}
+
+impl HudRunSnapshot {
+    pub fn is_live(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| HudRunPhase::from_run_state(run.state).is_active())
+    }
+
+    pub fn controllable_run_id(&self) -> Option<String> {
+        self.run
+            .as_ref()
+            .filter(|run| self.is_live() || run.state == RunState::Paused)
+            .map(|run| run.run_id.clone())
+    }
+}
+
+pub fn run_detail(status: &TaskRunStatus) -> String {
+    format!(
+        "{} · turn {} · {} cmds",
+        status.engine, status.turn, status.commands_executed
+    )
+}
+
+pub fn run_outcome(status: &TaskRunStatus) -> String {
+    if !status.summary.is_empty() {
+        status.summary.clone()
+    } else if let Some(err) = &status.error {
+        format!("오류: {err}")
+    } else {
+        match status.state {
+            RunState::Stopped => "실행이 중단됐어요.".to_string(),
+            RunState::Failed => "실행에 실패했어요.".to_string(),
+            _ => "실행을 마쳤어요.".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AnnotationDraft {
+    id: u64,
+    session: AnnotationSession,
+    sending: bool,
+}
+
 fn shortened(label: &str) -> String {
     let mut chars = label.chars();
     let head: String = chars.by_ref().take(LABEL_CHARS).collect();
@@ -370,6 +452,7 @@ pub enum HudAction {
         target: Option<Point>,
     },
     ToggleTheme,
+    ResumeRun,
     ResumeHumanInput {
         request_id: String,
         completed: bool,
@@ -413,14 +496,50 @@ impl HudFrame {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HudUpdate {
-    SetPhase { phase: HudRunPhase, detail: String },
+    SetPhase {
+        phase: HudRunPhase,
+        detail: String,
+    },
     PushMessage(HudChatMessage),
     SetConfirmation(Option<HudConfirmation>),
     SetHandoff(Option<HudHandoff>),
     SetOnboarding(Option<OnboardingSnapshot>),
     SetMemos(Vec<HudMemoItem>),
+    MergeMemos(Vec<HudMemoItem>),
     EnterAnnotate(HudFrame),
     ExitAnnotate,
+    SetConnection(HudConnection),
+    SyncRun(Box<HudRunSnapshot>),
+    StopConfirmed,
+    StopFailed {
+        message: String,
+    },
+    ConfirmAnswered {
+        id: String,
+        allow: bool,
+    },
+    ConfirmFailed {
+        id: String,
+        message: String,
+    },
+    HandoffAnswered {
+        request_id: String,
+    },
+    HandoffNotice {
+        message: String,
+    },
+    PinSaved {
+        message_id: String,
+        memo: HudMemoItem,
+    },
+    PinFailed {
+        message_id: String,
+        message: String,
+    },
+    AnnotationSettled {
+        id: u64,
+        delivered: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +552,8 @@ pub struct HudLaunchConfig {
     pub initial_messages: Vec<HudChatMessage>,
     pub onboarding: Option<OnboardingSnapshot>,
     pub handoff: Option<HudHandoff>,
+    pub connection: Option<HudConnection>,
+    pub setup_available: bool,
 }
 
 impl Default for HudLaunchConfig {
@@ -446,6 +567,8 @@ impl Default for HudLaunchConfig {
             initial_messages: Vec::new(),
             onboarding: None,
             handoff: None,
+            connection: None,
+            setup_available: true,
         }
     }
 }
@@ -470,14 +593,25 @@ pub struct HudState {
     pub bar_placed: Option<Point>,
     pub status_detail: String,
     pub handoff_notice: String,
+    pub confirm_notice: String,
+    pub connection: Option<HudConnection>,
+    pub setup_available: bool,
     pub(crate) onboarding_shown: Option<OnboardingSnapshot>,
     pub(crate) card_anchor: Option<Point>,
     pub(crate) card_placed: Option<Point>,
     pub(crate) shielded: bool,
+    pub(crate) shield_veil: bool,
+    pub(crate) ghosted: bool,
     pub(crate) run_in_progress: bool,
     pub(crate) park: Option<Park>,
     pub(crate) moving_until: Option<Instant>,
     last_esc_ms: Option<i64>,
+    phase_before_stop: Option<HudRunPhase>,
+    confirming: Option<String>,
+    handoff_sending: bool,
+    pinning: HashSet<String>,
+    unpinned_memos: HashSet<String>,
+    annotation_draft: Option<AnnotationDraft>,
 }
 
 impl Default for HudState {
@@ -515,14 +649,25 @@ impl HudState {
             bar_placed: None,
             status_detail: String::new(),
             handoff_notice: String::new(),
+            confirm_notice: String::new(),
+            connection: config.connection,
+            setup_available: config.setup_available,
             onboarding_shown: None,
             card_anchor: None,
             card_placed: None,
             shielded: false,
+            shield_veil: false,
+            ghosted: false,
             run_in_progress: false,
             park: None,
             moving_until: None,
             last_esc_ms: None,
+            phase_before_stop: None,
+            confirming: None,
+            handoff_sending: false,
+            pinning: HashSet::new(),
+            unpinned_memos: HashSet::new(),
+            annotation_draft: None,
         }
     }
 
@@ -543,7 +688,171 @@ impl HudState {
         }
     }
 
+    pub fn begin_stop(&mut self) -> bool {
+        if !self.phase.is_active() || self.phase == HudRunPhase::Stopping {
+            return false;
+        }
+        self.phase_before_stop = Some(self.phase);
+        self.phase = HudRunPhase::Stopping;
+        self.status_detail = "중지를 요청했어요".to_string();
+        true
+    }
+
+    fn fail_stop(&mut self, message: String) {
+        if self.phase != HudRunPhase::Stopping {
+            return;
+        }
+        self.phase = self.phase_before_stop.take().unwrap_or(HudRunPhase::Acting);
+        self.status_detail = message.clone();
+        self.notify(message);
+    }
+
+    pub fn begin_confirm(&mut self, id: &str) -> bool {
+        let pending = self
+            .confirmation
+            .as_ref()
+            .is_some_and(|pending| pending.id == id);
+        if !pending || self.confirming.is_some() {
+            return false;
+        }
+        self.confirming = Some(id.to_string());
+        self.confirm_notice = "응답을 전달하는 중이에요.".to_string();
+        true
+    }
+
+    pub fn begin_handoff_answer(&mut self, request_id: &str) -> bool {
+        let pending = self
+            .handoff
+            .as_ref()
+            .is_some_and(|pending| pending.request_id == request_id);
+        if !pending || self.handoff_sending {
+            return false;
+        }
+        self.handoff_sending = true;
+        self.handoff_notice = "응답을 전달하는 중이에요.".to_string();
+        true
+    }
+
+    pub fn begin_pin(&mut self, message_id: &str) -> bool {
+        self.pinning.insert(message_id.to_string())
+    }
+
+    pub fn stash_annotation(&mut self, marks: &[AnnotationMark], note: &str) -> u64 {
+        let id = NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed);
+        let mut session = self.annotation.clone();
+        session.marks = marks.to_vec();
+        session.summary_note = note.to_string();
+        session.confirm_close = false;
+        self.annotation_draft = Some(AnnotationDraft {
+            id,
+            session,
+            sending: true,
+        });
+        id
+    }
+
+    fn notify(&mut self, text: String) {
+        self.apply_update(HudUpdate::PushMessage(HudChatMessage::assistant(text)));
+    }
+
+    fn set_confirmation(&mut self, confirmation: Option<HudConfirmation>) {
+        let same = match (&self.confirmation, &confirmation) {
+            (Some(shown), Some(next)) => shown.id == next.id,
+            _ => false,
+        };
+        if !same {
+            self.confirm_notice.clear();
+        }
+        self.confirmation = confirmation;
+    }
+
+    fn record_confirmation(&mut self, allow: bool) {
+        self.push_message(HudChatMessage::step(
+            "SafetyGate",
+            if allow {
+                "위험 동작을 허용했어요."
+            } else {
+                "위험 동작을 거절했어요."
+            },
+            if allow { "Allowed" } else { "Denied" },
+            allow,
+            !allow,
+        ));
+    }
+
+    fn sync_run(&mut self, snapshot: HudRunSnapshot) {
+        let tracked = self.phase.is_active() || self.phase == HudRunPhase::Paused;
+        let Some(run) = snapshot.run else {
+            self.set_confirmation(None);
+            if tracked {
+                self.set_phase(HudRunPhase::Idle);
+                self.status_detail.clear();
+            }
+            return;
+        };
+        let phase = HudRunPhase::from_run_state(run.state);
+        if !phase.is_active() {
+            self.set_confirmation(None);
+            if tracked && phase != HudRunPhase::Paused {
+                self.notify(run_outcome(&run));
+            }
+            if tracked || phase == HudRunPhase::Paused {
+                self.set_phase(phase);
+                self.status_detail = run_detail(&run);
+            }
+            return;
+        }
+        let shown = self.confirmation.clone();
+        let confirmation = snapshot.confirmation.map(|pending| match shown {
+            Some(shown) if shown.id == pending.id => shown,
+            _ => pending,
+        });
+        let keeps_handoff =
+            phase == HudRunPhase::NeedsHuman && !snapshot.handoff_known && self.handoff.is_some();
+        if !keeps_handoff && self.handoff != snapshot.handoff {
+            self.clear_handoff();
+            self.handoff = snapshot.handoff;
+        }
+        self.handoff_sending = false;
+        self.set_phase(if confirmation.is_some() {
+            HudRunPhase::Confirming
+        } else if self.handoff.is_some() {
+            HudRunPhase::NeedsHuman
+        } else {
+            phase
+        });
+        self.set_confirmation(confirmation);
+        if self.phase != HudRunPhase::Stopping {
+            self.status_detail = run_detail(&run);
+        }
+    }
+
+    fn merge_memos(&mut self, mut incoming: Vec<HudMemoItem>) {
+        for memo in &mut incoming {
+            if self.unpinned_memos.contains(&memo.id) {
+                mark_pinned(memo, false);
+            }
+        }
+        let mut merged: Vec<HudMemoItem> = self
+            .memos
+            .drain(..)
+            .filter(|memo| {
+                memo.pinned
+                    && !incoming.iter().any(|fresh| {
+                        fresh.id == memo.id || (fresh.pinned && fresh.text == memo.text)
+                    })
+            })
+            .collect();
+        merged.append(&mut incoming);
+        self.memos = merged;
+        self.close_stack_if_empty();
+    }
+
     fn set_phase(&mut self, phase: HudRunPhase) {
+        if self.phase == HudRunPhase::Stopping && phase.is_active() {
+            self.phase_before_stop = Some(phase);
+            return;
+        }
         if !self.phase.is_active() && phase.is_active() {
             self.bubbles_open = false;
             self.run_in_progress = true;
@@ -553,9 +862,10 @@ impl HudState {
         }
         if matches!(
             phase,
-            HudRunPhase::Idle | HudRunPhase::Done | HudRunPhase::Error
+            HudRunPhase::Idle | HudRunPhase::Paused | HudRunPhase::Done | HudRunPhase::Error
         ) {
             self.clear_handoff();
+            self.phase_before_stop = None;
         }
         self.phase = phase;
     }
@@ -563,6 +873,7 @@ impl HudState {
     fn clear_handoff(&mut self) {
         self.handoff = None;
         self.handoff_notice.clear();
+        self.handoff_sending = false;
     }
 
     pub fn bubble_count(&self) -> usize {
@@ -611,7 +922,7 @@ impl HudState {
             }
             HudAction::Stop => {
                 self.set_phase(HudRunPhase::Idle);
-                self.confirmation = None;
+                self.set_confirmation(None);
                 self.status_detail = "사용자 요청으로 중지됨".to_string();
                 self.push_message(HudChatMessage::step(
                     "중지",
@@ -627,24 +938,14 @@ impl HudState {
                     .as_ref()
                     .is_some_and(|pending| pending.id == *id)
                 {
-                    self.confirmation = None;
+                    self.set_confirmation(None);
                 }
                 self.set_phase(if *allow {
                     HudRunPhase::Acting
                 } else {
                     HudRunPhase::Thinking
                 });
-                self.push_message(HudChatMessage::step(
-                    "SafetyGate",
-                    if *allow {
-                        "위험 동작을 허용했어요."
-                    } else {
-                        "위험 동작을 거절했어요."
-                    },
-                    if *allow { "Allowed" } else { "Denied" },
-                    *allow,
-                    !*allow,
-                ));
+                self.record_confirmation(*allow);
             }
             HudAction::AddMemo { text, kind } => {
                 let trimmed = text.trim();
@@ -666,6 +967,9 @@ impl HudState {
                 }
             }
             HudAction::SendAnnotation { marks, note } => {
+                if !annotation_has_content(marks, note) {
+                    return;
+                }
                 let prompt = format_annotation_prompt(marks, note, self.display_bounds);
                 if self.phase.is_active() {
                     self.push_message(HudChatMessage::steer(prompt.clone()));
@@ -681,6 +985,12 @@ impl HudState {
             HudAction::ComposerGaze { .. }
             | HudAction::OpenOnboarding
             | HudAction::Onboarding { .. } => {}
+            HudAction::ResumeRun => {
+                if self.phase == HudRunPhase::Paused {
+                    self.set_phase(HudRunPhase::Thinking);
+                    self.status_detail = "이어서 진행하는 중".to_string();
+                }
+            }
             HudAction::ResumeHumanInput { .. } => {
                 self.clear_handoff();
                 if self.phase == HudRunPhase::NeedsHuman {
@@ -712,9 +1022,12 @@ impl HudState {
                 } else if self.phase == HudRunPhase::Confirming {
                     self.set_phase(HudRunPhase::Idle);
                 }
-                self.confirmation = confirmation;
+                self.set_confirmation(confirmation);
             }
             HudUpdate::SetHandoff(handoff) => {
+                if handoff.is_some() && self.handoff == handoff {
+                    return;
+                }
                 self.clear_handoff();
                 if handoff.is_some() {
                     self.set_phase(HudRunPhase::NeedsHuman);
@@ -736,15 +1049,95 @@ impl HudState {
                 self.memos = memos;
                 self.close_stack_if_empty();
             }
+            HudUpdate::MergeMemos(memos) => self.merge_memos(memos),
             HudUpdate::EnterAnnotate(frame) => {
                 if self.surface == HudSurfaceMode::Capturing {
                     self.display_bounds = frame.display;
-                    self.annotation = AnnotationSession::new(frame.pointer_x_norm);
+                    self.annotation = match self.annotation_draft.take_if(|draft| !draft.sending) {
+                        Some(draft) => draft.session,
+                        None => AnnotationSession::new(frame.pointer_x_norm),
+                    };
                     self.surface = HudSurfaceMode::Annotate;
                 }
             }
             HudUpdate::ExitAnnotate => {
                 self.surface = HudSurfaceMode::Dock;
+            }
+            HudUpdate::SetConnection(connection) => self.connection = Some(connection),
+            HudUpdate::SyncRun(snapshot) => self.sync_run(*snapshot),
+            HudUpdate::StopConfirmed => {
+                if self.phase == HudRunPhase::Stopping {
+                    self.apply_local_action(&HudAction::Stop);
+                }
+            }
+            HudUpdate::StopFailed { message } => self.fail_stop(message),
+            HudUpdate::ConfirmAnswered { id, allow } => {
+                if self.confirming.take_if(|pending| *pending == id).is_none() {
+                    return;
+                }
+                if self
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == id)
+                {
+                    self.apply_local_action(&HudAction::Confirm { id, allow });
+                } else {
+                    self.record_confirmation(allow);
+                }
+            }
+            HudUpdate::ConfirmFailed { id, message } => {
+                self.confirming.take_if(|pending| *pending == id);
+                if self
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == id)
+                {
+                    self.confirm_notice = message.clone();
+                }
+                self.notify(message);
+            }
+            HudUpdate::HandoffAnswered { request_id } => {
+                if self
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id == request_id)
+                {
+                    self.apply_local_action(&HudAction::ResumeHumanInput {
+                        request_id,
+                        completed: true,
+                    });
+                }
+            }
+            HudUpdate::HandoffNotice { message } => {
+                self.handoff_sending = false;
+                if self.handoff.is_some() {
+                    self.handoff_notice = message;
+                } else {
+                    self.notify(message);
+                }
+            }
+            HudUpdate::PinSaved { message_id, memo } => {
+                self.pinning.remove(&message_id);
+                self.messages.retain(|message| message.id != message_id);
+                if !self.memos.iter().any(|known| known.id == memo.id) {
+                    self.memos.insert(0, memo);
+                }
+            }
+            HudUpdate::PinFailed {
+                message_id,
+                message,
+            } => {
+                self.pinning.remove(&message_id);
+                self.notify(message);
+            }
+            HudUpdate::AnnotationSettled { id, delivered } => {
+                if delivered {
+                    self.annotation_draft.take_if(|draft| draft.id == id);
+                } else if let Some(draft) = &mut self.annotation_draft
+                    && draft.id == id
+                {
+                    draft.sending = false;
+                }
             }
         }
     }
@@ -790,12 +1183,12 @@ impl HudState {
 
     fn set_memo_pinned(&mut self, memo_id: &str, pinned: bool) {
         if let Some(memo) = self.memos.iter_mut().find(|memo| memo.id == memo_id) {
-            memo.pinned = pinned;
-            memo.kind = match (memo.kind, pinned) {
-                (HudMemoKind::Note, true) => HudMemoKind::Pinned,
-                (HudMemoKind::Pinned, false) => HudMemoKind::Note,
-                (kind, _) => kind,
-            };
+            mark_pinned(memo, pinned);
+        }
+        if pinned {
+            self.unpinned_memos.remove(memo_id);
+        } else {
+            self.unpinned_memos.insert(memo_id.to_string());
         }
     }
 
@@ -820,8 +1213,21 @@ impl HudState {
     }
 }
 
+fn mark_pinned(memo: &mut HudMemoItem, pinned: bool) {
+    memo.pinned = pinned;
+    memo.kind = match (memo.kind, pinned) {
+        (HudMemoKind::Note, true) => HudMemoKind::Pinned,
+        (HudMemoKind::Pinned, false) => HudMemoKind::Note,
+        (kind, _) => kind,
+    };
+}
+
 pub trait HudController: Send + Sync + 'static {
     fn on_action(&self, action: HudAction, state: &mut HudState);
+
+    fn may_quit(&self, _state: &mut HudState) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1436,5 +1842,125 @@ mod tests {
         assert_eq!(press(&["shift", "p"]), "키 누르기");
         assert_eq!(press(&["cmd", "l"]), "cmd+l 누르기");
         assert_eq!(press(&["Enter"]), "Enter 누르기");
+    }
+
+    fn status(state: RunState) -> TaskRunStatus {
+        serde_json::from_value(serde_json::json!({
+            "run_id": "run-1", "state": state, "mode": "drive", "engine": "aether",
+            "turn": 1, "commands_executed": 0, "tokens_used": 0, "tokens_saved": 0,
+            "summary": "끝났어요",
+        }))
+        .unwrap()
+    }
+
+    fn sync(state: &mut HudState, run: RunState) {
+        state.apply_update(HudUpdate::SyncRun(Box::new(HudRunSnapshot {
+            run: Some(status(run)),
+            ..HudRunSnapshot::default()
+        })));
+    }
+
+    #[test]
+    fn events_during_a_stop_do_not_hide_it_and_a_failure_returns_to_the_latest_phase() {
+        let mut state = HudState {
+            phase: HudRunPhase::Thinking,
+            ..Default::default()
+        };
+        assert!(state.begin_stop());
+        assert!(!state.begin_stop(), "one request at a time");
+        state.apply_update(HudUpdate::SetPhase {
+            phase: HudRunPhase::Acting,
+            detail: String::new(),
+        });
+        assert_eq!(state.phase, HudRunPhase::Stopping);
+        state.apply_update(HudUpdate::StopFailed {
+            message: "실패".to_string(),
+        });
+        assert_eq!(state.phase, HudRunPhase::Acting);
+
+        assert!(state.begin_stop());
+        state.apply_update(HudUpdate::StopConfirmed);
+        assert_eq!(state.phase, HudRunPhase::Idle);
+    }
+
+    #[test]
+    fn paused_is_neither_idle_nor_active_and_can_be_resumed() {
+        let mut state = HudState::default();
+        sync(&mut state, RunState::Paused);
+        assert_eq!(state.phase, HudRunPhase::Paused);
+        assert!(!state.phase.is_active());
+        assert!(!state.run_in_progress);
+        state.apply_local_action(&HudAction::ResumeRun);
+        assert_eq!(state.phase, HudRunPhase::Thinking);
+    }
+
+    #[test]
+    fn a_snapshot_restores_a_live_run_and_reports_one_that_ended_meanwhile() {
+        let mut state = HudState::default();
+        sync(&mut state, RunState::Done);
+        assert_eq!(state.phase, HudRunPhase::Idle, "an old run is not news");
+        assert!(state.messages.is_empty());
+
+        state.apply_update(HudUpdate::SyncRun(Box::new(HudRunSnapshot {
+            run: Some(status(RunState::NeedsConfirmation)),
+            confirmation: Some(HudConfirmation {
+                id: "cf-1".to_string(),
+                title: String::new(),
+                detail: String::new(),
+                risk_label: String::new(),
+            }),
+            ..HudRunSnapshot::default()
+        })));
+        assert_eq!(state.phase, HudRunPhase::Confirming);
+        assert!(state.confirmation.is_some());
+
+        sync(&mut state, RunState::Done);
+        assert_eq!(state.phase, HudRunPhase::Done);
+        assert!(state.confirmation.is_none());
+        assert_eq!(state.messages[0].text, "끝났어요");
+    }
+
+    #[test]
+    fn an_unanswered_handoff_survives_a_core_that_does_not_report_it() {
+        let mut state = waiting_on_login();
+        sync(&mut state, RunState::NeedsHumanInput);
+        assert!(state.handoff.is_some());
+        sync(&mut state, RunState::Running);
+        assert!(state.handoff.is_none());
+        assert_eq!(state.phase, HudRunPhase::Acting);
+    }
+
+    #[test]
+    fn merging_core_memos_keeps_local_pins_and_remembers_unpinned_ones() {
+        let local = HudMemoItem::new(HudMemoKind::Pinned, "내 고정");
+        let mut server = HudMemoItem::new(HudMemoKind::Pinned, "서버 고정");
+        server.id = "m1".to_string();
+        let mut state = HudState {
+            memos: vec![local, HudMemoItem::new(HudMemoKind::Steer, "지나간 지시")],
+            ..Default::default()
+        };
+        state.apply_update(HudUpdate::MergeMemos(vec![server.clone()]));
+        assert_eq!(bubble_texts(&state), ["내 고정", "서버 고정"]);
+
+        state.apply_local_action(&HudAction::DismissBubble {
+            id: "m1".to_string(),
+        });
+        state.apply_update(HudUpdate::MergeMemos(vec![server]));
+        assert_eq!(bubble_texts(&state), ["내 고정"]);
+    }
+
+    #[test]
+    fn an_empty_annotation_is_never_sent() {
+        let mut state = HudState {
+            surface: HudSurfaceMode::Annotate,
+            ..Default::default()
+        };
+        state.apply_local_action(&HudAction::SendAnnotation {
+            marks: Vec::new(),
+            note: " ".to_string(),
+        });
+        assert_eq!(state.surface, HudSurfaceMode::Annotate);
+        assert!(state.messages.is_empty());
+        assert_eq!(state.phase, HudRunPhase::Idle);
     }
 }

@@ -1,6 +1,7 @@
 pub mod annotate;
 pub mod bubbles;
 pub mod core_link;
+pub mod instance;
 pub mod native;
 pub mod onboarding;
 pub mod placement;
@@ -9,7 +10,8 @@ pub mod state;
 use crate::annotate::{AnnotationKind, CloseOutcome};
 use crate::onboarding::{OnboardingAction, OnboardingPlatform};
 use crate::state::{
-    HudAction, HudController, HudFrame, HudLaunchConfig, HudState, HudSurfaceMode, HudUpdate,
+    HudAction, HudConnection, HudController, HudFrame, HudLaunchConfig, HudState, HudSurfaceMode,
+    HudUpdate,
 };
 use anyhow::Context as _;
 use sf_protocol::{Point, Rect};
@@ -112,22 +114,29 @@ impl HudShield {
     fn sender(&self) -> Option<HudEventSender> {
         self.sender.lock().expect("hud shield poisoned").clone()
     }
-}
 
-impl DispatchShield for HudShield {
-    fn raise(&self, action_points: &[Point]) {
+    pub fn raise_until(&self, action_points: &[Point], limit: Duration) {
+        self.engage(action_points, action_points.is_empty(), Some(limit));
+    }
+
+    fn engage(&self, action_points: &[Point], veil: bool, limit: Option<Duration>) {
         let Some(sender) = self.sender() else {
             return;
         };
         let raised = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let epoch = Arc::clone(&self.epoch);
         let points = action_points.to_vec();
+        let expiry = sender.clone();
         let (applied, confirmation) = mpsc::sync_channel(1);
         let posted = sender.post(move |window, state| {
             if epoch.load(Ordering::SeqCst) == raised {
                 state.shielded = true;
+                state.shield_veil = veil;
                 park_clear_of(window, state, &points);
                 sync_window(window, state, false);
+                if let Some(limit) = limit {
+                    lower_after(expiry, epoch, raised, limit);
+                }
             }
             let _ = applied.send(());
         });
@@ -135,12 +144,31 @@ impl DispatchShield for HudShield {
             let _ = confirmation.recv_timeout(SHIELD_WAIT);
         }
     }
+}
+
+fn lower_after(sender: HudEventSender, epoch: Arc<AtomicU64>, raised: u64, limit: Duration) {
+    slint::Timer::single_shot(limit, move || {
+        let _ = sender.post(move |window, state| {
+            if epoch.load(Ordering::SeqCst) == raised {
+                state.shielded = false;
+                state.shield_veil = false;
+                sync_window(window, state, false);
+            }
+        });
+    });
+}
+
+impl DispatchShield for HudShield {
+    fn raise(&self, action_points: &[Point]) {
+        self.engage(action_points, false, None);
+    }
 
     fn lower(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         if let Some(sender) = self.sender() {
             let _ = sender.post(|window, state| {
                 state.shielded = false;
+                state.shield_veil = false;
                 sync_window(window, state, false);
             });
         }
@@ -331,9 +359,24 @@ fn wire_callbacks(
         window.on_skip_setup(move || step(OnboardingAction::Skip));
     }
 
-    window.on_quit_requested(|| {
-        let _ = slint::quit_event_loop();
-    });
+    {
+        let weak = window.as_weak();
+        let state = Arc::clone(&state);
+        let controller = Arc::clone(&controller);
+        window.on_quit_requested(move || {
+            let mut guard = state.lock().expect("hud state poisoned");
+            if controller.may_quit(&mut guard) {
+                let _ = slint::quit_event_loop();
+            } else if let Some(win) = weak.upgrade() {
+                sync_window(&win, &mut guard, false);
+            }
+        });
+    }
+
+    {
+        let dispatch = dispatch.clone();
+        window.on_resume_requested(move || dispatch(HudAction::ResumeRun));
+    }
 
     {
         let dispatch = dispatch.clone();
@@ -522,6 +565,9 @@ fn wire_callbacks(
                 .unwrap_or_default();
             let mut guard = state.lock().expect("hud state poisoned");
             let marks = guard.annotation.marks.clone();
+            if !annotate::annotation_has_content(&marks, &summary) {
+                return;
+            }
             controller.on_action(
                 HudAction::SendAnnotation {
                     marks,
@@ -530,7 +576,6 @@ fn wire_callbacks(
                 &mut guard,
             );
             if let Some(win) = weak.upgrade() {
-                win.set_annotate_summary_note(SharedString::default());
                 sync_window(&win, &mut guard, true);
             }
         });
@@ -585,10 +630,15 @@ fn sync_window(window: &HudWindow, state: &mut HudState, sync_marks_model: bool)
         return_from_parking(window, state);
     }
     native::set_capture_hidden(window.window(), state.run_in_progress);
-    native::set_click_through(
-        window.window(),
-        state.shielded && state.confirmation.is_none() && state.handoff.is_none(),
-    );
+    let yielding = state.shielded && state.confirmation.is_none() && state.handoff.is_none();
+    native::set_click_through(window.window(), yielding);
+    let ghosted = yielding && state.shield_veil && state.surface == HudSurfaceMode::Dock;
+    if ghosted != state.ghosted {
+        state.ghosted = ghosted;
+        if state.surface == HudSurfaceMode::Dock {
+            native::set_ghosted(window.window(), ghosted);
+        }
+    }
     sync_onboarding(window, state);
 
     match &state.handoff {
@@ -613,6 +663,11 @@ fn sync_window(window: &HudWindow, state: &mut HudState, sync_marks_model: bool)
     window.set_is_running(state.phase.is_active());
     window.set_status_detail(SharedString::from(state.status_detail.as_str()));
     window.set_fast_mode(state.fast_mode);
+    window.set_setup_available(state.setup_available);
+    window.set_connection_label(SharedString::from(
+        state.connection.map_or("", HudConnection::label_ko),
+    ));
+    window.set_connection_ready(state.connection == Some(HudConnection::Connected));
 
     let bubble_rows: Vec<BubbleRow> = bubbles::project_bubbles(state)
         .into_iter()
@@ -637,7 +692,12 @@ fn sync_window(window: &HudWindow, state: &mut HudState, sync_marks_model: bool)
             window.set_has_confirmation(true);
             window.set_confirm_id(SharedString::from(confirm.id.as_str()));
             window.set_confirm_title(SharedString::from(confirm.title.as_str()));
-            window.set_confirm_detail(SharedString::from(confirm.detail.as_str()));
+            let detail = if state.confirm_notice.is_empty() {
+                confirm.detail.clone()
+            } else {
+                format!("{}\n\n{}", state.confirm_notice, confirm.detail)
+            };
+            window.set_confirm_detail(SharedString::from(detail));
             window.set_confirm_risk(SharedString::from(confirm.risk_label.as_str()));
         }
         None => {
@@ -708,6 +768,9 @@ fn sync_surface(window: &HudWindow, state: &mut HudState) {
                 let logical = to_logical(window, display);
                 window.set_display_width(logical.w as f32);
                 window.set_display_height(logical.h as f32);
+                window.set_annotate_summary_note(SharedString::from(
+                    state.annotation.summary_note.as_str(),
+                ));
                 window.set_annotate_open(true);
                 native::cover_display(window.window(), display);
                 reveal_after_settle(window);
@@ -720,6 +783,7 @@ fn sync_surface(window: &HudWindow, state: &mut HudState) {
                 native::set_veiled(window.window(), true);
                 window.set_annotate_open(false);
                 window.set_annotate_frame(Image::default());
+                window.set_annotate_summary_note(SharedString::default());
                 state.bar_placed = None;
                 reveal_after_settle(window);
             }

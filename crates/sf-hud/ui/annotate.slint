@@ -255,6 +255,16 @@ export component AnnotationOverlay inherits Rectangle {
     callback cancel-close();
     callback send();
 
+    private property <bool> summary-blank: "                                                                ".starts-with(root.summary-note)
+        || "　　　　　　　　　　　　　　　　".starts-with(root.summary-note);
+    private property <bool> can-send: root.mark-count > 0 || !root.summary-blank;
+
+    function try-send() {
+        if (root.can-send) {
+            root.send();
+        }
+    }
+
     private property <int> mark-count: root.marks.length;
     private property <int> shown-rows: clamp(root.mark-count, 1, 6);
     private property <length> list-height: root.shown-rows * 46px - 6px;
@@ -301,7 +311,7 @@ export component AnnotationOverlay inherits Rectangle {
 
         capture-key-pressed(event) => {
             if (event.text == Key.Return && (event.modifiers.control || event.modifiers.meta)) {
-                root.send();
+                root.try-send();
                 return accept;
             }
             return reject;
@@ -454,9 +464,10 @@ export component AnnotationOverlay inherits Rectangle {
                             height: 32px;
                             pad-x: 16px;
                             label: "보내기";
+                            enabled: root.can-send;
                             primary: true;
                             clicked => {
-                                root.send();
+                                root.try-send();
                             }
                         }
                     }
@@ -634,7 +645,7 @@ export component AnnotationOverlay inherits Rectangle {
                             hint: "전체 요청이나 설명 (선택)";
                             value <=> root.summary-note;
                             accepted => {
-                                root.send();
+                                root.try-send();
                             }
                         }
                     }
@@ -668,9 +679,10 @@ export component AnnotationOverlay inherits Rectangle {
                                     height: 32px;
                                     pad-x: 18px;
                                     label: "보내기";
+                                    enabled: root.can-send;
                                     primary: true;
                                     clicked => {
-                                        root.send();
+                                        root.try-send();
                                     }
                                 }
                             }

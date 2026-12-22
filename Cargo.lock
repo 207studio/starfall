@@ -4083,6 +4083,7 @@ name = "sf-hud"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -4096,6 +4097,8 @@ dependencies = [
  "slint",
  "slint-build",
  "tokio",
+ "tokio-tungstenite",
+ "ureq",
 ]
 
 [[package]]

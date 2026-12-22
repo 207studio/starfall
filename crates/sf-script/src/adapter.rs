@@ -29,12 +29,14 @@ pub fn ui_role_to_script_role(role: UiRole) -> &'static str {
 }
 
 fn node_from_ui(node: &UiNode) -> Node<String> {
-    let mut state = State::default();
-    state.disabled = !node.enabled;
-    state.focused = node.focused;
-    state.secure = node.secure;
-    state.seen = node.bounds.area() > 0;
-    state.modal = node.role == UiRole::Dialog;
+    let state = State {
+        disabled: !node.enabled,
+        focused: node.focused,
+        secure: node.secure,
+        seen: node.bounds.area() > 0,
+        modal: node.role == UiRole::Dialog,
+        ..Default::default()
+    };
     Node {
         role: ui_role_to_script_role(node.role).into(),
         name: node.name.clone(),
@@ -377,10 +379,12 @@ mod tests {
         let mut baseline_log = None;
 
         for run_idx in 0..100u32 {
-            let mut cfg = ScenarioConfig::default();
-            cfg.app_name = "Settings".into();
-            cfg.window_title = "Settings".into();
-            cfg.pid = 2000 + run_idx;
+            let cfg = ScenarioConfig {
+                app_name: "Settings".into(),
+                window_title: "Settings".into(),
+                pid: 2000 + run_idx,
+                ..Default::default()
+            };
             let backend = Arc::new(ScenarioBackend::new(cfg, nested_nodes()));
             let mut provider = OsBackendProvider::new(backend.clone(), InputMode::Background);
             let outcome = crate::run(program, &mut provider, &crate::Limits::default());

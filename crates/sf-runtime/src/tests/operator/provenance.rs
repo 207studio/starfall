@@ -12,9 +12,11 @@ const ASK_THEN_CLICK: &str = "receive\nrespond 'ask_user \\\"sign in\\\"'\nrecei
 const ASK: &str = "receive\nrespond 'ask_user \\\"sign in\\\"'\nreceive\nrespond 'done \\\"ok\\\"'";
 
 fn deploy_backend() -> Arc<sf_os::ScenarioBackend> {
-    let mut cfg = sf_os::ScenarioConfig::default();
-    cfg.app_name = "Safari".into();
-    cfg.window_title = "Release".into();
+    let cfg = sf_os::ScenarioConfig {
+        app_name: "Safari".into(),
+        window_title: "Release".into(),
+        ..Default::default()
+    };
     Arc::new(sf_os::ScenarioBackend::new(
         cfg,
         vec![UiNode {

@@ -4672,9 +4672,11 @@ respond 'done \"all turns completed\"'"#,
 
         #[tokio::test]
         async fn unknown_after_dispatch_never_auto_retries_or_replans() -> Result<()> {
-            let mut cfg = sf_os::ScenarioConfig::default();
-            cfg.app_name = "Billing".into();
-            cfg.window_title = "Checkout".into();
+            let cfg = sf_os::ScenarioConfig {
+                app_name: "Billing".into(),
+                window_title: "Checkout".into(),
+                ..Default::default()
+            };
             let backend = Arc::new(sf_os::ScenarioBackend::new(
                 cfg,
                 vec![UiNode {
@@ -4738,9 +4740,11 @@ respond 'done \"all turns completed\"'"#,
         async fn zero_double_confirm_allows_explicit_and_annotated_target_while_confirming_out_of_scope_risk()
         -> Result<()> {
             let deploy_backend = || {
-                let mut cfg = sf_os::ScenarioConfig::default();
-                cfg.app_name = "Safari".into();
-                cfg.window_title = "Release".into();
+                let cfg = sf_os::ScenarioConfig {
+                    app_name: "Safari".into(),
+                    window_title: "Release".into(),
+                    ..Default::default()
+                };
                 Arc::new(sf_os::ScenarioBackend::new(
                     cfg,
                     vec![UiNode {

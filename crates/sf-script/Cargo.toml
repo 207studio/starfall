@@ -5,11 +5,15 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Deterministic UI script locator, outline, parser, runner, and Starfall execution adapter"
 
+[features]
+default = ["execution"]
+execution = ["dep:sf-execution", "dep:sf-os", "dep:sf-protocol"]
+
 [dependencies]
 regex = "1"
-sf-execution = { path = "../sf-execution" }
-sf-os = { path = "../sf-os" }
-sf-protocol = { path = "../sf-protocol" }
+sf-execution = { path = "../sf-execution", optional = true }
+sf-os = { path = "../sf-os", optional = true }
+sf-protocol = { path = "../sf-protocol", optional = true }
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]

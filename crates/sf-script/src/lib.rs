@@ -1,4 +1,6 @@
+#[cfg(feature = "execution")]
 pub mod adapter;
+#[cfg(feature = "execution")]
 pub mod export;
 mod locate;
 mod program;
@@ -6,7 +8,9 @@ mod run;
 mod text;
 mod view;
 
+#[cfg(feature = "execution")]
 pub use adapter::{OsBackendProvider, tree_from_snapshot, ui_role_to_script_role};
+#[cfg(feature = "execution")]
 pub use export::{ScriptDraft, export_trace_draft};
 pub use locate::{Found, Locator, matches, parse_locator, resolve};
 pub use program::{Step, Toward, history_line, log_line, parse_program};

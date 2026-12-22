@@ -657,6 +657,7 @@ impl LiveHudController {
                 resume_run_id: None,
                 computer_id: None,
                 step_profile: Some(StepProfile::Gui),
+                ..Default::default()
             };
             match runtime_state
                 .start_run(local_principal(), None, input)

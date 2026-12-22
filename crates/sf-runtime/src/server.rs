@@ -397,6 +397,7 @@ impl RuntimeState {
             resume_run_id: Some(cp.run_id),
             computer_id: None,
             step_profile: None,
+            ..Default::default()
         };
         self.start_run_with_parent_owner(owner, Some(checkpoint_owner), None, run_input)
             .await
@@ -529,6 +530,10 @@ pub struct RunInput {
     pub computer_id: Option<String>,
     #[serde(default)]
     pub step_profile: Option<StepProfile>,
+    #[serde(default)]
+    pub annotated_targets: Vec<String>,
+    #[serde(default)]
+    pub annotated_regions: Vec<sf_protocol::Rect>,
 }
 
 impl RunInput {
@@ -563,6 +568,8 @@ impl RunInput {
             resume_run_id: self.resume_run_id,
             computer_id: self.computer_id,
             step_profile: self.step_profile,
+            annotated_targets: self.annotated_targets,
+            annotated_regions: self.annotated_regions,
         }
     }
 }

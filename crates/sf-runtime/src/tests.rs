@@ -37,6 +37,7 @@ fn task(task: &str, mode: InputMode) -> TaskRunRequest {
         resume_run_id: None,
         computer_id: None,
         step_profile: None,
+        ..Default::default()
     }
 }
 
@@ -225,7 +226,7 @@ async fn approvals_are_bound_to_one_command_and_holds_are_released() -> Result<(
         let broker = ConfirmBroker::new();
         let mut events = brain.subscribe();
         let execution = brain.run_task(
-            task("hold shift", InputMode::Background),
+            task("press cmd+q", InputMode::Background),
             Some(broker.clone()),
         );
         let decision = async {
@@ -245,15 +246,22 @@ async fn approvals_are_bound_to_one_command_and_holds_are_released() -> Result<(
         );
         let history = backend.executed_actions();
         if allow {
-            assert!(matches!(
-                history.as_slice(),
-                [ActionCommand::Hold { .. }, ActionCommand::Release { .. }]
-            ));
+            assert!(matches!(history.as_slice(), [ActionCommand::Press { .. }]));
         } else {
             assert!(history.is_empty());
         }
         assert_eq!(backend.held_inputs(), (vec![], None));
     }
+    let (backend, brain) = setup(1500);
+    let status = brain
+        .run_task(task("hold shift", InputMode::Background), None)
+        .await?;
+    assert_eq!(status.state, RunState::Done);
+    assert!(matches!(
+        backend.executed_actions().as_slice(),
+        [ActionCommand::Hold { .. }, ActionCommand::Release { .. }]
+    ));
+    assert_eq!(backend.held_inputs(), (vec![], None));
     Ok(())
 }
 
@@ -291,7 +299,7 @@ async fn manual_stop_cancels_pending_input_and_run_is_exclusive() -> Result<()> 
     let (backend, brain) = setup(60_000);
     let mut events = brain.subscribe();
     let execution = brain.run_task(
-        task("hold shift", InputMode::Drive),
+        task("press cmd+q", InputMode::Drive),
         Some(ConfirmBroker::new()),
     );
     let interrupt = async {
@@ -517,7 +525,7 @@ async fn axum_ui_http_and_websocket_contract() -> Result<()> {
         let next = client
             .request(
                 "run",
-                Some(json!({"task":"hold shift","mode":"drive","engine":"demo"})),
+                Some(json!({"task":"press cmd+q","mode":"drive","engine":"demo"})),
             )
             .await?;
         assert_eq!(next["mode"], "drive");
@@ -607,7 +615,7 @@ async fn mcp_json_rpc_round_trip_all_tools_and_errors() -> Result<()> {
     assert_eq!(backend.executed_actions().len(), 3);
     for cmd in [
         json!({"op":"type_ref","target_ref":"@e3","text":SECRET}),
-        json!({"op":"hold_mouse"}),
+        json!({"op":"press","keys":["cmd","q"]}),
     ] {
         let response = request(
             "tools/call",
@@ -680,7 +688,7 @@ async fn cancellation_drops_the_run_and_releases_the_backend() -> Result<()> {
     let handle = tokio::spawn(async move {
         worker
             .run_task(
-                task("hold shift", InputMode::Background),
+                task("press cmd+q", InputMode::Background),
                 Some(ConfirmBroker::new()),
             )
             .await
@@ -946,7 +954,7 @@ async fn mounted_routes_enforce_auth_json_404_and_ws_reauthorization() -> Result
         .api(
             "run",
             OWNER,
-            Some(json!({"task":"hold shift","engine":"demo","mode":"background"})),
+            Some(json!({"task":"press cmd+q","engine":"demo","mode":"background"})),
             200,
         )
         .await?;
@@ -962,7 +970,7 @@ async fn mounted_routes_enforce_auth_json_404_and_ws_reauthorization() -> Result
     policy.revoked.store(false, Ordering::SeqCst);
     send_confirmation(&mut owner, &pending["confirmation_id"]).await?;
     while socket_event(&mut owner, "status_changed").await?["status"]["state"] != "done" {}
-    assert_eq!(backend.executed_actions().len(), 2);
+    assert_eq!(backend.executed_actions().len(), 1);
     Ok(())
 }
 
@@ -1174,15 +1182,12 @@ respond() {
         let fake = FakeCli::new(r#"receive; respond 'hold shift'; receive; exec sleep 60"#)?;
         let state = Arc::new(RuntimeState::new(fake.brain.clone()));
         let client = Client::start(starfall_router(state.clone()));
-        let mut events = fake.brain.subscribe();
         client
             .request(
                 "run",
                 Some(json!({"task":"blocked","engine":"fake","mode":"background"})),
             )
             .await?;
-        let id = confirmation(&mut events).await?;
-        state.confirmations.confirm(&id, true);
         fake.wait_for_turn(2).await?;
         assert_eq!(state.active_cli_processes(), 1);
         assert_eq!(fake.backend.held_inputs().0, ["shift"]);
@@ -1364,13 +1369,11 @@ esac
                     Some(json!({"task":"blocked","engine":"fake","mode":"background"})),
                 )
                 .await?;
-            let first = confirmation(&mut events).await?;
-            send_confirmation(&mut socket, &json!(first)).await?;
             let stale = if pending {
                 confirmation(&mut events).await?
             } else {
                 fake.wait_for_turn(2).await?;
-                first
+                "unused".to_owned()
             };
             let waiting = (!pending).then(|| state.confirmations.register("pending"));
             assert_eq!(fake.backend.held_inputs().0, ["shift"]);
@@ -1838,6 +1841,7 @@ esac
             resume_run_id: None,
             computer_id: None,
             step_profile: None,
+            ..Default::default()
         };
         assert!(brain.prepare(bad_req, None, owner_a.clone()).is_err());
         assert_eq!(desktop.releases.load(Ordering::SeqCst), 0);
@@ -2519,7 +2523,7 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
             .api(
                 "run",
                 OWNER,
-                Some(json!({"task":"hold shift","mode":"background","engine":"demo"})),
+                Some(json!({"task":"press cmd+q","mode":"background","engine":"demo"})),
                 200,
             )
             .await?;
@@ -3499,7 +3503,7 @@ respond 'click \"Delete Account\"\ndone \"deleted\"'"#,
                 &brain,
                 TaskRunRequest {
                     step_profile: Some(StepProfile::Browser),
-                    ..cli.request("Delete account on browser")
+                    ..cli.request("Inspect account settings on browser")
                 },
             )
             .await?;
@@ -3515,6 +3519,27 @@ respond 'click \"Delete Account\"\ndone \"deleted\"'"#,
                 }
             }
             assert!(saw_delete_effect);
+
+            let direct_cli = Cli::new(
+                "gemini",
+                r#"receive
+respond 'click \"Delete Account\"\ndone \"deleted\"'"#,
+            )?;
+            let direct_browser = Arc::new(MockBrowserExecutor::default());
+            let direct_brain = direct_cli
+                .brain()
+                .with_browser_executor(direct_browser.clone())
+                .with_surface_policy(Arc::new(DenyOwnUrl));
+            let direct_status = run(
+                &direct_brain,
+                TaskRunRequest {
+                    step_profile: Some(StepProfile::Browser),
+                    ..direct_cli.request("Delete Account on browser")
+                },
+            )
+            .await?;
+            assert_eq!(direct_status.state, RunState::Done);
+            assert_eq!(direct_browser.calls().len(), 1);
 
             let own_cli = Cli::new(
                 "gemini",
@@ -4705,6 +4730,78 @@ respond 'done \"all turns completed\"'"#,
                     ..
                 })
             )));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn zero_double_confirm_allows_explicit_and_annotated_target_while_confirming_out_of_scope_risk()
+        -> Result<()> {
+            let deploy_backend = || {
+                let mut cfg = sf_os::ScenarioConfig::default();
+                cfg.app_name = "Safari".into();
+                cfg.window_title = "Release".into();
+                Arc::new(sf_os::ScenarioBackend::new(
+                    cfg,
+                    vec![UiNode {
+                        ref_id: "@e1".into(),
+                        role: UiRole::Button,
+                        name: "배포 시작".into(),
+                        value: None,
+                        bounds: Rect::new(100, 100, 120, 40),
+                        enabled: true,
+                        focused: false,
+                        secure: false,
+                        actions: vec!["AXPress".into()],
+                        children_count: 0,
+                        parent: None,
+                        depth: 0,
+                    }],
+                ))
+            };
+
+            let direct_backend = deploy_backend();
+            let direct_cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'click @e1'
+receive
+respond 'done \"deployed\"'"#,
+            )?;
+            let direct_brain = StarfallBrain::with_registry(
+                direct_backend.clone(),
+                BrainConfig::default(),
+                direct_cli.registry.clone(),
+            );
+            let mut direct_req = direct_cli.request("배포 시작 눌러 줘");
+            direct_req.mode = InputMode::Background;
+            direct_req.annotated_regions = vec![Rect::new(90, 90, 140, 60)];
+            let direct_status = run(&direct_brain, direct_req).await?;
+            assert_eq!(direct_status.state, RunState::Done, "{direct_status:?}");
+            assert_eq!(direct_backend.executed_actions().len(), 1);
+
+            let drift_backend = deploy_backend();
+            let drift_cli = Cli::new(
+                "claude-code",
+                r#"receive
+respond 'click @e1'
+receive
+respond 'done \"deployed\"'"#,
+            )?;
+            let drift_brain = StarfallBrain::with_registry(
+                drift_backend.clone(),
+                BrainConfig::default(),
+                drift_cli.registry.clone(),
+            );
+            let mut drift_req = drift_cli.request("배포 상태만 확인해 줘");
+            drift_req.mode = InputMode::Background;
+            drift_req.annotated_regions = vec![Rect::new(90, 90, 140, 60)];
+            let drift_status = run(&drift_brain, drift_req).await?;
+            assert_eq!(drift_status.state, RunState::Stopped, "{drift_status:?}");
+            assert_eq!(
+                drift_status.stop_reason,
+                Some(StopReason::ConfirmationDeclined)
+            );
+            assert!(drift_backend.executed_actions().is_empty());
             Ok(())
         }
     }

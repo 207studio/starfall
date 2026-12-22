@@ -38,7 +38,7 @@ use sf_protocol::{
     StepProfile, StopReason, TaskRunRequest, TaskRunStatus, UiDelta, UiNode, UiTreeSnapshot,
     WindowSummary, new_id,
 };
-use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate};
+use sf_safety::{HeldGuard, HeldState, KillReason, KillSwitch, SafetyGate, UserIntent};
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -2370,6 +2370,7 @@ impl StarfallBrain {
             resume_run_id: Some(cp.run_id),
             computer_id: None,
             step_profile: None,
+            ..Default::default()
         };
         self.run_task(req, broker).await
     }
@@ -2394,6 +2395,7 @@ impl StarfallBrain {
             resume_run_id: None,
             computer_id: None,
             step_profile: None,
+            ..Default::default()
         };
         let run = self.prepare(request, Some(command), Principal::local("local"))?;
         Ok(self.run(run, broker).await)
@@ -2685,7 +2687,18 @@ impl StarfallBrain {
                         }
                     }
                     let seq = u64::from(run.status.commands_executed) + 1;
-                    let pre_verdict = self.gate.assess(step, cached_tree.as_ref());
+                    let cached_intent = UserIntent {
+                        instruction: Some(run.request.task.as_str()),
+                        annotated_targets: &run.request.annotated_targets,
+                        annotated_regions: &run.request.annotated_regions,
+                        secure_target_ref: None,
+                        ambiguous_target: false,
+                    };
+                    let pre_verdict = self.gate.assess_with_intent(
+                        step,
+                        cached_tree.as_ref(),
+                        &cached_intent,
+                    );
                     if pre_verdict.action != SafetyAction::Allow {
                         replay_ok = false;
                         break;
@@ -2702,7 +2715,12 @@ impl StarfallBrain {
                             break;
                         };
                         let mapped = bind_target(step, &node.ref_id);
-                        if self.gate.assess(&mapped, Some(tree_ref)).action != SafetyAction::Allow {
+                        if self
+                            .gate
+                            .assess_with_intent(&mapped, Some(tree_ref), &cached_intent)
+                            .action
+                            != SafetyAction::Allow
+                        {
                             replay_ok = false;
                             break;
                         }
@@ -3283,7 +3301,15 @@ impl StarfallBrain {
                         }
 
                         let seq = u64::from(run.status.commands_executed) + 1;
-                        let mut verdict = self.gate.assess(&cmd, Some(&tree));
+                        let user_intent = UserIntent {
+                            instruction: Some(req.task.as_str()),
+                            annotated_targets: &req.annotated_targets,
+                            annotated_regions: &req.annotated_regions,
+                            secure_target_ref: None,
+                            ambiguous_target: false,
+                        };
+                        let mut verdict =
+                            self.gate.assess_with_intent(&cmd, Some(&tree), &user_intent);
                         if verdict.action != SafetyAction::Deny {
                             self.emit_for(
                                 Some(run.owner.clone()),
@@ -3388,8 +3414,11 @@ impl StarfallBrain {
                                             button: MouseButton::Left,
                                             count: 1,
                                         };
-                                        let click_verdict =
-                                            self.gate.assess(&focus_click, Some(&tree));
+                                        let click_verdict = self.gate.assess_with_intent(
+                                            &focus_click,
+                                            Some(&tree),
+                                            &user_intent,
+                                        );
                                         if click_verdict.action == SafetyAction::Deny {
                                             self.emit_for(
                                                 Some(run.owner.clone()),
@@ -3414,8 +3443,11 @@ impl StarfallBrain {
                                             );
                                         }
                                     }
-                                    let resolved_verdict =
-                                        self.gate.assess(&resolved_cmd, Some(&tree));
+                                    let resolved_verdict = self.gate.assess_with_intent(
+                                        &resolved_cmd,
+                                        Some(&tree),
+                                        &user_intent,
+                                    );
                                     if resolved_verdict.action == SafetyAction::Deny {
                                         self.emit_for(
                                             Some(run.owner.clone()),
@@ -3454,8 +3486,11 @@ impl StarfallBrain {
                             match resolve_ax_target(target_label, &tree, takes_text_target(&cmd)) {
                                 TargetResolution::Matched { node, .. } => {
                                     resolved_cmd = bind_target(&cmd, &node.ref_id);
-                                    let resolved_verdict =
-                                        self.gate.assess(&resolved_cmd, Some(&tree));
+                                    let resolved_verdict = self.gate.assess_with_intent(
+                                        &resolved_cmd,
+                                        Some(&tree),
+                                        &user_intent,
+                                    );
                                     if resolved_verdict.action == SafetyAction::Deny {
                                         self.emit_for(
                                             Some(run.owner.clone()),
@@ -4354,7 +4389,14 @@ impl StarfallBrain {
                     bail!("surface_denied:{code}: {reason}");
                 }
                 let probe = step.safety_command();
-                let verdict = self.gate.assess(&probe, None);
+                let user_intent = UserIntent {
+                    instruction: Some(task.as_str()),
+                    annotated_targets: &run.request.annotated_targets,
+                    annotated_regions: &run.request.annotated_regions,
+                    secure_target_ref: None,
+                    ambiguous_target: false,
+                };
+                let verdict = self.gate.assess_with_intent(&probe, None, &user_intent);
                 self.emit_for(
                     Some(run.owner.clone()),
                     SessionEvent::SafetyChecked {

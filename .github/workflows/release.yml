@@ -12,21 +12,21 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            runs_on: [self-hosted, macOS, mac-mini]
             ext: ""
             archive: tar.gz
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            runs_on: ubuntu-latest
             ext: ""
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
-            os: windows-latest
+            runs_on: [self-hosted, Windows, workstation]
             ext: ".exe"
             archive: zip
     steps:

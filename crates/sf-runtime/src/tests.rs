@@ -4974,4 +4974,5 @@ respond 'done \"deployed\"'"#,
 
 #[cfg(unix)]
 mod guards;
+#[cfg(unix)]
 mod operator;

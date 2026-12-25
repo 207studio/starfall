@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::Result;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sf_engine::EngineRegistry;
 use sf_os::{ExecOutcome, MockOsBackend, OsBackend, RawFrame, WindowInfo};
 use sf_protocol::*;

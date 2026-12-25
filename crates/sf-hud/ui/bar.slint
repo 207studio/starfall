@@ -91,9 +91,6 @@ export component ConversationBar inherits Rectangle {
     callback stop();
     callback resume();
     callback drag-started();
-    public function focus-composer() {
-        input.focus();
-    }
 
     property <bool> blank: "                                                                ".starts-with(root.composer-text)
         || "　　　　　　　　　　　　　　　　".starts-with(root.composer-text);
@@ -106,7 +103,6 @@ export component ConversationBar inherits Rectangle {
     property <string> phase-name: root.phase-label == "Observing" ? "관찰 중"
         : root.phase-label == "Thinking" ? "생각 중"
         : root.phase-label == "Acting" ? "실행 중"
-        : root.phase-label == "SkillReplay" ? "재현 중"
         : root.phase-label == "Confirming" ? "확인 대기"
         : root.phase-label == "NeedsHuman" ? "직접 입력 필요"
         : root.phase-label == "Stopping" ? "중지 중"

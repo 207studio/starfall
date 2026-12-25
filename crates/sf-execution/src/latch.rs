@@ -29,31 +29,6 @@ pub trait LatchStore: Send + Sync {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoopLatchStore;
-
-impl LatchStore for NoopLatchStore {
-    fn admit(&self, _actor_id: &str, _human_message_at_ms: Option<i64>) -> Result<LatchAdmit> {
-        Ok(LatchAdmit::Allow)
-    }
-
-    fn pause(&self, _actor_id: &str, _latch_id: &str, _now_ms: i64) -> Result<bool> {
-        Ok(false)
-    }
-
-    fn end(&self, _actor_id: &str, _now_ms: i64) -> Result<bool> {
-        Ok(false)
-    }
-
-    fn end_all(&self, _now_ms: i64) -> Result<usize> {
-        Ok(0)
-    }
-
-    fn clear(&self, _actor_id: &str) -> Result<bool> {
-        Ok(false)
-    }
-}
-
 #[derive(Default)]
 pub struct MemoryLatchStore {
     rows: Mutex<HashMap<String, LatchRecord>>,

@@ -34,13 +34,12 @@ cargo build --release -p sf-cli -p sf-overlay -p sf-hud
 | `som_overlay/frame` (`2560×1600`) | **8,544.58 µs** (`8.54 ms`) | 7.17 ms | 12.34 ms | Retina 2×2 box downscale → `1280×800` + SoM badges + JPEG encode |
 | `skill_cache_lookup` | **0.44 µs** | 0.40 µs | 0.78 µs | Exact normalized task lookup in bounded LRU `SkillCache` |
 
-### Perception Token & Memory Footprint
+### Perception Token & Binary Footprint
 
 | Metric | Measured Value | Comparison |
 | :--- | :--- | :--- |
 | Estimated per-turn tokens | **`340` tokens** | vs `14,000` full-screen baseline (**41.2× fewer**), vs `12,000` 1fps video (**35.3× fewer**) |
 | Incremental dirty JPEG | **`1,329 B` (`9` tokens)** | vs `69,154 B` (`1,400` tokens) full frame (**52.0× smaller**) |
-| Ring buffer memory cap | **`8,355,840 / 8,388,608 B`** (`500` frames) | Strictly bounded at `8 MiB` |
 | Binary sizes (release, stripped) | **`5.2 MB`** (`starfall`) · **`487 KB`** (`starfall-overlay`) · **`12 MB`** (`starfall-hud`) | Standalone native binaries |
 
 ---

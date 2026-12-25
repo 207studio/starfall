@@ -30,7 +30,6 @@ pub enum HudRunPhase {
     Observing,
     Thinking,
     Acting,
-    SkillReplay,
     Confirming,
     NeedsHuman,
     Stopping,
@@ -46,7 +45,6 @@ impl HudRunPhase {
             Self::Observing
                 | Self::Thinking
                 | Self::Acting
-                | Self::SkillReplay
                 | Self::Confirming
                 | Self::NeedsHuman
                 | Self::Stopping
@@ -59,7 +57,6 @@ impl HudRunPhase {
             Self::Observing => "Observing",
             Self::Thinking => "Thinking",
             Self::Acting => "Acting",
-            Self::SkillReplay => "SkillReplay",
             Self::Confirming => "Confirming",
             Self::NeedsHuman => "NeedsHuman",
             Self::Stopping => "Stopping",
@@ -75,7 +72,6 @@ impl HudRunPhase {
             Self::Observing
             | Self::Thinking
             | Self::Acting
-            | Self::SkillReplay
             | Self::NeedsHuman
             | Self::Stopping
             | Self::Paused => 1,
@@ -124,12 +120,11 @@ pub enum HudChatRole {
     Assistant,
     Step,
     Steer,
-    System,
 }
 
 impl HudChatRole {
     pub const fn is_agent(self) -> bool {
-        matches!(self, Self::Assistant | Self::Step | Self::System)
+        matches!(self, Self::Assistant | Self::Step)
     }
 }
 
@@ -431,10 +426,6 @@ pub enum HudAction {
         id: String,
         allow: bool,
     },
-    AddMemo {
-        text: String,
-        kind: HudMemoKind,
-    },
     ToggleBubbles,
     TogglePinBubble {
         id: String,
@@ -479,7 +470,6 @@ pub struct HudFrame {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub display: Rect,
-    pub pointer_x_norm: f32,
 }
 
 impl HudFrame {
@@ -489,7 +479,6 @@ impl HudFrame {
             height: 0,
             rgba: Vec::new(),
             display,
-            pointer_x_norm: 0.25,
         }
     }
 }
@@ -507,7 +496,6 @@ pub enum HudUpdate {
     SetMemos(Vec<HudMemoItem>),
     MergeMemos(Vec<HudMemoItem>),
     EnterAnnotate(HudFrame),
-    ExitAnnotate,
     SetConnection(HudConnection),
     SyncRun(Box<HudRunSnapshot>),
     StopConfirmed,
@@ -642,7 +630,7 @@ impl HudState {
             confirmation: None,
             handoff: config.handoff.clone(),
             onboarding: config.onboarding.clone(),
-            annotation: AnnotationSession::new(0.25),
+            annotation: AnnotationSession::new(),
             display_bounds: config.display_bounds,
             displays: config.displays.clone(),
             bar_anchor: None,
@@ -699,11 +687,10 @@ impl HudState {
     }
 
     fn fail_stop(&mut self, message: String) {
-        if self.phase != HudRunPhase::Stopping {
-            return;
+        if self.phase == HudRunPhase::Stopping {
+            self.phase = self.phase_before_stop.take().unwrap_or(HudRunPhase::Acting);
+            self.status_detail = message.clone();
         }
-        self.phase = self.phase_before_stop.take().unwrap_or(HudRunPhase::Acting);
-        self.status_detail = message.clone();
         self.notify(message);
     }
 
@@ -947,12 +934,6 @@ impl HudState {
                 });
                 self.record_confirmation(*allow);
             }
-            HudAction::AddMemo { text, kind } => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    self.memos.insert(0, HudMemoItem::new(*kind, trimmed));
-                }
-            }
             HudAction::ToggleBubbles => {
                 self.bubbles_open = !self.bubbles_open;
                 self.bubbles_unread = false;
@@ -962,7 +943,7 @@ impl HudState {
             HudAction::DismissAllBubbles => self.dismiss_all_bubbles(),
             HudAction::OpenAnnotate => {
                 if self.surface == HudSurfaceMode::Dock {
-                    self.annotation = AnnotationSession::new(self.annotation.pointer_x_norm);
+                    self.annotation = AnnotationSession::new();
                     self.surface = HudSurfaceMode::Capturing;
                 }
             }
@@ -979,7 +960,7 @@ impl HudState {
                 }
                 self.memos
                     .insert(0, HudMemoItem::new(HudMemoKind::Annotation, prompt));
-                self.annotation = AnnotationSession::new(self.annotation.pointer_x_norm);
+                self.annotation = AnnotationSession::new();
                 self.surface = HudSurfaceMode::Dock;
             }
             HudAction::ComposerGaze { .. }
@@ -1055,13 +1036,10 @@ impl HudState {
                     self.display_bounds = frame.display;
                     self.annotation = match self.annotation_draft.take_if(|draft| !draft.sending) {
                         Some(draft) => draft.session,
-                        None => AnnotationSession::new(frame.pointer_x_norm),
+                        None => AnnotationSession::new(),
                     };
                     self.surface = HudSurfaceMode::Annotate;
                 }
-            }
-            HudUpdate::ExitAnnotate => {
-                self.surface = HudSurfaceMode::Dock;
             }
             HudUpdate::SetConnection(connection) => self.connection = Some(connection),
             HudUpdate::SyncRun(snapshot) => self.sync_run(*snapshot),
@@ -1594,7 +1572,10 @@ mod tests {
         )));
         assert_eq!(state.surface, HudSurfaceMode::Annotate);
 
-        state.apply_update(HudUpdate::ExitAnnotate);
+        state.apply_local_action(&HudAction::SendAnnotation {
+            marks: Vec::new(),
+            note: "설명".into(),
+        });
         assert_eq!(state.surface, HudSurfaceMode::Dock);
     }
 

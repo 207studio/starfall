@@ -1,5 +1,6 @@
 use crate::pipeline::MIN_AX_COVERAGE;
-use sf_protocol::{PerceptionPacket, Point, Rect};
+use crate::transform::DisplayTransform;
+use sf_protocol::{DisplayInfo, PerceptionPacket, Point, Rect};
 
 pub const DEFAULT_VISION_AX_THRESHOLD: f32 = MIN_AX_COVERAGE;
 
@@ -15,6 +16,7 @@ pub struct GroundedTarget {
 pub struct VisionGroundingRequest {
     pub query: String,
     pub crop_bounds: Rect,
+    pub encoded_size: [u32; 2],
     pub tile_jpeg_b64: String,
     pub prompt: String,
 }
@@ -33,16 +35,17 @@ pub fn build_grounding_request(
         return None;
     }
     let crop_bounds = packet.tile_bounds?;
+    let encoded_size = packet.tile_encoded_size?;
     let tile = packet.tile_jpeg_b64.clone()?;
+    let [width, height] = encoded_size;
     let prompt = format!(
-        "Locate \"{}\" in this {}x{} crop. Reply ONLY with a JSON array of {{\"element\":\"...\",\"bbox\":[x,y,w,h],\"confidence\":0.0-1.0}}; bbox in crop pixels; [] if absent.",
-        query.replace('"', "'"),
-        crop_bounds.w,
-        crop_bounds.h
+        "Locate \"{}\" in this {width}x{height} image. Reply ONLY with a JSON array of {{\"element\":\"...\",\"bbox\":[x,y,w,h],\"confidence\":0.0-1.0}}; bbox in pixels of this {width}x{height} image; [] if absent.",
+        query.replace('"', "'")
     );
     Some(VisionGroundingRequest {
         query: query.to_string(),
         crop_bounds,
+        encoded_size,
         tile_jpeg_b64: tile,
         prompt,
     })
@@ -59,11 +62,6 @@ fn extract_array(raw: &str) -> Option<&str> {
     let start = raw.find('[')?;
     let end = raw.rfind(']')?;
     (end > start).then(|| &raw[start..=end])
-}
-
-fn to_i32(v: f64) -> i32 {
-    v.round()
-        .clamp(i32::MIN as f64 / 2.0, i32::MAX as f64 / 2.0) as i32
 }
 
 fn parse_raw_targets(raw: &str, min_confidence: f32) -> Vec<(String, [f64; 4], f32)> {
@@ -91,68 +89,23 @@ fn parse_raw_targets(raw: &str, min_confidence: f32) -> Vec<(String, [f64; 4], f
         .collect()
 }
 
-pub fn parse_grounded_targets(
-    raw: &str,
-    crop_bounds: Rect,
-    min_confidence: f32,
-) -> Vec<GroundedTarget> {
-    let mut out: Vec<GroundedTarget> = parse_raw_targets(raw, min_confidence)
-        .into_iter()
-        .filter_map(|(element, [x, y, w, h], confidence)| {
-            let x0 = x.max(0.0).min(crop_bounds.w as f64);
-            let y0 = y.max(0.0).min(crop_bounds.h as f64);
-            let x1 = (x + w.max(0.0)).max(0.0).min(crop_bounds.w as f64);
-            let y1 = (y + h.max(0.0)).max(0.0).min(crop_bounds.h as f64);
-            let bw = to_i32((x1 - x0).max(0.0)) as u32;
-            let bh = to_i32((y1 - y0).max(0.0)) as u32;
-            if bw == 0 || bh == 0 {
-                return None;
-            }
-            let bounds = Rect::new(
-                crop_bounds.x.saturating_add(to_i32(x0)),
-                crop_bounds.y.saturating_add(to_i32(y0)),
-                bw,
-                bh,
-            );
-            Some(GroundedTarget {
-                element,
-                point: bounds.center(),
-                bounds,
-                confidence,
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-    out
-}
-
 pub fn parse_grounded_targets_scaled(
     raw: &str,
-    crop_bounds_px: Rect,
-    encoded_size: [u32; 2],
-    display: &sf_protocol::DisplayInfo,
+    request: &VisionGroundingRequest,
+    display: &DisplayInfo,
     frame_size: [u32; 2],
     min_confidence: f32,
 ) -> Vec<GroundedTarget> {
-    let [enc_w, enc_h] = encoded_size;
-    let [frame_w, frame_h] = frame_size;
-    if crop_bounds_px.w == 0
-        || crop_bounds_px.h == 0
-        || enc_w == 0
-        || enc_h == 0
-        || frame_w == 0
-        || frame_h == 0
-        || !display.width_pt.is_finite()
-        || !display.height_pt.is_finite()
-        || display.width_pt <= 0.0
-        || display.height_pt <= 0.0
-    {
+    let crop = request.crop_bounds;
+    let [enc_w, enc_h] = request.encoded_size;
+    let Some(transform) = DisplayTransform::new(display, frame_size) else {
+        return Vec::new();
+    };
+    if crop.area() == 0 || enc_w == 0 || enc_h == 0 {
         return Vec::new();
     }
-    let jpeg_to_crop_x = crop_bounds_px.w as f64 / enc_w as f64;
-    let jpeg_to_crop_y = crop_bounds_px.h as f64 / enc_h as f64;
-    let px_to_pt_x = display.width_pt as f64 / frame_w as f64;
-    let px_to_pt_y = display.height_pt as f64 / frame_h as f64;
+    let jpeg_to_crop_x = crop.w as f64 / enc_w as f64;
+    let jpeg_to_crop_y = crop.h as f64 / enc_h as f64;
     let mut out: Vec<GroundedTarget> = parse_raw_targets(raw, min_confidence)
         .into_iter()
         .filter_map(|(element, [x, y, w, h], confidence)| {
@@ -163,20 +116,15 @@ pub fn parse_grounded_targets_scaled(
             if jx1 <= jx0 || jy1 <= jy0 {
                 return None;
             }
-            let frame_x0 = crop_bounds_px.x as f64 + jx0 * jpeg_to_crop_x;
-            let frame_y0 = crop_bounds_px.y as f64 + jy0 * jpeg_to_crop_y;
-            let frame_x1 = crop_bounds_px.x as f64 + jx1 * jpeg_to_crop_x;
-            let frame_y1 = crop_bounds_px.y as f64 + jy1 * jpeg_to_crop_y;
-            let pt_x0 = display.origin_x as f64 + frame_x0 * px_to_pt_x;
-            let pt_y0 = display.origin_y as f64 + frame_y0 * px_to_pt_y;
-            let pt_x1 = display.origin_x as f64 + frame_x1 * px_to_pt_x;
-            let pt_y1 = display.origin_y as f64 + frame_y1 * px_to_pt_y;
-            let bw = to_i32((pt_x1 - pt_x0).max(0.0)) as u32;
-            let bh = to_i32((pt_y1 - pt_y0).max(0.0)) as u32;
-            if bw == 0 || bh == 0 {
+            let bounds = transform.display_rect([
+                crop.x as f64 + jx0 * jpeg_to_crop_x,
+                crop.y as f64 + jy0 * jpeg_to_crop_y,
+                crop.x as f64 + jx1 * jpeg_to_crop_x,
+                crop.y as f64 + jy1 * jpeg_to_crop_y,
+            ]);
+            if bounds.area() == 0 {
                 return None;
             }
-            let bounds = Rect::new(to_i32(pt_x0), to_i32(pt_y0), bw, bh);
             Some(GroundedTarget {
                 element,
                 point: bounds.center(),
@@ -224,11 +172,28 @@ mod tests {
             dirty_rects: vec![],
             tile_jpeg_b64: tile.then(|| "QUJD".to_string()),
             tile_bounds: tile.then(|| Rect::new(100, 200, 400, 300)),
-            tile_encoded_size: None,
+            tile_encoded_size: tile.then_some([400, 300]),
             ax_coverage: coverage,
             estimated_tokens: 0,
             baseline_video_tokens: 0,
         }
+    }
+
+    fn request(crop_bounds: Rect, encoded_size: [u32; 2]) -> VisionGroundingRequest {
+        let mut p = packet(0.1, true);
+        p.tile_bounds = Some(crop_bounds);
+        p.tile_encoded_size = Some(encoded_size);
+        build_grounding_request(&p, "Play", DEFAULT_VISION_AX_THRESHOLD).unwrap()
+    }
+
+    fn parse_unscaled(raw: &str, crop: Rect, min_confidence: f32) -> Vec<GroundedTarget> {
+        parse_grounded_targets_scaled(
+            raw,
+            &request(crop, [crop.w, crop.h]),
+            &DisplayInfo::default(),
+            [1280, 800],
+            min_confidence,
+        )
     }
 
     #[test]
@@ -252,12 +217,43 @@ mod tests {
         assert!(build_grounding_request(&p, "  ", 0.35).is_none());
         assert!(!needs_vision_grounding(&packet(0.1, false), 0.35));
         assert!(build_grounding_request(&packet(0.1, false), "Play", 0.35).is_none());
+        let unsized_tile = PerceptionPacket {
+            tile_encoded_size: None,
+            ..p
+        };
+        assert!(build_grounding_request(&unsized_tile, "Play", 0.35).is_none());
+    }
+
+    #[test]
+    fn downscaled_crop_prompts_in_encoded_pixels_and_round_trips_to_display_points() {
+        let display = DisplayInfo {
+            id: 2,
+            width_px: 2880,
+            height_px: 1800,
+            width_pt: 1440.0,
+            height_pt: 900.0,
+            scale_factor: 2.0,
+            origin_x: -1440,
+            origin_y: 100,
+        };
+        let req = request(Rect::new(0, 0, 2880, 1800), [1280, 800]);
+        assert!(req.prompt.contains("1280x800"));
+        assert!(!req.prompt.contains("2880") && !req.prompt.contains("1800"));
+        let targets = parse_grounded_targets_scaled(
+            "[{\"element\":\"Play\",\"bbox\":[640,400,128,80],\"confidence\":0.9}]",
+            &req,
+            &display,
+            [2880, 1800],
+            0.5,
+        );
+        assert_eq!(targets[0].bounds, Rect::new(-720, 550, 144, 90));
+        assert_eq!(targets[0].point, Point { x: -648, y: 595 });
     }
 
     #[test]
     fn parse_translates_filters_and_sorts() {
         let raw = "Here:\n```json\n[{\"element\":\"Low\",\"bbox\":[0,0,10,10],\"confidence\":0.2},{\"element\":\"Play\",\"bbox\":[10,20,40,20],\"confidence\":0.7},{\"element\":\"Exit\",\"bbox\":[50,60,20,20],\"confidence\":0.94},{\"element\":\"Bad\",\"bbox\":[0,0,5,5],\"confidence\":1.5}]\n```";
-        let t = parse_grounded_targets(raw, Rect::new(100, 200, 400, 300), 0.5);
+        let t = parse_unscaled(raw, Rect::new(100, 200, 400, 300), 0.5);
         assert_eq!(t.len(), 2);
         assert_eq!(t[0].element, "Exit");
         assert_eq!(t[0].bounds, Rect::new(150, 260, 20, 20));
@@ -269,7 +265,7 @@ mod tests {
     #[test]
     fn parse_clamps_and_survives_garbage() {
         let crop = Rect::new(0, 0, 100, 100);
-        let t = parse_grounded_targets(
+        let t = parse_unscaled(
             "[{\"element\":\"A\",\"bbox\":[90,90,50,50],\"confidence\":0.9}]",
             crop,
             0.5,
@@ -284,13 +280,13 @@ mod tests {
             "[1,2]",
             "{\"a\":[}",
         ] {
-            assert!(parse_grounded_targets(bad, crop, 0.0).is_empty());
+            assert!(parse_unscaled(bad, crop, 0.0).is_empty());
         }
     }
 
     #[test]
     fn render_is_compact() {
-        let t = parse_grounded_targets(
+        let t = parse_unscaled(
             "[{\"element\":\"Exit\",\"bbox\":[50,60,20,20],\"confidence\":0.94},{\"element\":\"Play\",\"bbox\":[1,2,3,4],\"confidence\":0.5}]",
             Rect::new(100, 200, 400, 300),
             0.0,
@@ -317,8 +313,7 @@ mod tests {
         let raw = "[{\"element\":\"Play\",\"bbox\":[100,50,80,40],\"confidence\":0.92},{\"element\":\"Low\",\"bbox\":[10,10,20,20],\"confidence\":0.2}]";
         let targets = parse_grounded_targets_scaled(
             raw,
-            Rect::new(200, 400, 1600, 1000),
-            [800, 500],
+            &request(Rect::new(200, 400, 1600, 1000), [800, 500]),
             &display,
             [2880, 1800],
             0.5,
@@ -330,8 +325,7 @@ mod tests {
 
         let zoomed = parse_grounded_targets_scaled(
             "[{\"element\":\"Icon\",\"bbox\":[40,80,80,40],\"confidence\":0.88}]",
-            Rect::new(400, 200, 100, 100),
-            [400, 400],
+            &request(Rect::new(400, 200, 100, 100), [400, 400]),
             &display,
             [2880, 1800],
             0.5,
@@ -342,21 +336,22 @@ mod tests {
 
     #[test]
     fn scaled_grounding_guards_zero_and_degenerate_inputs() {
-        let disp = sf_protocol::DisplayInfo::default();
+        let disp = DisplayInfo::default();
         let raw = "[{\"element\":\"OK\",\"bbox\":[10,10,20,20],\"confidence\":0.9}]";
-        let crop = Rect::new(0, 0, 200, 200);
-        assert!(parse_grounded_targets_scaled(raw, Rect::new(0, 0, 0, 200), [100, 100], &disp, [1280, 800], 0.5).is_empty());
-        assert!(parse_grounded_targets_scaled(raw, crop, [0, 100], &disp, [1280, 800], 0.5).is_empty());
-        assert!(parse_grounded_targets_scaled(raw, crop, [100, 100], &disp, [0, 800], 0.5).is_empty());
-        let bad_disp = sf_protocol::DisplayInfo {
-            width_pt: 0.0,
-            ..disp.clone()
+        let good = request(Rect::new(0, 0, 200, 200), [100, 100]);
+        let parse = |req: &VisionGroundingRequest, display: &DisplayInfo, frame: [u32; 2]| {
+            parse_grounded_targets_scaled(raw, req, display, frame, 0.5)
         };
-        assert!(parse_grounded_targets_scaled(raw, crop, [100, 100], &bad_disp, [1280, 800], 0.5).is_empty());
-        let nan_disp = sf_protocol::DisplayInfo {
-            height_pt: f32::NAN,
+        assert_eq!(parse(&good, &disp, [1280, 800]).len(), 1);
+        let flat_crop = request(Rect::new(0, 0, 0, 200), [100, 100]);
+        assert!(parse(&flat_crop, &disp, [1280, 800]).is_empty());
+        let flat_tile = request(Rect::new(0, 0, 200, 200), [0, 100]);
+        assert!(parse(&flat_tile, &disp, [1280, 800]).is_empty());
+        assert!(parse(&good, &disp, [0, 800]).is_empty());
+        let bad_disp = DisplayInfo {
+            width_pt: 0.0,
             ..disp
         };
-        assert!(parse_grounded_targets_scaled(raw, crop, [100, 100], &nan_disp, [1280, 800], 0.5).is_empty());
+        assert!(parse(&good, &bad_disp, [1280, 800]).is_empty());
     }
 }

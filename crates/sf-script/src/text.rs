@@ -1,4 +1,3 @@
-
 use crate::{Tree, is_leaf};
 
 pub(crate) fn jlen(s: &str) -> usize {
@@ -26,6 +25,40 @@ pub(crate) fn cut(s: &str, n: usize) -> String {
     format!("{}…", out.trim_end())
 }
 
+pub(crate) const QUOTED: &str = r#""((?:[^"\\]|\\.)*)""#;
+
+#[cfg(feature = "execution")]
+pub(crate) fn quote(s: &str) -> String {
+    format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    )
+}
+
+pub(crate) fn unquote(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body.chars().peekable();
+    while let Some(c) = rest.next() {
+        let escaped = match (c, rest.peek()) {
+            ('\\', Some('n')) => Some('\n'),
+            ('\\', Some('r')) => Some('\r'),
+            ('\\', Some(&literal @ ('"' | '\\'))) => Some(literal),
+            _ => None,
+        };
+        match escaped {
+            Some(plain) => {
+                rest.next();
+                out.push(plain);
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "'"))
 }
@@ -41,7 +74,11 @@ pub(crate) fn tail<H>(t: &Tree<H>, i: usize, long: usize) -> String {
     let mut out = String::new();
     if let Some(v) = t.value(i).filter(|v| !v.is_empty() && *v != t.name(i)) {
         out.push(' ');
-        out.push_str(&if t.role(i) == "popup" { cut(v, long) } else { q(&cut(v, long)) });
+        out.push_str(&if t.role(i) == "popup" {
+            cut(v, long)
+        } else {
+            q(&cut(v, long))
+        });
     }
     let st = t.state(i);
     if let Some(on) = st.checked {
@@ -64,7 +101,12 @@ pub(crate) fn line<H>(t: &Tree<H>, i: usize) -> String {
 }
 
 pub(crate) fn line_long<H>(t: &Tree<H>, i: usize, long: usize) -> String {
-    format!("{}{}{}", t.role(i), shown_name(t, i, long), tail(t, i, long))
+    format!(
+        "{}{}{}",
+        t.role(i),
+        shown_name(t, i, long),
+        tail(t, i, long)
+    )
 }
 
 pub(crate) fn shown_name<H>(t: &Tree<H>, i: usize, long: usize) -> String {
@@ -80,8 +122,14 @@ pub(crate) fn row_line<H>(t: &Tree<H>, i: usize) -> String {
     let mut parts = Vec::new();
     for k in t.walk(i).skip(1) {
         match t.role(k) {
-            "check" | "switch" => parts.push(if t.state(k).checked == Some(true) { "on".to_string() } else { "off".to_string() }),
-            "text" if !t.name(k).is_empty() && norm(t.name(k)) != norm(t.name(i)) => parts.push(cut(t.name(k), 20)),
+            "check" | "switch" => parts.push(if t.state(k).checked == Some(true) {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            }),
+            "text" if !t.name(k).is_empty() && norm(t.name(k)) != norm(t.name(i)) => {
+                parts.push(cut(t.name(k), 20))
+            }
             "popup" => {
                 if let Some(v) = t.value(k).filter(|v| !v.is_empty()) {
                     parts.push(cut(v, 20));
@@ -90,8 +138,17 @@ pub(crate) fn row_line<H>(t: &Tree<H>, i: usize) -> String {
             _ => {}
         }
     }
-    let shown = if parts.is_empty() { String::new() } else { format!(" {}", parts.join(" · ")) };
-    format!("row {}{}{}", q(&cut(t.name(i), 40)), shown, if t.state(i).selected { " selected" } else { "" })
+    let shown = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" · "))
+    };
+    format!(
+        "row {}{}{}",
+        q(&cut(t.name(i), 40)),
+        shown,
+        if t.state(i).selected { " selected" } else { "" }
+    )
 }
 
 pub(crate) fn count<H>(t: &Tree<H>, i: usize) -> usize {
@@ -111,7 +168,11 @@ pub(crate) fn in_row<H>(t: &Tree<H>, k: usize, top: usize) -> bool {
 }
 
 pub(crate) fn path<H>(t: &Tree<H>, i: usize) -> String {
-    let mut names: Vec<String> = t.ancestors(i).filter(|&a| !t.name(a).is_empty() && t.role(a) != "window").map(|a| format!("{} {}", t.role(a), q(&cut(t.name(a), 24)))).collect();
+    let mut names: Vec<String> = t
+        .ancestors(i)
+        .filter(|&a| !t.name(a).is_empty() && t.role(a) != "window")
+        .map(|a| format!("{} {}", t.role(a), q(&cut(t.name(a), 24))))
+        .collect();
     names.reverse();
     let from = names.len().saturating_sub(2);
     names[from..].join(" › ")
@@ -125,7 +186,11 @@ mod tests {
     fn cut_counts_as_the_reference_does() {
         assert_eq!(cut("abcdef", 6), "abcdef");
         assert_eq!(cut("abcdef", 4), "abc…");
-        assert_eq!(cut("ab   cdef", 5), "ab…", "the end is trimmed before the mark");
+        assert_eq!(
+            cut("ab   cdef", 5),
+            "ab…",
+            "the end is trimmed before the mark"
+        );
         assert_eq!(cut("계산기 결과", 4), "계산기…");
     }
 
@@ -139,9 +204,23 @@ mod tests {
 
     #[test]
     fn an_unnamed_field_shows_its_value_apart_from_a_name() {
-        let field = |name: &str, value: &str| crate::Node::<()> { value: Some(value.into()), ..crate::Node::new("field", name) };
+        let field = |name: &str, value: &str| crate::Node::<()> {
+            value: Some(value.into()),
+            ..crate::Node::new("field", name)
+        };
         let mut sheet = crate::Node::<()>::new("dialog", "");
-        sheet.kids = vec![field("", "/"), field("Save As:", "t3-result"), field("", ""), crate::Node { value: Some("t3".into()), ..crate::Node::new("popup", "") }];
-        assert_eq!(crate::outline(&sheet, 2000, None), "dialog\n field \"\" \"/\"\n field \"Save As:\" \"t3-result\"\n field\n popup t3");
+        sheet.kids = vec![
+            field("", "/"),
+            field("Save As:", "t3-result"),
+            field("", ""),
+            crate::Node {
+                value: Some("t3".into()),
+                ..crate::Node::new("popup", "")
+            },
+        ];
+        assert_eq!(
+            crate::outline(&sheet, 2000, None),
+            "dialog\n field \"\" \"/\"\n field \"Save As:\" \"t3-result\"\n field\n popup t3"
+        );
     }
 }

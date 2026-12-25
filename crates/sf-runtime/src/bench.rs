@@ -4,9 +4,8 @@ use serde::Serialize;
 use sf_engine::{LineCommandParser, TokenLedger};
 use sf_os::{MockOsBackend, OsBackend, default_backend};
 use sf_perception::{
-    BoundedFrameRing, ChangeGate, FREEFALL_TOKENS_PER_TURN, FrameEntry, PerceptionEngine,
-    PixelFormat, TargetResolution, encode_dirty_tile, encode_full_keyframe, encode_som_overlay,
-    resolve_ax_target,
+    ChangeGate, FREEFALL_TOKENS_PER_TURN, PerceptionEngine, PixelFormat, TargetResolution,
+    encode_dirty_tile, encode_full_keyframe, encode_som_overlay, resolve_ax_target,
 };
 use sf_protocol::{ActionCommand, InputMode, MouseButton, Rect, SafetyAction, UiTreeSnapshot};
 use sf_safety::SafetyGate;
@@ -16,7 +15,6 @@ const WIDTH: u32 = 2560;
 const HEIGHT: u32 = 1600;
 const STRIDE: usize = WIDTH as usize * 4;
 const TRIALS: usize = 5;
-const RING_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct Timing {
@@ -55,9 +53,6 @@ pub struct BenchmarkReport {
     pub full_jpeg_bytes: usize,
     pub dirty_estimated_tokens: usize,
     pub full_estimated_tokens: usize,
-    pub ring_frames_pushed: usize,
-    pub ring_peak_payload_bytes: usize,
-    pub ring_capacity_bytes: usize,
     pub parser_safety_ref_per_command: Timing,
     pub resolve_cross_lingual_per_query: Timing,
     pub som_overlay_per_frame: Timing,
@@ -194,30 +189,6 @@ fn jpeg_bytes(encoded: &str) -> usize {
     encoded.len() / 4 * 3 - (encoded.len() - encoded.trim_end_matches('=').len())
 }
 
-fn ring_peak() -> Result<usize> {
-    let mut ring = BoundedFrameRing::default();
-    let mut peak = 0;
-    for seq in 0..500 {
-        let entry = FrameEntry {
-            seq,
-            timestamp_ms: seq as i64 * 125,
-            width: 256,
-            height: 160,
-            bytes: vec![seq as u8; 256 * 160 * 4],
-        };
-        ensure!(
-            ring.push(entry) && ring.bytes_used() <= RING_LIMIT,
-            "Ring exceeded budget or rejected frame"
-        );
-        peak = peak.max(ring.bytes_used());
-    }
-    ensure!(
-        ring.latest().is_some_and(|f| f.seq == 499) && ring.len() < 500,
-        "Ring did not roll over"
-    );
-    Ok(peak)
-}
-
 fn resolve_latency(tree: &UiTreeSnapshot) -> Result<f64> {
     let start = Instant::now();
     for _ in 0..500 {
@@ -266,7 +237,7 @@ fn skill_cache_latency() -> Result<f64> {
                 count: 1,
             },
         ],
-    );
+    )?;
     let start = Instant::now();
     for _ in 0..1000 {
         ensure!(
@@ -354,9 +325,6 @@ pub fn run_benchmarks() -> Result<BenchmarkReport> {
         dirty_estimated_tokens: (bounds.area() as usize * FREEFALL_TOKENS_PER_TURN)
             .div_ceil(frame.area() as usize),
         full_estimated_tokens: FREEFALL_TOKENS_PER_TURN,
-        ring_frames_pushed: 500,
-        ring_peak_payload_bytes: ring_peak()?,
-        ring_capacity_bytes: RING_LIMIT,
         parser_safety_ref_per_command: Timing::from(commands),
         resolve_cross_lingual_per_query: Timing::from(resolve),
         som_overlay_per_frame: Timing::from(som),

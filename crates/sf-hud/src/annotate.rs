@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sf_protocol::{DisplayInfo, Rect};
+use sf_protocol::Rect;
 use std::fmt::Write as _;
 
 pub const REGION_DRAG_THRESHOLD_PX: f32 = 8.0;
@@ -172,15 +172,6 @@ impl AnnotationMark {
     }
 }
 
-pub fn display_logical_rect(info: &DisplayInfo) -> Rect {
-    Rect::new(
-        info.origin_x,
-        info.origin_y,
-        info.width_pt.round().max(0.0) as u32,
-        info.height_pt.round().max(0.0) as u32,
-    )
-}
-
 pub fn is_region_drag(dx: f32, dy: f32) -> bool {
     dx.hypot(dy) >= REGION_DRAG_THRESHOLD_PX
 }
@@ -202,23 +193,6 @@ impl PanelCorner {
             Self::BottomLeft => 1,
             Self::TopRight => 2,
             Self::TopLeft => 3,
-        }
-    }
-
-    pub const fn from_index(index: i32) -> Self {
-        match index {
-            1 => Self::BottomLeft,
-            2 => Self::TopRight,
-            3 => Self::TopLeft,
-            _ => Self::BottomRight,
-        }
-    }
-
-    pub const fn initial_for_pointer(pointer_x_norm: f32) -> Self {
-        if pointer_x_norm < 0.5 {
-            Self::BottomRight
-        } else {
-            Self::BottomLeft
         }
     }
 
@@ -313,7 +287,9 @@ fn corner_collides(
         .panel_aabb(stage_w, stage_h, panel_w, panel_h)
         .expand(COLLISION_MARGIN_PX);
     marks.iter().any(|mark| {
-        let mark_box = mark.stage_aabb(stage_w, stage_h).expand(COLLISION_MARGIN_PX);
+        let mark_box = mark
+            .stage_aabb(stage_w, stage_h)
+            .expand(COLLISION_MARGIN_PX);
         panel.intersects(mark_box)
     })
 }
@@ -341,8 +317,7 @@ fn least_covering_corner(
     panel_w: f32,
     panel_h: f32,
 ) -> PanelCorner {
-    let area =
-        |corner| covered_mark_area(corner, marks, stage_w, stage_h, panel_w, panel_h);
+    let area = |corner| covered_mark_area(corner, marks, stage_w, stage_h, panel_w, panel_h);
     preferred
         .dodge_order()
         .into_iter()
@@ -357,26 +332,8 @@ fn least_covering_corner(
         .0
 }
 
-pub fn choose_panel_corner(
-    pointer_x_norm: f32,
-    marks: &[AnnotationMark],
-    stage_w: f32,
-    stage_h: f32,
-    panel_w: f32,
-    panel_h: f32,
-) -> PanelCorner {
-    let initial = PanelCorner::initial_for_pointer(pointer_x_norm);
-    for candidate in initial.dodge_order() {
-        if !corner_collides(candidate, marks, stage_w, stage_h, panel_w, panel_h) {
-            return candidate;
-        }
-    }
-    least_covering_corner(initial, marks, stage_w, stage_h, panel_w, panel_h)
-}
-
 pub fn choose_panel_corner_staying(
     current: PanelCorner,
-    pointer_x_norm: f32,
     marks: &[AnnotationMark],
     stage_w: f32,
     stage_h: f32,
@@ -386,8 +343,7 @@ pub fn choose_panel_corner_staying(
     if !corner_collides(current, marks, stage_w, stage_h, panel_w, panel_h) {
         return current;
     }
-    let initial = PanelCorner::initial_for_pointer(pointer_x_norm);
-    for candidate in initial.dodge_order() {
+    for candidate in PanelCorner::default().dodge_order() {
         if candidate != current
             && !corner_collides(candidate, marks, stage_w, stage_h, panel_w, panel_h)
         {
@@ -470,39 +426,20 @@ pub enum CloseOutcome {
     DismissConfirm,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AnnotationSession {
     pub marks: Vec<AnnotationMark>,
     pub undo_stack: Vec<Vec<AnnotationMark>>,
-    pub pointer_x_norm: f32,
     pub corner: PanelCorner,
     pub folded: bool,
     pub confirm_close: bool,
     pub summary_note: String,
-    pub selected_id: Option<u32>,
     stage_size: Option<(f32, f32)>,
 }
 
-impl Default for AnnotationSession {
-    fn default() -> Self {
-        Self::new(0.25)
-    }
-}
-
 impl AnnotationSession {
-    pub fn new(pointer_x_norm: f32) -> Self {
-        let clamped = pointer_x_norm.clamp(0.0, 1.0);
-        Self {
-            marks: Vec::new(),
-            undo_stack: Vec::new(),
-            pointer_x_norm: clamped,
-            corner: PanelCorner::initial_for_pointer(clamped),
-            folded: false,
-            confirm_close: false,
-            summary_note: String::new(),
-            selected_id: None,
-            stage_size: None,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -553,7 +490,6 @@ impl AnnotationSession {
         mark.id = id;
         self.marks.push(mark);
         self.confirm_close = false;
-        self.selected_id = Some(id);
         self.stage_size = Some((stage_w, stage_h));
         self.relocate_corner(stage_w, stage_h, panel_w, panel_h);
         Some(id)
@@ -609,9 +545,6 @@ impl AnnotationSession {
         renumber_marks(&mut self.marks);
         if self.marks.is_empty() {
             self.confirm_close = false;
-            self.selected_id = None;
-        } else {
-            self.selected_id = self.selected_id.map(|sel| sel.min(self.marks.len() as u32));
         }
         self.settle_corner();
         true
@@ -624,27 +557,13 @@ impl AnnotationSession {
         self.marks = prev;
         renumber_marks(&mut self.marks);
         self.confirm_close = false;
-        self.selected_id = self.marks.last().map(|m| m.id);
         self.settle_corner();
-        true
-    }
-
-    pub fn reorder(&mut self, from_idx: usize, to_idx: usize) -> bool {
-        if from_idx >= self.marks.len() || to_idx >= self.marks.len() || from_idx == to_idx {
-            return false;
-        }
-        self.remember_for_undo();
-        let item = self.marks.remove(from_idx);
-        self.marks.insert(to_idx, item);
-        renumber_marks(&mut self.marks);
-        self.selected_id = Some((to_idx + 1) as u32);
         true
     }
 
     pub fn relocate_corner(&mut self, stage_w: f32, stage_h: f32, panel_w: f32, panel_h: f32) {
         self.corner = choose_panel_corner_staying(
             self.corner,
-            self.pointer_x_norm,
             &self.marks,
             stage_w,
             stage_h,
@@ -679,26 +598,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initial_corner_is_opposite_pointer_horizontal_half() {
-        assert_eq!(
-            choose_panel_corner(0.15, &[], 1920.0, 1080.0, 320.0, 240.0),
-            PanelCorner::BottomRight
-        );
-        assert_eq!(
-            choose_panel_corner(0.49, &[], 1920.0, 1080.0, 320.0, 240.0),
-            PanelCorner::BottomRight
-        );
-        assert_eq!(
-            choose_panel_corner(0.50, &[], 1920.0, 1080.0, 320.0, 240.0),
-            PanelCorner::BottomLeft
-        );
-        assert_eq!(
-            choose_panel_corner(0.88, &[], 1920.0, 1080.0, 320.0, 240.0),
-            PanelCorner::BottomLeft
-        );
-    }
-
-    #[test]
     fn auto_dodging_follows_byeolchae_order_and_stays_put_when_all_four_collide() {
         let stage_w = 1920.0;
         let stage_h = 1080.0;
@@ -711,8 +610,8 @@ mod tests {
         let tl_mark = AnnotationMark::point(4, 0.08, 0.10, "tl");
 
         assert_eq!(
-            choose_panel_corner(
-                0.2,
+            choose_panel_corner_staying(
+                PanelCorner::BottomRight,
                 std::slice::from_ref(&br_mark),
                 stage_w,
                 stage_h,
@@ -722,8 +621,8 @@ mod tests {
             PanelCorner::BottomLeft
         );
         assert_eq!(
-            choose_panel_corner(
-                0.2,
+            choose_panel_corner_staying(
+                PanelCorner::BottomRight,
                 &[br_mark.clone(), bl_mark.clone()],
                 stage_w,
                 stage_h,
@@ -733,8 +632,8 @@ mod tests {
             PanelCorner::TopRight
         );
         assert_eq!(
-            choose_panel_corner(
-                0.2,
+            choose_panel_corner_staying(
+                PanelCorner::BottomRight,
                 &[br_mark.clone(), bl_mark.clone(), tr_mark.clone()],
                 stage_w,
                 stage_h,
@@ -744,60 +643,20 @@ mod tests {
             PanelCorner::TopLeft
         );
         assert_eq!(
-            choose_panel_corner(
-                0.2,
-                &[br_mark.clone(), bl_mark.clone(), tr_mark.clone(), tl_mark.clone()],
+            choose_panel_corner_staying(
+                PanelCorner::BottomRight,
+                &[
+                    br_mark.clone(),
+                    bl_mark.clone(),
+                    tr_mark.clone(),
+                    tl_mark.clone()
+                ],
                 stage_w,
                 stage_h,
                 panel_w,
                 panel_h
             ),
             PanelCorner::BottomRight
-        );
-
-        assert_eq!(
-            choose_panel_corner(
-                0.8,
-                std::slice::from_ref(&bl_mark),
-                stage_w,
-                stage_h,
-                panel_w,
-                panel_h
-            ),
-            PanelCorner::BottomRight
-        );
-        assert_eq!(
-            choose_panel_corner(
-                0.8,
-                &[bl_mark.clone(), br_mark.clone()],
-                stage_w,
-                stage_h,
-                panel_w,
-                panel_h
-            ),
-            PanelCorner::TopLeft
-        );
-        assert_eq!(
-            choose_panel_corner(
-                0.8,
-                &[bl_mark.clone(), br_mark.clone(), tl_mark.clone()],
-                stage_w,
-                stage_h,
-                panel_w,
-                panel_h
-            ),
-            PanelCorner::TopRight
-        );
-        assert_eq!(
-            choose_panel_corner(
-                0.8,
-                &[bl_mark, br_mark, tl_mark, tr_mark],
-                stage_w,
-                stage_h,
-                panel_w,
-                panel_h
-            ),
-            PanelCorner::BottomLeft
         );
     }
 
@@ -810,13 +669,27 @@ mod tests {
 
         let colliding = AnnotationMark::point(1, 0.630, 0.80, "just inside margin");
         assert_eq!(
-            choose_panel_corner(0.2, &[colliding], stage_w, stage_h, panel_w, panel_h),
+            choose_panel_corner_staying(
+                PanelCorner::BottomRight,
+                &[colliding],
+                stage_w,
+                stage_h,
+                panel_w,
+                panel_h
+            ),
             PanelCorner::BottomLeft
         );
 
         let clear = AnnotationMark::point(1, 0.620, 0.80, "outside margin");
         assert_eq!(
-            choose_panel_corner(0.2, &[clear], stage_w, stage_h, panel_w, panel_h),
+            choose_panel_corner_staying(
+                PanelCorner::BottomRight,
+                &[clear],
+                stage_w,
+                stage_h,
+                panel_w,
+                panel_h
+            ),
             PanelCorner::BottomRight
         );
     }
@@ -846,8 +719,8 @@ mod tests {
     }
 
     #[test]
-    fn delete_undo_and_reorder_renumber_sequentially() {
-        let mut session = AnnotationSession::new(0.2);
+    fn delete_and_undo_renumber_sequentially() {
+        let mut session = AnnotationSession::new();
         session.add_mark(
             AnnotationMark::point(1, 0.2, 0.2, "first"),
             1280.0,
@@ -885,25 +758,14 @@ mod tests {
             .map(|m| (m.id, m.note.as_str()))
             .collect();
         assert_eq!(restored, vec![(1, "first"), (2, "second"), (3, "third")]);
-
-        assert!(session.reorder(2, 0));
-        let reordered: Vec<(u32, &str)> = session
-            .marks
-            .iter()
-            .map(|m| (m.id, m.note.as_str()))
-            .collect();
-        assert_eq!(reordered, vec![(1, "third"), (2, "first"), (3, "second")]);
-
-        assert!(session.undo());
-        assert_eq!(session.marks[0].note, "first");
     }
 
     #[test]
     fn escape_guard_confirms_only_when_marks_exist() {
-        let mut empty = AnnotationSession::new(0.2);
+        let mut empty = AnnotationSession::new();
         assert_eq!(empty.handle_escape(), CloseOutcome::CloseNow);
 
-        let mut populated = AnnotationSession::new(0.2);
+        let mut populated = AnnotationSession::new();
         populated.add_mark(
             AnnotationMark::point(1, 0.3, 0.3, "keep"),
             1280.0,
@@ -919,31 +781,25 @@ mod tests {
 
     #[test]
     fn format_prompt_converts_retina_and_negative_display_origins() {
-        let retina_left = DisplayInfo {
-            id: 2,
-            width_px: 3840,
-            height_px: 2160,
-            width_pt: 1920.0,
-            height_pt: 1080.0,
-            scale_factor: 2.0,
-            origin_x: -1920,
-            origin_y: -120,
-        };
-        let display = display_logical_rect(&retina_left);
-        assert_eq!(display, Rect::new(-1920, -120, 1920, 1080));
-
+        let display = Rect::new(-1920, -120, 1920, 1080);
         let marks = vec![
             AnnotationMark::point(1, 0.5, 0.25, "로그인 버튼 클릭"),
             AnnotationMark::region(2, 0.25, 0.5, 0.5, 0.25, "오류 메시지 영역"),
             AnnotationMark::point(3, 0.0, 1.0, ""),
         ];
 
-        assert_eq!(marks[0].to_display_rect(display), Rect::new(-960, 150, 0, 0));
+        assert_eq!(
+            marks[0].to_display_rect(display),
+            Rect::new(-960, 150, 0, 0)
+        );
         assert_eq!(
             marks[1].to_display_rect(display),
             Rect::new(-1440, 420, 960, 270)
         );
-        assert_eq!(marks[2].to_display_rect(display), Rect::new(-1920, 960, 0, 0));
+        assert_eq!(
+            marks[2].to_display_rect(display),
+            Rect::new(-1920, 960, 0, 0)
+        );
 
         let prompt = format_annotation_prompt(&marks, "빨간 배너부터 확인해줘", display);
         let expected = "\
@@ -958,7 +814,7 @@ Summary: 빨간 배너부터 확인해줘";
 
     #[test]
     fn session_stays_put_at_current_corner_when_all_four_collide() {
-        let mut session = AnnotationSession::new(0.2);
+        let mut session = AnnotationSession::new();
         assert_eq!(session.corner, PanelCorner::BottomRight);
 
         session.add_mark(
@@ -1030,7 +886,7 @@ Summary: 빨간 배너부터 확인해줘";
     #[test]
     fn dodging_counts_the_row_the_new_mark_adds() {
         for stage in DISPLAYS {
-            let mut session = AnnotationSession::new(0.2);
+            let mut session = AnnotationSession::new();
             click(&mut session, 40.0, 40.0, stage);
             let x = stage.0 - 100.0;
             let top_with_one_row = stage.1 - 16.0 - panel_height(1, false, false);
@@ -1043,7 +899,7 @@ Summary: 빨간 배너부터 확인해줘";
     #[test]
     fn removing_and_undoing_never_move_a_clear_card() {
         for stage in DISPLAYS {
-            let mut session = AnnotationSession::new(0.2);
+            let mut session = AnnotationSession::new();
             click(&mut session, stage.0 - 60.0, stage.1 - 60.0, stage);
             assert_eq!(session.corner, PanelCorner::BottomLeft);
             assert!(session.remove_mark(1));
@@ -1057,7 +913,7 @@ Summary: 빨간 배너부터 확인해줘";
     #[test]
     fn unfolding_over_a_mark_moves_the_card_away() {
         for stage in DISPLAYS {
-            let mut session = AnnotationSession::new(0.2);
+            let mut session = AnnotationSession::new();
             session.toggle_fold();
             click(&mut session, stage.0 - 80.0, stage.1 - 150.0, stage);
             assert_eq!(session.corner, PanelCorner::BottomRight);
@@ -1069,7 +925,7 @@ Summary: 빨간 배너부터 확인해줘";
 
     #[test]
     fn asking_to_close_unfolds_the_card() {
-        let mut session = AnnotationSession::new(0.2);
+        let mut session = AnnotationSession::new();
         click(&mut session, 500.0, 500.0, DISPLAYS[0]);
         session.toggle_fold();
         assert_eq!(session.handle_escape(), CloseOutcome::AskConfirm);
@@ -1082,7 +938,14 @@ Summary: 빨간 배너부터 확인해줘";
         for (stage_w, stage_h) in DISPLAYS {
             let speck = |x: f32, y: f32| AnnotationMark::point(1, x / stage_w, y / stage_h, "");
             let slab = |x: f32, y: f32| {
-                AnnotationMark::region(1, x / stage_w, y / stage_h, 200.0 / stage_w, 150.0 / stage_h, "")
+                AnnotationMark::region(
+                    1,
+                    x / stage_w,
+                    y / stage_h,
+                    200.0 / stage_w,
+                    150.0 / stage_h,
+                    "",
+                )
             };
             let marks = [
                 slab(stage_w - 250.0, stage_h - 200.0),
@@ -1092,7 +955,6 @@ Summary: 빨간 배너부터 확인해줘";
             ];
             let chosen = choose_panel_corner_staying(
                 PanelCorner::BottomRight,
-                0.2,
                 &marks,
                 stage_w,
                 stage_h,
@@ -1105,7 +967,7 @@ Summary: 빨간 배너부터 확인해줘";
 
     #[test]
     fn undo_history_is_bounded() {
-        let mut session = AnnotationSession::new(0.2);
+        let mut session = AnnotationSession::new();
         for step in 0..MAX_UNDO_DEPTH + 20 {
             click(&mut session, step as f32, 500.0, DISPLAYS[0]);
         }
@@ -1114,7 +976,7 @@ Summary: 빨간 배너부터 확인해줘";
 
     #[test]
     fn undo_keeps_notes_typed_after_the_snapshot() {
-        let mut session = AnnotationSession::new(0.2);
+        let mut session = AnnotationSession::new();
         click(&mut session, 300.0, 300.0, DISPLAYS[0]);
         click(&mut session, 300.0, 300.0, DISPLAYS[0]);
         click(&mut session, 900.0, 300.0, DISPLAYS[0]);

@@ -1,6 +1,6 @@
 import { SfTheme, SfBadge, SfButton, SfField } from "@sf-ui-theme/theme.slint";
 import { SfIcon, SfIconButton } from "@sf-ui-theme/icons.slint";
-import { MarkRow } from "types.slint";
+import { MarkRow, CardMetrics } from "types.slint";
 
 component FloatingSurface inherits Rectangle {
     background: SfTheme.surface-panel;
@@ -18,9 +18,9 @@ component FloatingSurface inherits Rectangle {
 component MarkBadge inherits Rectangle {
     in property <int> number;
 
-    width: 26px;
-    height: 26px;
-    border-radius: 13px;
+    width: CardMetrics.badge-radius * 2;
+    height: self.width;
+    border-radius: CardMetrics.badge-radius;
     background: SfTheme.pen-badge;
     drop-shadow-blur: 8px;
     drop-shadow-offset-y: 2px;
@@ -42,8 +42,8 @@ component MarkOnStage inherits Rectangle {
 
     private property <length> anchor-x: root.mark.x * root.width;
     private property <length> anchor-y: root.mark.y * root.height;
-    private property <length> badge-home-x: root.anchor-x - 13px;
-    private property <length> badge-home-y: root.anchor-y - 13px;
+    private property <length> badge-home-x: root.anchor-x - CardMetrics.badge-radius;
+    private property <length> badge-home-y: root.anchor-y - CardMetrics.badge-radius;
 
     if !root.mark.is-region: Rectangle {
         x: root.anchor-x - self.width / 2;
@@ -133,7 +133,7 @@ component NoteRow inherits Rectangle {
 
     private property <string> model-note: root.mark.note;
 
-    height: 40px;
+    height: CardMetrics.row-height;
     border-radius: 14px;
     background: input.has-focus ? SfTheme.selected : row-hover.has-hover ? SfTheme.hover : transparent;
 
@@ -243,7 +243,8 @@ export component AnnotationOverlay inherits Rectangle {
     in property <bool> can-undo: false;
     in property <bool> confirm-close: false;
     in-out property <string> summary-note;
-    out property <length> panel-height: root.pill-shown ? 48px : 152px + root.list-height;
+    in property <length> panel-width;
+    in property <length> panel-height;
 
     callback pointer-up(float, float, float, float, float, float);
     callback edit-mark-note(int, string);
@@ -266,9 +267,13 @@ export component AnnotationOverlay inherits Rectangle {
     }
 
     private property <int> mark-count: root.marks.length;
-    private property <int> shown-rows: clamp(root.mark-count, 1, 6);
-    private property <length> list-height: root.shown-rows * 46px - 6px;
-    private property <length> list-overflow: max(0, root.mark-count - 6) * 46px;
+    private property <int> shown-rows: clamp(root.mark-count, 1, CardMetrics.visible-rows);
+    private property <length> row-pitch: CardMetrics.row-height + CardMetrics.row-gap;
+    private property <length> list-height: root.shown-rows * root.row-pitch - CardMetrics.row-gap;
+    private property <length> list-overflow: max(0, root.mark-count - CardMetrics.visible-rows) * root.row-pitch;
+    private property <length> content-width: CardMetrics.width - CardMetrics.padding * 2;
+    private property <length> list-top: CardMetrics.padding + CardMetrics.header-height + CardMetrics.section-gap;
+    private property <length> send-area-height: CardMetrics.summary-height + CardMetrics.section-gap + CardMetrics.footer-height;
     private property <bool> pill-shown: root.folded && !root.confirm-close;
     private property <bool> card-on-left: root.panel-corner == 1 || root.panel-corner == 3;
     private property <bool> card-on-top: root.panel-corner >= 2;
@@ -418,11 +423,11 @@ export component AnnotationOverlay inherits Rectangle {
         }
 
         card := FloatingSurface {
-            x: root.card-on-left ? 16px : root.width - self.width - 16px;
-            y: root.card-on-top ? 16px : root.height - self.height - 16px;
-            width: root.pill-shown ? 244px : 320px;
+            x: root.card-on-left ? CardMetrics.edge-margin : root.width - self.width - CardMetrics.edge-margin;
+            y: root.card-on-top ? CardMetrics.edge-margin : root.height - self.height - CardMetrics.edge-margin;
+            width: root.panel-width;
             height: root.panel-height;
-            border-radius: root.pill-shown ? 24px : SfTheme.curve-panel;
+            border-radius: root.pill-shown ? self.height / 2 : SfTheme.curve-panel;
             opacity: root.drawing-region ? 0.3 : 1.0;
 
             animate x, y { duration: 180ms; easing: ease-out; }
@@ -432,7 +437,7 @@ export component AnnotationOverlay inherits Rectangle {
                 width: parent.width;
                 height: parent.height;
                 clip: true;
-                border-radius: 24px;
+                border-radius: self.height / 2;
 
                 HorizontalLayout {
                     padding-left: 10px;
@@ -496,10 +501,10 @@ export component AnnotationOverlay inherits Rectangle {
                 border-radius: SfTheme.curve-panel;
 
                 HorizontalLayout {
-                    x: 12px;
-                    y: 12px;
-                    width: 296px;
-                    height: 32px;
+                    x: CardMetrics.padding;
+                    y: CardMetrics.padding;
+                    width: root.content-width;
+                    height: CardMetrics.header-height;
                     padding-left: 6px;
                     spacing: 6px;
 
@@ -549,12 +554,12 @@ export component AnnotationOverlay inherits Rectangle {
                 }
 
                 list := Flickable {
-                    x: 12px;
-                    y: 52px;
-                    width: 296px;
+                    x: CardMetrics.padding;
+                    y: root.list-top;
+                    width: root.content-width;
                     height: root.list-height;
                     content-width: self.width;
-                    content-height: max(1, root.mark-count) * 46px - 6px;
+                    content-height: max(1, root.mark-count) * root.row-pitch - CardMetrics.row-gap;
                     opacity: root.confirm-close ? 0.45 : 1.0;
 
                     init => {
@@ -568,8 +573,8 @@ export component AnnotationOverlay inherits Rectangle {
                     if root.mark-count == 0: Rectangle {
                         x: 0px;
                         y: 0px;
-                        width: 296px;
-                        height: 40px;
+                        width: root.content-width;
+                        height: CardMetrics.row-height;
                         border-radius: 14px;
                         background: SfTheme.field;
 
@@ -582,8 +587,8 @@ export component AnnotationOverlay inherits Rectangle {
 
                     for mark[index] in root.marks: NoteRow {
                         x: 0px;
-                        y: index * 46px;
-                        width: 296px;
+                        y: index * root.row-pitch;
+                        width: root.content-width;
                         mark: mark;
                         wants-focus: root.focus-newest && index == root.mark-count - 1;
                         resumes-focus: !root.focus-newest && root.editing-id == mark.id;
@@ -619,23 +624,23 @@ export component AnnotationOverlay inherits Rectangle {
                 }
 
                 if root.confirm-close: TouchArea {
-                    x: 12px;
-                    y: 52px;
-                    width: 296px;
+                    x: CardMetrics.padding;
+                    y: root.list-top;
+                    width: root.content-width;
                     height: root.list-height;
                 }
 
                 Rectangle {
-                    x: 12px;
-                    y: parent.height - 92px;
-                    width: 296px;
-                    height: 80px;
+                    x: CardMetrics.padding;
+                    y: parent.height - root.send-area-height - CardMetrics.padding;
+                    width: root.content-width;
+                    height: root.send-area-height;
 
                     summary-slot := Rectangle {
                         x: 0px;
                         y: 0px;
                         width: parent.width;
-                        height: 36px;
+                        height: CardMetrics.summary-height;
                         visible: !root.confirm-close;
 
                         summary := SfField {
@@ -652,9 +657,9 @@ export component AnnotationOverlay inherits Rectangle {
 
                     if !root.confirm-close: Rectangle {
                         x: 0px;
-                        y: 44px;
+                        y: CardMetrics.summary-height + CardMetrics.section-gap;
                         width: parent.width;
-                        height: 36px;
+                        height: CardMetrics.footer-height;
 
                         HorizontalLayout {
                             width: parent.width;

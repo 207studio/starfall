@@ -1,9 +1,9 @@
 use crate::{
-    ABSOLUTE_MAX_TURNS, AuthError, ConfirmBroker, HostAuthPolicy, HostAuthorizer,
-    HumanInputBroker, PendingHumanInput, Principal, RunIntent, StarfallBrain,
-    brain::CheckpointError, classify_task_complexity, intent::Steering,
+    ABSOLUTE_MAX_TURNS, AuthError, ConfirmBroker, HostAuthPolicy, HostAuthorizer, HumanInputBroker,
+    Operation, PendingHumanInput, Principal, RunIntent, StarfallBrain, brain::CheckpointError,
+    classify_task_complexity, intent::Steering,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use axum::{
     Extension, Json, Router,
     extract::{
@@ -43,6 +43,14 @@ impl RunEntry {
     fn active(&self) -> bool {
         self.status.has_changed().is_ok()
     }
+
+    fn controllable_by(&self, caller: &Principal, allow_supervisor: bool) -> bool {
+        controls(&self.owner, caller, allow_supervisor)
+    }
+}
+
+fn controls(owner: &Principal, caller: &Principal, allow_supervisor: bool) -> bool {
+    owner.same_owner(caller) || (allow_supervisor && owner.workspace_id == caller.workspace_id)
 }
 
 #[derive(Default)]
@@ -217,18 +225,8 @@ impl RuntimeState {
                 intent,
             )
             .map_err(|e| {
-                if let Some(err) = e.downcast_ref::<CheckpointError>() {
-                    return match err {
-                        CheckpointError::NotFound => (
-                            StatusCode::NOT_FOUND,
-                            Json(json!({"error":"No matching checkpoint to resume"})),
-                        ),
-                        CheckpointError::Forbidden => denied(),
-                        CheckpointError::AlreadyCompleted => (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({"error":"Completed run cannot be resumed"})),
-                        ),
-                    };
+                if let Some(&err) = e.downcast_ref::<CheckpointError>() {
+                    return checkpoint_error(err);
                 }
                 let code = if e.is::<tokio::sync::TryLockError>() {
                     StatusCode::CONFLICT
@@ -264,10 +262,7 @@ impl RuntimeState {
     ) -> Result<Value, (StatusCode, Json<Value>)> {
         let pending = {
             let runs = self.runs.lock().unwrap();
-            let allowed = |entry: &RunEntry| {
-                entry.owner.same_owner(caller)
-                    || (allow_supervisor && entry.owner.workspace_id == caller.workspace_id)
-            };
+            let allowed = |entry: &RunEntry| entry.controllable_by(caller, allow_supervisor);
             let active = runs.entries.front().filter(|entry| entry.active());
             if let Some(entry) = active {
                 if !allowed(entry) {
@@ -311,9 +306,7 @@ impl RuntimeState {
                     Json(json!({"error":"No active task to pause"})),
                 ));
             };
-            let allowed = active.owner.same_owner(caller)
-                || (allow_supervisor && active.owner.workspace_id == caller.workspace_id);
-            if !allowed {
+            if !active.controllable_by(caller, allow_supervisor) {
                 return Err(denied());
             }
             let watcher = active.status.clone();
@@ -359,17 +352,7 @@ impl RuntimeState {
         let cp = self
             .brain
             .lookup_checkpoint(input.run_id.as_deref(), &owner)
-            .map_err(|err| match err {
-                CheckpointError::NotFound => (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({"error":"No matching checkpoint to resume"})),
-                ),
-                CheckpointError::Forbidden => denied(),
-                CheckpointError::AlreadyCompleted => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error":"Completed run cannot be resumed"})),
-                ),
-            })?;
+            .map_err(checkpoint_error)?;
         self.resume_run_from(owner.clone(), owner, cp, input).await
     }
 
@@ -419,7 +402,12 @@ impl RuntimeState {
         self.human_inputs.pending()
     }
 
-    pub fn resume_human_input(&self, caller: &Principal, request_id: &str, completed: bool) -> bool {
+    pub fn resume_human_input(
+        &self,
+        caller: &Principal,
+        request_id: &str,
+        completed: bool,
+    ) -> bool {
         self.resume_human_input_controlled(caller, false, request_id, completed)
     }
 
@@ -434,11 +422,10 @@ impl RuntimeState {
             return false;
         }
         let runs = self.runs.lock().unwrap();
-        runs.entries.front().is_some_and(|entry| {
-            entry.active()
-                && (entry.owner.same_owner(caller)
-                    || (allow_supervisor && entry.owner.workspace_id == caller.workspace_id))
-        }) && self.human_inputs.resolve(request_id, completed)
+        runs.entries
+            .front()
+            .is_some_and(|entry| entry.active() && entry.controllable_by(caller, allow_supervisor))
+            && self.human_inputs.resolve(request_id, completed)
     }
 
     fn snapshot_events(&self, caller: &Principal, allow_supervisor: bool) -> Vec<SessionEvent> {
@@ -503,11 +490,11 @@ impl RuntimeState {
             return false;
         }
         let runs = self.runs.lock().unwrap();
-        if !runs.entries.front().is_some_and(|entry| {
-            entry.active()
-                && (entry.owner.same_owner(caller)
-                    || (allow_supervisor && entry.owner.workspace_id == caller.workspace_id))
-        }) {
+        if !runs
+            .entries
+            .front()
+            .is_some_and(|entry| entry.active() && entry.controllable_by(caller, allow_supervisor))
+        {
             return false;
         }
         self.confirmations.confirm_checked(id, allow)
@@ -536,11 +523,9 @@ impl RuntimeState {
         F: Fn(&Principal) -> bool + Send + Sync + 'static,
     {
         let events = self.brain.subscribe_scoped();
-        upgrade
-            .max_message_size(4096)
-            .on_upgrade(move |socket| {
-                stream(socket, events, self, caller, allow_supervisor, can_approve)
-            })
+        upgrade.max_message_size(4096).on_upgrade(move |socket| {
+            stream(socket, events, self, caller, allow_supervisor, can_approve)
+        })
     }
 }
 
@@ -628,9 +613,7 @@ impl RunInput {
             (Some(n), None) => (n, None),
             (Some(n), Some(h)) => (n.min(h), Some(h)),
             (None, Some(h)) => {
-                let initial = classify_task_complexity(&self.task)
-                    .initial_turns()
-                    .min(h);
+                let initial = classify_task_complexity(&self.task).initial_turns().min(h);
                 (initial, Some(h))
             }
         };
@@ -693,6 +676,15 @@ async fn observe(
         .map_err(error)?
         .map(Json)
         .map_err(error)
+}
+
+fn checkpoint_error(err: CheckpointError) -> ApiError {
+    let status = match err {
+        CheckpointError::NotFound => StatusCode::NOT_FOUND,
+        CheckpointError::Forbidden => StatusCode::FORBIDDEN,
+        CheckpointError::AlreadyCompleted => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({"error": err.to_string()})))
 }
 
 fn denied() -> ApiError {
@@ -775,7 +767,7 @@ struct Credentials {
 impl Credentials {
     fn can_approve(&self, caller: &Principal) -> bool {
         self.authorizer
-            .authorize(&self.headers, self.host.as_deref(), "decisions.write")
+            .authorize(&self.headers, self.host.as_deref(), Operation::Decide)
             .is_ok_and(|p| p.can_approve && p.same_owner(caller))
     }
 }
@@ -796,9 +788,8 @@ fn event_visible(
     event: &SessionEvent,
 ) -> bool {
     let same_workspace = owner.is_some_and(|o| o.workspace_id == caller.workspace_id);
-    let controls = owner.is_some_and(|o| o.same_owner(caller))
-        || (allow_supervisor && caller.can_approve && same_workspace);
-    (caller.can_write && controls)
+    let supervising = allow_supervisor && caller.can_approve;
+    (caller.can_write && owner.is_some_and(|o| controls(o, caller, supervising)))
         || match event {
             SessionEvent::Killed { .. } => true,
             SessionEvent::ConfirmationRequired { .. } | SessionEvent::HumanInputRequired { .. } => {
@@ -907,8 +898,8 @@ fn authorize(request: &mut Request, authorizer: Arc<dyn HostAuthorizer>) -> Resu
         }
     }
     let operation = match request.uri().path() {
-        "/doctor" | "/observe" | "/ws" => "starfall.read",
-        "/run" | "/stop" | "/pause" | "/resume" | "/mode" => "starfall.write",
+        "/doctor" | "/observe" | "/ws" => Operation::Read,
+        "/run" | "/stop" | "/pause" | "/resume" | "/mode" => Operation::Write,
         _ => return Ok(()),
     };
     let principal = authorizer.authorize(headers, host, operation)?;
@@ -962,10 +953,7 @@ pub fn mounted_routes(state: Arc<RuntimeState>, authorizer: Arc<dyn HostAuthoriz
 }
 
 pub fn starfall_routes(state: Arc<RuntimeState>) -> Router {
-    mounted_routes(
-        state,
-        Arc::new(HostAuthPolicy::local_only("local")),
-    )
+    mounted_routes(state, Arc::new(HostAuthPolicy::local_only("local")))
 }
 
 pub fn starfall_router(state: Arc<RuntimeState>) -> Router {
@@ -990,6 +978,10 @@ pub async fn serve(
     bind: std::net::SocketAddr,
     ui_dir: Option<&Path>,
 ) -> Result<()> {
+    ensure!(
+        bind.ip().is_loopback(),
+        "Refusing to serve on non-loopback address {bind}: only local access is supported"
+    );
     let server = async {
         let listener = tokio::net::TcpListener::bind(bind).await?;
         eprintln!("Starfall listening on http://{}", listener.local_addr()?);

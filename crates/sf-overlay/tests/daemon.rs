@@ -65,17 +65,15 @@ fn assert_outlives(lines: &[&[u8]]) {
         stdin.write_all(line).unwrap();
         stdin.write_all(b"\n").unwrap();
     }
-    stdin.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "daemon stopped reading"
-    );
-    for _ in 0..2000 {
+    for _ in 0..20_000 {
         stdin
             .write_all(b"{\"type\":\"hide\"}\n")
-            .expect("parent must never see a broken pipe");
+            .expect("daemon stopped reading");
     }
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "daemon exited before quit"
+    );
     stdin.write_all(b"{\"type\":\"quit\"}\n").unwrap();
     stdin.flush().unwrap();
     assert_eq!(wait_exit_bounded(child, Duration::from_secs(3)), 0);
@@ -94,7 +92,6 @@ fn daemon_survives_malformed_and_unknown_lines() {
     ]);
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn daemon_survives_bytes_that_are_not_utf8() {
     assert_outlives(&[b"\xff\xfe\x00"]);
@@ -121,14 +118,10 @@ fn daemon_processes_show_hide_quit_cleanly() {
         let mut stdin = child.stdin.take().unwrap();
         let show = serde_json::to_string(&OverlayCommand::Show {
             display: Rect::new(0, 0, 1280, 800),
-            window: Some(Rect::new(80, 80, 720, 480)),
-            target: Some(Rect::new(220, 180, 120, 34)),
             cursor: None,
             click_ripple: false,
             gaze: None,
             phase: OverlayPhase::Acting,
-            label: "✦ STARFALL · Click \"게시하기\" · 0.4s · Esc×2".to_string(),
-            elapsed_ms: 400,
         })
         .unwrap();
         let _ = writeln!(stdin, "{show}");
@@ -153,14 +146,10 @@ fn daemon_processes_virtual_cursor_glide_and_click_ripple() {
         let mut stdin = child.stdin.take().unwrap();
         let show_click = serde_json::to_string(&OverlayCommand::Show {
             display: Rect::new(0, 0, 1280, 800),
-            window: Some(Rect::new(80, 80, 720, 480)),
-            target: Some(Rect::new(380, 290, 80, 40)),
             cursor: Some(Point { x: 420, y: 310 }),
             click_ripple: true,
             gaze: Some(Point { x: 240, y: 580 }),
             phase: OverlayPhase::Acting,
-            label: "✦ STARFALL · Click".to_string(),
-            elapsed_ms: 120,
         })
         .unwrap();
         let _ = writeln!(stdin, "{show_click}");
@@ -169,14 +158,10 @@ fn daemon_processes_virtual_cursor_glide_and_click_ripple() {
 
         let show_glide = serde_json::to_string(&OverlayCommand::Show {
             display: Rect::new(0, 0, 1280, 800),
-            window: Some(Rect::new(80, 80, 720, 480)),
-            target: Some(Rect::new(640, 400, 80, 40)),
             cursor: Some(Point { x: 680, y: 420 }),
             click_ripple: false,
             gaze: None,
             phase: OverlayPhase::Done,
-            label: "✦ STARFALL · Move".to_string(),
-            elapsed_ms: 280,
         })
         .unwrap();
         let _ = writeln!(stdin, "{show_glide}");
@@ -211,45 +196,36 @@ fn overlay_handle_spawn_send_quit_and_drop() {
     let handle = OverlayHandle::spawn();
     assert!(handle.is_active());
     let cloned = handle.clone();
-    handle.show(
+    handle.show_bot(
         Rect::new(0, 0, 1280, 800),
-        Some(Rect::new(100, 100, 600, 400)),
-        Some(Rect::new(200, 200, 100, 32)),
+        None,
+        false,
+        None,
         OverlayPhase::SkillReplay,
-        "✦ STARFALL · Replay",
-        120,
-    );
-    handle.show_with_cursor(
-        Rect::new(0, 0, 1280, 800),
-        Some(Rect::new(100, 100, 600, 400)),
-        Some(Rect::new(380, 290, 80, 40)),
-        Some(Point { x: 420, y: 310 }),
-        true,
-        OverlayPhase::Acting,
-        "✦ STARFALL · Click",
-        180,
     );
     handle.show_bot(
         Rect::new(0, 0, 1280, 800),
-        Some(Rect::new(100, 100, 600, 400)),
-        Some(Rect::new(380, 290, 80, 40)),
+        Some(Point { x: 420, y: 310 }),
+        true,
+        None,
+        OverlayPhase::Acting,
+    );
+    handle.show_bot(
+        Rect::new(0, 0, 1280, 800),
         Some(Point { x: 420, y: 310 }),
         true,
         Some(Point { x: 220, y: 600 }),
         OverlayPhase::Acting,
-        "✦ STARFALL · Bot Gaze",
-        200,
     );
     cloned.hide();
     cloned.send(&OverlayCommand::Quit);
     assert!(!handle.is_active());
-    handle.show(
+    handle.show_bot(
         Rect::new(0, 0, 1280, 800),
         None,
+        false,
         None,
         OverlayPhase::Done,
-        "Done",
-        200,
     );
     drop(cloned);
     drop(handle);

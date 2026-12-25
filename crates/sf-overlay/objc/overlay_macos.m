@@ -671,13 +671,7 @@ void sf_overlay_run(void) {
 
 void sf_overlay_update(
     SfOverlayRect display,
-    uint8_t has_window,
-    SfOverlayRect window_rect,
-    uint8_t has_target,
-    SfOverlayRect target_rect,
     uint8_t phase,
-    const char *label_utf8,
-    uint64_t elapsed_ms,
     uint8_t has_cursor,
     double cursor_x,
     double cursor_y,
@@ -686,12 +680,6 @@ void sf_overlay_update(
     double gaze_x,
     double gaze_y
 ) {
-    (void)has_window;
-    (void)window_rect;
-    (void)has_target;
-    (void)target_rect;
-    (void)label_utf8;
-    (void)elapsed_ms;
     if (atomic_load(&g_should_quit)) {
         return;
     }

@@ -107,8 +107,7 @@ impl ScenarioBackend {
             && let Some((_, thief)) = &s.config.focus_steal_after_step
         {
             let mut stolen = thief.clone();
-            stolen.is_target =
-                target_app.is_none_or(|a| stolen.owner_name.eq_ignore_ascii_case(a));
+            stolen.is_target = target_app.is_none_or(|a| stolen.owner_name.eq_ignore_ascii_case(a));
             windows.push(stolen);
         }
         if let Some(occluder) = &s.config.occluder {
@@ -187,7 +186,11 @@ impl OsBackend for ScenarioBackend {
             "unknown display"
         );
         let px_count = (display.width_px as usize) * (display.height_px as usize);
-        let mut frame = RawFrame::new(display, [40, 40, 44, 255].repeat(px_count), s.revision as i64)?;
+        let mut frame = RawFrame::new(
+            display,
+            [40, 40, 44, 255].repeat(px_count),
+            s.revision as i64,
+        )?;
         frame.fill(s.config.window_bounds, [235, 235, 235, 255]);
         for node in &s.nodes {
             frame.fill(node.bounds, [255, 255, 255, 255]);
@@ -266,13 +269,32 @@ impl OsBackend for ScenarioBackend {
         let (via, rung) = match (mode, cmd) {
             (InputMode::Drive, _) => ("hid", Some(sf_protocol::Rung::Hid)),
             (_, ActionCommand::ClickRef { .. }) => ("AXPress", Some(sf_protocol::Rung::AxAction)),
-            (_, ActionCommand::FocusRef { .. }) => ("AXFocus", Some(sf_protocol::Rung::AxAttribute)),
+            (_, ActionCommand::FocusRef { .. }) => {
+                ("AXFocus", Some(sf_protocol::Rung::AxAttribute))
+            }
             (_, ActionCommand::TypeRef { .. } | ActionCommand::PasteRef { .. }) => {
                 ("AXValue", Some(sf_protocol::Rung::AxAttribute))
             }
             _ => ("post_to_pid", Some(sf_protocol::Rung::PostToPid)),
         };
         Ok(ExecOutcome::confirmed(via, rung, s.pointer))
+    }
+
+    fn window_positions_are_known(&self) -> bool {
+        true
+    }
+
+    fn keyboard_focus(&self) -> Result<WindowInfo> {
+        let s = self.state.lock().unwrap();
+        Self::windows_from(&s, None)
+            .into_iter()
+            .find(|w| w.is_target)
+            .context("keyboard focus is unavailable")
+    }
+
+    fn cursor_point(&self) -> Result<Point> {
+        let s = self.state.lock().unwrap();
+        Ok(s.pointer.unwrap_or(s.config.window_bounds.center()))
     }
 
     fn release_all(&self) -> Result<()> {
@@ -402,10 +424,7 @@ mod tests {
             None,
         );
         assert!(err.is_err());
-        assert_eq!(
-            backend.fast_window_probe(None).unwrap().frontmost_pid,
-            9999
-        );
+        assert_eq!(backend.fast_window_probe(None).unwrap().frontmost_pid, 9999);
         assert!(matches!(
             ExecOutcome::confirmed("AXPress", Some(Rung::AxAction), None).outcome,
             DispatchOutcome::Confirmed {

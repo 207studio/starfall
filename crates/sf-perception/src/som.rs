@@ -1,5 +1,6 @@
 use crate::change_gate::{PixelFormat, Pixels};
 use crate::tile;
+use crate::transform::DisplayTransform;
 use anyhow::{Context, Result};
 use image::RgbImage;
 use sf_protocol::{Point, Rect, UiNode, UiRole, UiTreeSnapshot};
@@ -45,18 +46,6 @@ pub struct SomOverlayResult {
     pub grid_mode: bool,
 }
 
-impl Default for SomOverlayResult {
-    fn default() -> Self {
-        Self {
-            jpeg_b64: String::new(),
-            crop_bounds_px: Rect::new(0, 0, 0, 0),
-            encoded_size: [0, 0],
-            marks: Vec::new(),
-            grid_mode: false,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct EncBox {
     x0: u32,
@@ -96,18 +85,6 @@ fn glyph(ch: char) -> Option<[u8; 7]> {
         ]),
         '9' => Some([
             0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
-        ]),
-        'A' => Some([
-            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
-        ]),
-        'B' => Some([
-            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
-        ]),
-        'C' => Some([
-            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
-        ]),
-        'D' => Some([
-            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
         ]),
         _ => None,
     }
@@ -218,11 +195,6 @@ fn draw_grid_dividers(img: &mut RgbImage) {
     }
 }
 
-fn to_i32(v: f64) -> i32 {
-    v.round()
-        .clamp(i32::MIN as f64 / 2.0, i32::MAX as f64 / 2.0) as i32
-}
-
 fn candidate_tier(node: &UiNode) -> Option<u8> {
     if node.secure || !node.enabled || node.bounds.area() == 0 {
         return None;
@@ -284,6 +256,8 @@ pub fn encode_som_overlay(
 ) -> Result<SomOverlayResult> {
     let pixels =
         Pixels::new(bytes, width, height, bytes_per_row, format).context("invalid frame layout")?;
+    let transform =
+        DisplayTransform::new(&tree.display, [width, height]).context("invalid display metrics")?;
     let (mut image, crop_bounds_px) = tile::crop_and_downscale(pixels, crop_px, max_edge)?;
     let (out_w, out_h) = (image.width(), image.height());
     let cap = if max_marks == 0 {
@@ -291,22 +265,6 @@ pub fn encode_som_overlay(
     } else {
         max_marks
     };
-
-    let disp = &tree.display;
-    let pt_w = if disp.width_pt.is_finite() && disp.width_pt > 0.0 {
-        disp.width_pt as f64
-    } else {
-        width as f64
-    };
-    let pt_h = if disp.height_pt.is_finite() && disp.height_pt > 0.0 {
-        disp.height_pt as f64
-    } else {
-        height as f64
-    };
-    let pt_to_px_x = width as f64 / pt_w;
-    let pt_to_px_y = height as f64 / pt_h;
-    let px_to_pt_x = pt_w / width as f64;
-    let px_to_pt_y = pt_h / height as f64;
 
     let crop_x0 = crop_bounds_px.x as f64;
     let crop_y0 = crop_bounds_px.y as f64;
@@ -320,10 +278,7 @@ pub fn encode_som_overlay(
         .iter()
         .filter_map(|node| {
             let tier = candidate_tier(node)?;
-            let fx0 = (node.bounds.x as f64 - disp.origin_x as f64) * pt_to_px_x;
-            let fy0 = (node.bounds.y as f64 - disp.origin_y as f64) * pt_to_px_y;
-            let fx1 = fx0 + node.bounds.w as f64 * pt_to_px_x;
-            let fy1 = fy0 + node.bounds.h as f64 * pt_to_px_y;
+            let [fx0, fy0, fx1, fy1] = transform.frame_edges(node.bounds, 0.0);
             let ix0 = fx0.max(crop_x0);
             let iy0 = fy0.max(crop_y0);
             let ix1 = fx1.min(crop_x1);
@@ -357,12 +312,18 @@ pub fn encode_som_overlay(
         .collect();
 
     selected.sort_by(|a, b| {
-        (a.0, a.1.bounds.y.div_euclid(8), a.1.bounds.x, a.1.ref_id.as_str()).cmp(&(
-            b.0,
-            b.1.bounds.y.div_euclid(8),
-            b.1.bounds.x,
-            b.1.ref_id.as_str(),
-        ))
+        (
+            a.0,
+            a.1.bounds.y.div_euclid(8),
+            a.1.bounds.x,
+            a.1.ref_id.as_str(),
+        )
+            .cmp(&(
+                b.0,
+                b.1.bounds.y.div_euclid(8),
+                b.1.bounds.x,
+                b.1.ref_id.as_str(),
+            ))
     });
     selected.truncate(cap);
 
@@ -382,16 +343,8 @@ pub fn encode_som_overlay(
                 let c_y0 = crop_y0 + (row as f64 * crop_bounds_px.h as f64) / GRID_ROWS as f64;
                 let c_y1 =
                     crop_y0 + ((row + 1) as f64 * crop_bounds_px.h as f64) / GRID_ROWS as f64;
-                let pt_x0 = to_i32(disp.origin_x as f64 + c_x0 * px_to_pt_x);
-                let pt_x1 = to_i32(disp.origin_x as f64 + c_x1 * px_to_pt_x);
-                let pt_y0 = to_i32(disp.origin_y as f64 + c_y0 * px_to_pt_y);
-                let pt_y1 = to_i32(disp.origin_y as f64 + c_y1 * px_to_pt_y);
-                let bounds = Rect::new(
-                    pt_x0,
-                    pt_y0,
-                    pt_x1.saturating_sub(pt_x0).max(1) as u32,
-                    pt_y1.saturating_sub(pt_y0).max(1) as u32,
-                );
+                let cell = transform.display_rect([c_x0, c_y0, c_x1, c_y1]);
+                let bounds = Rect::new(cell.x, cell.y, cell.w.max(1), cell.h.max(1));
                 let label = id.to_string();
                 let (pw, ph) = pill_size(&label);
                 let enc_cx = ((col as u64 * 2 + 1) * out_w as u64 / (GRID_COLS as u64 * 2)) as u32;
@@ -627,6 +580,36 @@ mod tests {
     }
 
     #[test]
+    fn unusable_display_metrics_fail_instead_of_guessing_point_bounds() {
+        let tree = mk_tree(
+            DisplayInfo {
+                width_pt: 0.0,
+                ..DisplayInfo::default()
+            },
+            vec![mk_node(
+                "@e1",
+                UiRole::Button,
+                "Play",
+                Rect::new(0, 0, 8, 8),
+            )],
+        );
+        let bytes = vec![128u8; 16 * 16 * 4];
+        let res = encode_som_overlay(
+            &bytes,
+            16,
+            16,
+            64,
+            PixelFormat::Rgba,
+            Rect::new(0, 0, 16, 16),
+            &tree,
+            16,
+            90,
+            36,
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
     fn secure_nodes_never_appear_in_marks_or_legend() {
         let mut pw = mk_node(
             "@e1",
@@ -637,13 +620,15 @@ mod tests {
         pw.secure = true;
         pw.value = Some("top-secret-passphrase".into());
         let ok = mk_node("@e2", UiRole::Button, "Sign In", Rect::new(40, 90, 100, 32));
-        let mut disabled = mk_node("@e3", UiRole::Button, "Disabled", Rect::new(40, 140, 100, 32));
+        let mut disabled = mk_node(
+            "@e3",
+            UiRole::Button,
+            "Disabled",
+            Rect::new(40, 140, 100, 32),
+        );
         disabled.enabled = false;
         let zero = mk_node("@e4", UiRole::Button, "Zero", Rect::new(40, 180, 0, 32));
-        let tree = mk_tree(
-            DisplayInfo::default(),
-            vec![pw, ok, disabled, zero],
-        );
+        let tree = mk_tree(DisplayInfo::default(), vec![pw, ok, disabled, zero]);
         let (w, h) = (320u32, 240u32);
         let stride = (w * 4) as usize;
         let bytes = vec![128u8; stride * h as usize];
@@ -666,7 +651,11 @@ mod tests {
         let legend = render_som_legend(&res.marks);
         assert!(!legend.contains("Password"));
         assert!(!legend.contains("top-secret-passphrase"));
-        assert!(!serde_json::to_string(&res.marks).unwrap().contains("top-secret-passphrase"));
+        assert!(
+            !serde_json::to_string(&res.marks)
+                .unwrap()
+                .contains("top-secret-passphrase")
+        );
     }
 
     #[test]
@@ -716,19 +705,19 @@ mod tests {
         assert_eq!(res.marks[0].bounds.w, 320);
         assert_eq!(res.marks[11].mark_id, "@m12");
         assert_eq!(res.marks[11].name, "Grid D3");
-        assert_eq!(
-            res.marks[11].bounds.x + res.marks[11].bounds.w as i32,
-            1280
-        );
-        assert_eq!(
-            res.marks[11].bounds.y + res.marks[11].bounds.h as i32,
-            800
-        );
+        assert_eq!(res.marks[11].bounds.x + res.marks[11].bounds.w as i32, 1280);
+        assert_eq!(res.marks[11].bounds.y + res.marks[11].bounds.h as i32, 800);
         assert_eq!(res.marks[11].center, res.marks[11].bounds.center());
 
         let legend = render_som_legend(&res.marks);
         assert_eq!(legend.lines().count(), 12);
-        assert!(legend.lines().next().unwrap().starts_with("@m1 grid \"A1\" [0,0,320,"));
+        assert!(
+            legend
+                .lines()
+                .next()
+                .unwrap()
+                .starts_with("@m1 grid \"A1\" [0,0,320,")
+        );
 
         let img = image::load_from_memory(&STANDARD.decode(&res.jpeg_b64).unwrap())
             .unwrap()
@@ -736,7 +725,9 @@ mod tests {
         assert_eq!(img.dimensions(), (640, 400));
         let mut altered = 0usize;
         for px in img.pixels() {
-            if px.0[0].abs_diff(200) > 30 || px.0[1].abs_diff(200) > 30 || px.0[2].abs_diff(200) > 30
+            if px.0[0].abs_diff(200) > 30
+                || px.0[1].abs_diff(200) > 30
+                || px.0[2].abs_diff(200) > 30
             {
                 altered += 1;
             }
@@ -862,7 +853,6 @@ mod tests {
         let round_trip: SomMark =
             serde_json::from_str(&serde_json::to_string(&res.marks[0]).unwrap()).unwrap();
         assert_eq!(round_trip, res.marks[0]);
-        assert!(SomOverlayResult::default().marks.is_empty());
 
         let stacked = mk_tree(
             DisplayInfo {

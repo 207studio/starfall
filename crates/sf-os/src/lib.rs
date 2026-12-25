@@ -15,7 +15,7 @@ pub mod rpc;
 pub mod scenario;
 pub use behind::{
     AX_ENHANCED_ATTR, AX_MANUAL_ATTR, AxEnhanceGuard, AxEnhanceStatus, AxFlagTarget,
-    BehindBackend, NEEDS_FRONT_CODE, behind_refusal_for,
+    NEEDS_FRONT_CODE,
 };
 pub use mock::MockOsBackend;
 pub use scenario::{ScenarioBackend, ScenarioConfig};
@@ -111,6 +111,9 @@ pub trait OsBackend: Send + Sync {
         target_app: Option<&str>,
     ) -> Result<ExecOutcome>;
     fn release_all(&self) -> Result<()>;
+    fn window_positions_are_known(&self) -> bool;
+    fn keyboard_focus(&self) -> Result<WindowInfo>;
+    fn cursor_point(&self) -> Result<Point>;
     fn capability_probes(&self) -> Vec<CapabilityProbe> {
         Vec::new()
     }
@@ -125,6 +128,63 @@ pub trait OsBackend: Send + Sync {
     ) -> Option<BTreeMap<String, String>> {
         let _ = (point, target_app);
         None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenableUrl(String);
+
+impl OpenableUrl {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let url = raw.trim();
+        if url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
+        {
+            return None;
+        }
+        let (scheme, rest) = url.split_once(':')?;
+        let opens = match scheme.to_ascii_lowercase().as_str() {
+            "http" | "https" => rest.strip_prefix("//").is_some_and(names_a_host),
+            "mailto" => !rest.is_empty(),
+            _ => false,
+        };
+        opens.then(|| Self(url.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn names_a_host(after_slashes: &str) -> bool {
+    let authority = after_slashes
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let address = authority.rsplit('@').next().unwrap_or_default();
+    let host = match address.strip_prefix('[') {
+        Some(v6) => v6.split(']').next(),
+        None => address.split(':').next(),
+    };
+    host.is_some_and(|host| !host.is_empty())
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum TextEntry {
+    MayPaste,
+    KeystrokesOnly,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl TextEntry {
+    fn for_node(node: Option<&UiNode>) -> Self {
+        if node.is_some_and(|n| n.secure) {
+            Self::KeystrokesOnly
+        } else {
+            Self::MayPaste
+        }
     }
 }
 
@@ -316,10 +376,6 @@ fn target(windows: &[WindowInfo]) -> Result<&WindowInfo> {
     Ok(first)
 }
 
-fn contains(r: Rect, p: Point) -> bool {
-    p.x >= r.x && p.y >= r.y && p.x.abs_diff(r.x) < r.w && p.y.abs_diff(r.y) < r.h
-}
-
 fn display_rect(d: &DisplayInfo) -> Rect {
     Rect::new(
         d.origin_x,
@@ -329,7 +385,7 @@ fn display_rect(d: &DisplayInfo) -> Rect {
     )
 }
 
-fn is_non_occluding_overlay(w: &WindowInfo) -> bool {
+pub fn is_non_occluding_overlay(w: &WindowInfo) -> bool {
     if w.is_own || w.owner_name.eq_ignore_ascii_case("starfall-overlay") {
         return true;
     }
@@ -342,7 +398,7 @@ fn is_non_occluding_overlay(w: &WindowInfo) -> bool {
 fn topmost_occluder(windows: &[WindowInfo], point: Point) -> Option<&WindowInfo> {
     windows
         .iter()
-        .find(|w| !is_non_occluding_overlay(w) && contains(w.bounds, point))
+        .find(|w| !is_non_occluding_overlay(w) && w.bounds.contains(point))
 }
 
 fn is_other_starfall_hud(w: &WindowInfo) -> bool {
@@ -376,7 +432,7 @@ fn blocked_desktop_wide(
     windows: &[WindowInfo],
     point: Point,
 ) -> Option<ExecOutcome> {
-    if !displays.iter().any(|d| contains(display_rect(d), point)) {
+    if !displays.iter().any(|d| display_rect(d).contains(point)) {
         return Some(ExecOutcome::refused(format!(
             "point ({},{}) is outside active display bounds",
             point.x, point.y
@@ -393,11 +449,7 @@ fn blocked_desktop_wide(
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
-fn inspect_point_excluded(
-    windows: &[WindowInfo],
-    point: Point,
-    target_app: Option<&str>,
-) -> bool {
+fn inspect_point_excluded(windows: &[WindowInfo], point: Point, target_app: Option<&str>) -> bool {
     if target_app.is_some_and(|a| excluded(a, &[])) {
         return true;
     }
@@ -462,24 +514,17 @@ fn keystrokes_for_secure_fields<'a>(
     }
 }
 
-fn center(bounds: Rect) -> Point {
-    Point {
-        x: bounds.x.saturating_add((bounds.w / 2) as i32),
-        y: bounds.y.saturating_add((bounds.h / 2) as i32),
-    }
-}
-
 fn points(cmd: &ActionCommand, node: Option<&UiNode>) -> Vec<Point> {
     use ActionCommand::*;
     if let Some(n) = node {
-        return vec![center(n.bounds)];
+        return vec![n.bounds.center()];
     }
     match *cmd {
         Click { x, y, .. } | DoubleClick { x, y } | Move { x, y } | Scroll { x, y, .. } => {
             vec![Point { x, y }]
         }
         Drag { x1, y1, x2, y2 } => vec![Point { x: x1, y: y1 }, Point { x: x2, y: y2 }],
-        Inspect { rect } => vec![center(rect)],
+        Inspect { rect } => vec![rect.center()],
         _ => Vec::new(),
     }
 }
@@ -560,9 +605,11 @@ impl ExecOutcome {
         use ActionCommand::*;
         let mut out = Self::success("local", points(cmd, node).last().copied());
         match cmd {
-            Say { text } | Note { text } | Done { summary: text } | Fail { reason: text } | AskUser { prompt: text } => {
-                out.local_note = Some(text.clone())
-            }
+            Say { text }
+            | Note { text }
+            | Done { summary: text }
+            | Fail { reason: text }
+            | AskUser { prompt: text } => out.local_note = Some(text.clone()),
             Wait { ms } if mode != InputMode::DryRun => {
                 std::thread::sleep(std::time::Duration::from_millis((*ms).into()))
             }
@@ -725,6 +772,53 @@ mod tests {
     }
 
     #[test]
+    fn only_web_and_mail_addresses_are_openable() {
+        for (raw, opened) in [
+            ("http://a.test", "http://a.test"),
+            (
+                " HTTPS://a.test/x?y=1&z=2|calc ",
+                "HTTPS://a.test/x?y=1&z=2|calc",
+            ),
+            ("\thttps://user@[::1]:8080/\n", "https://user@[::1]:8080/"),
+            ("mailto:a@b.test?subject=hi", "mailto:a@b.test?subject=hi"),
+        ] {
+            assert_eq!(
+                OpenableUrl::parse(raw).as_ref().map(OpenableUrl::as_str),
+                Some(opened),
+                "{raw:?}"
+            );
+        }
+        for raw in [
+            "",
+            "file:///etc/passwd",
+            "-aTerminal",
+            " -aTerminal",
+            "--help",
+            "javascript:alert(1)",
+            "ssh://host",
+            "ms-settings:",
+            "x-apple.systempreferences:com.apple.preference",
+            "calc.exe",
+            "C:\\Windows\\notepad.exe",
+            "https:",
+            "https:calc",
+            "https://",
+            "https:///C:/x",
+            "https://?q",
+            "https://:80/",
+            "https://user@/",
+            "https://a.test/ b",
+            "https://a.test/\" --flag",
+            "https://a.test/'x",
+            "https://a.test/\r\nx",
+            "https://a.test/\u{0}",
+            "mailto:",
+        ] {
+            assert_eq!(OpenableUrl::parse(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
     fn a_secure_field_is_never_filled_through_the_clipboard() {
         let node = |secure| UiNode {
             ref_id: "@e1".into(),
@@ -768,7 +862,11 @@ mod tests {
         let a = snapshot(&win, display.clone(), base_nodes.clone(), 1, 100)?;
         let b = snapshot(&win, display.clone(), base_nodes, 99, 9999)?;
         assert_eq!(a.hash.len(), 16);
-        assert!(a.hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            a.hash
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
         assert_eq!(a.hash, b.hash);
         assert_eq!(a.nodes[1].value, None);
 
@@ -817,7 +915,10 @@ mod tests {
 
         let secure_summary = inspect_summary(&sample_node("@e2", true, Some("leaked-secret")));
         assert_eq!(secure_summary.get("value"), None);
-        assert_eq!(secure_summary.get("secure").map(String::as_str), Some("true"));
+        assert_eq!(
+            secure_summary.get("secure").map(String::as_str),
+            Some("true")
+        );
         assert!(!format!("{secure_summary:?}").contains("leaked-secret"));
         Ok(())
     }

@@ -1,4 +1,5 @@
 use crate::change_gate::{ChangeGate, PixelFormat, Pixels};
+use crate::transform::DisplayTransform;
 use crate::{ax_coverage, diff_trees, normalize_and_hash, render_delta, tile};
 use anyhow::{Context, Result};
 use sf_protocol::{PerceptionPacket, PerceptionTier, Rect, UiDelta, UiRole, UiTreeSnapshot};
@@ -12,34 +13,17 @@ const JPEG_QUALITY: u8 = 80;
 const WINDOW_PAD_PT: f64 = 8.0;
 
 pub fn active_window_crop(tree: &UiTreeSnapshot, frame_w: u32, frame_h: u32) -> Option<Rect> {
-    if frame_w == 0 || frame_h == 0 {
-        return None;
-    }
-    let disp = &tree.display;
-    if !disp.width_pt.is_finite()
-        || !disp.height_pt.is_finite()
-        || disp.width_pt <= 0.0
-        || disp.height_pt <= 0.0
-    {
-        return None;
-    }
+    let transform = DisplayTransform::new(&tree.display, [frame_w, frame_h])?;
     let win = tree
         .nodes
         .iter()
         .filter(|n| matches!(n.role, UiRole::Window | UiRole::Dialog) && n.bounds.area() > 0)
         .max_by_key(|n| (n.focused, n.bounds.area()))?;
-    let sx = frame_w as f64 / disp.width_pt as f64;
-    let sy = frame_h as f64 / disp.height_pt as f64;
-    let x0_pt = (win.bounds.x as f64 - disp.origin_x as f64) - WINDOW_PAD_PT;
-    let y0_pt = (win.bounds.y as f64 - disp.origin_y as f64) - WINDOW_PAD_PT;
-    let x1_pt =
-        (win.bounds.x as f64 + win.bounds.w as f64 - disp.origin_x as f64) + WINDOW_PAD_PT;
-    let y1_pt =
-        (win.bounds.y as f64 + win.bounds.h as f64 - disp.origin_y as f64) + WINDOW_PAD_PT;
-    let px0 = (x0_pt * sx).floor().clamp(0.0, frame_w as f64) as i32;
-    let py0 = (y0_pt * sy).floor().clamp(0.0, frame_h as f64) as i32;
-    let px1 = (x1_pt * sx).ceil().clamp(0.0, frame_w as f64) as i32;
-    let py1 = (y1_pt * sy).ceil().clamp(0.0, frame_h as f64) as i32;
+    let [x0, y0, x1, y1] = transform.frame_edges(win.bounds, WINDOW_PAD_PT);
+    let px0 = x0.floor().clamp(0.0, frame_w as f64) as i32;
+    let py0 = y0.floor().clamp(0.0, frame_h as f64) as i32;
+    let px1 = x1.ceil().clamp(0.0, frame_w as f64) as i32;
+    let py1 = y1.ceil().clamp(0.0, frame_h as f64) as i32;
     if px1 <= px0 || py1 <= py0 {
         return None;
     }

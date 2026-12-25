@@ -2,9 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 fn main() {
-    let manifest_dir = PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"),
-    );
+    let manifest_dir =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
     let theme_dir = std::env::var_os("DEP_SF_UI_THEME_SLINT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir.join("../sf-ui-theme/ui"));

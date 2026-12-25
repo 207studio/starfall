@@ -11,7 +11,8 @@ Before dispatching any command—whether planned by an LLM, replayed from `Skill
 
 - **Two-pass verification**: Semantic and `@mN` targets are assessed **before** resolution and **again after** resolving to a concrete AX node or screen coordinate so a benign-looking label can never resolve onto a protected or irreversible control.
 - **EN/KO irreversible confirmation (`SafetyAction::Confirm`)**: Actions targeting send, post, publish, submit, delete, remove, pay, purchase, checkout, transfer, wire, grant, `전송`, `발송`, `게시`, `등록`, `삭제`, `결제`, `구매`, `송금`, `이체`, or `승인` require explicit human approval via `ConfirmBroker` with a bounded timeout (`confirm_timeout_ms`), and Starfall verifies the live UI tree hash did not change during the confirmation window (`Target changed during confirmation`).
-- **Destructive shell denylist (`SafetyAction::Deny`)**: Case-insensitive, token-aware filtering denies destructive commands (`rm -rf`, `mkfs`, `dd`, `shutdown`, `reboot`, `sudo`, `chmod 777`, piped remote execution such as `curl ... | sh`, destructive git force pushes, etc.).
+- **Destructive shell denylist (`SafetyAction::Deny`)**: Case-insensitive, token-aware matching in both POSIX and `cmd` quoting denies recursive deletion (`rm -r`, `rd /s`, `del /s`), disk and system changes (`mkfs`, `dd if=`, `format C:`, `diskutil erase…`, `csrutil disable`, `reg delete`), `sudo`, `shutdown`, `reboot`, `chmod 777`, `curl`/`wget` piped into a shell, and git force pushes. It applies to shell commands and to typed or pasted text. It is a static list, not a complete one.
+- **Shell is opt-in per task**: The `auto` step profile picks `gui` or `browser` and never `shell`; the shell profile runs only when requested explicitly.
 
 ### Secure Field Protection & Pixel Masking
 - Any AX node marked `secure = true` (password inputs, PIN fields, secure text areas) has its value stripped before entering `UiTreeSnapshot`, `PerceptionPacket`, prompt builders, audit receipts, or WebSocket events.
@@ -35,7 +36,8 @@ Before dispatching any command—whether planned by an LLM, replayed from `Skill
 - `sf-engine` stderr diagnostics retain only a bounded tail with bearer tokens redacted even when split across read chunk boundaries.
 
 ### Multi-Tenant Server Isolation (`sf-runtime::constellation`)
-- When mounted over HTTP/WebSocket (`starfall serve` or `mounted_router`), `ConstellationAuthPolicy` enforces per-workspace and per-owner (`Principal`) scoping on runs, confirmations, stops, pauses, checkpoints, and WebSocket event streams.
+- `starfall serve` is loopback-only: it refuses any other bind address and checks `Host` and `Origin` as a DNS-rebinding guard.
+- Hosts that embed `mounted_router` supply a `HostAuthorizer`, and its `Principal` scopes runs, confirmations, stops, pauses, checkpoints, and WebSocket event streams per workspace and owner.
 - Audit receipts (`AuditReceipt`) pair every `Intent` and `Result` dispatch with sequence numbers and tree hashes without logging raw typed text or screenshot pixels.
 
 ---
@@ -43,6 +45,7 @@ Before dispatching any command—whether planned by an LLM, replayed from `Skill
 ## 2. Known Platform Caveats (Honest)
 
 - **Local shell execution**: Inline `shell` commands run with the invoking user's OS privileges filtered by `SafetyGate`'s static denylist—not an OS kernel sandbox. Pass `--no-shell` if you want strict GUI-only execution without shell access, or pair Starfall with a sandboxed harness such as [Aether](https://github.com/207studio-founder/aether) (`--sandbox strict`).
+- **Secure-field masking scope**: Masking covers the accessibility tree of the scanned app, up to the node limit (1,500 nodes). Secure fields in other visible apps, or beyond that limit, are not masked.
 - **Wayland**: Compositors do not reveal window positions. If a password manager or an excluded app is open, Starfall blacks out the whole captured display, and an open password manager also blocks coordinate clicks.
 - **Accessibility / Screen Recording permissions**: Desktop control inherently requires OS accessibility permissions granted explicitly by the host user. Starfall never attempts to bypass OS permission dialogs or system protections.
 

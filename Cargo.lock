@@ -4043,7 +4043,6 @@ dependencies = [
  "serde_json",
  "sf-engine",
  "sf-os",
- "sf-overlay",
  "sf-protocol",
  "sf-runtime",
  "tokio",
@@ -4087,6 +4086,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
+ "sf-engine",
  "sf-os",
  "sf-overlay",
  "sf-protocol",
@@ -4171,8 +4171,6 @@ dependencies = [
 name = "sf-safety"
 version = "0.1.0"
 dependencies = [
- "serde",
- "serde_json",
  "sf-protocol",
 ]
 
@@ -4181,9 +4179,6 @@ name = "sf-script"
 version = "0.1.0"
 dependencies = [
  "regex",
- "sf-execution",
- "sf-os",
- "sf-perception",
  "sf-protocol",
  "unicode-normalization",
 ]
@@ -4191,6 +4186,10 @@ dependencies = [
 [[package]]
 name = "sf-ui-theme"
 version = "0.1.0"
+dependencies = [
+ "i-slint-core",
+ "slint",
+]
 
 [[package]]
 name = "sha1"

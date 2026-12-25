@@ -1,6 +1,6 @@
 import { SfTheme } from "theme.slint";
 
-export enum SfIcon { pencil, send, stop, pin, unpin, close, undo, trash, chevron-up, chevron-down, bolt, sun, moon, grip, check, power, sliders }
+export enum SfIcon { pencil, send, stop, pin, close, undo, trash, chevron-up, chevron-down, bolt, sun, moon, grip, power, sliders }
 
 component LineArt inherits Path {
     in property <length> box;
@@ -50,7 +50,7 @@ export component SfGlyph {
     }
     if root.icon == SfIcon.pencil : SolidArt {
         box: root.size;
-        tone: root.color.with-alpha(root.color.alpha * 0.6);
+        tone: root.color.transparentize(0.4);
         commands: "M 11.27 19.28 L 19.28 11.27 L 19.56 16.1 L 16.1 19.56 Z";
     }
     if root.icon == SfIcon.send : LineArt {
@@ -68,11 +68,6 @@ export component SfGlyph {
         box: root.size;
         tone: root.color;
         commands: "M 8 4 L 16 4 M 9.5 4 L 9.5 10 L 6.5 14.5 L 17.5 14.5 L 14.5 10 L 14.5 4 M 12 14.5 L 12 20";
-    }
-    if root.icon == SfIcon.unpin : LineArt {
-        box: root.size;
-        tone: root.color;
-        commands: "M 10 4 L 16 4 M 14.5 4 L 14.5 10 L 17.5 14.5 M 9.5 10 L 6.5 14.5 L 14.5 14.5 M 12 14.5 L 12 20 M 4 4 L 20 20";
     }
     if root.icon == SfIcon.close : LineArt {
         box: root.size;
@@ -122,12 +117,6 @@ export component SfGlyph {
         box: root.size;
         tone: root.color;
         commands: "M 10.7 6 A 1.7 1.7 0 1 1 7.3 6 A 1.7 1.7 0 1 1 10.7 6 Z M 16.7 6 A 1.7 1.7 0 1 1 13.3 6 A 1.7 1.7 0 1 1 16.7 6 Z M 10.7 12 A 1.7 1.7 0 1 1 7.3 12 A 1.7 1.7 0 1 1 10.7 12 Z M 16.7 12 A 1.7 1.7 0 1 1 13.3 12 A 1.7 1.7 0 1 1 16.7 12 Z M 10.7 18 A 1.7 1.7 0 1 1 7.3 18 A 1.7 1.7 0 1 1 10.7 18 Z M 16.7 18 A 1.7 1.7 0 1 1 13.3 18 A 1.7 1.7 0 1 1 16.7 18 Z";
-    }
-    if root.icon == SfIcon.check : LineArt {
-        box: root.size;
-        tone: root.color;
-        weight: 2.1;
-        commands: "M 5 12.25 L 10 17.25 L 19 6.75";
     }
     if root.icon == SfIcon.power : LineArt {
         box: root.size;

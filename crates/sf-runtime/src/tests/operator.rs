@@ -1,5 +1,5 @@
 use super::*;
-use crate::{brain::rebind_confirmed_target, DispatchShield};
+use crate::{DispatchShield, brain::rebind_confirmed_target};
 use std::{fs, path::PathBuf, sync::Mutex};
 
 mod provenance;
@@ -223,9 +223,11 @@ async fn a_handoff_nobody_can_answer_stops_and_a_dry_run_does_not_wait() -> Resu
     )
     .await??;
     assert_eq!(dry.state, RunState::Done, "{dry:?}");
-    assert!(!drain(&mut events)
-        .iter()
-        .any(|event| matches!(event, SessionEvent::HumanInputRequired { .. })));
+    assert!(
+        !drain(&mut events)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::HumanInputRequired { .. }))
+    );
     let act = brain.act(
         ActionCommand::AskUser {
             prompt: "one step".into(),
@@ -363,6 +365,15 @@ struct JournalDesktop {
 }
 
 impl OsBackend for JournalDesktop {
+    fn window_positions_are_known(&self) -> bool {
+        self.mock.window_positions_are_known()
+    }
+    fn keyboard_focus(&self) -> Result<sf_os::WindowInfo> {
+        self.mock.keyboard_focus()
+    }
+    fn cursor_point(&self) -> Result<sf_protocol::Point> {
+        self.mock.cursor_point()
+    }
     fn os_name(&self) -> &'static str {
         "mock"
     }

@@ -1,12 +1,10 @@
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::VecDeque,
-    fs,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+use crate::{
+    now_ms,
+    store::{JsonStore, Persisted},
 };
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::{collections::VecDeque, path::PathBuf};
 
 const MAX_MEMO_ENTRIES: usize = 64;
 const MAX_PROMPT_MEMOS: usize = 8;
@@ -63,18 +61,14 @@ struct MemoDisk {
     next_seq: u64,
 }
 
-#[derive(Clone, Default)]
-pub struct MemoStore {
-    inner: Arc<Mutex<MemoDisk>>,
-    path: Option<PathBuf>,
+impl Persisted for MemoDisk {
+    fn bound(&mut self) {
+        self.entries.truncate(MAX_MEMO_ENTRIES);
+    }
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
+#[derive(Clone, Default)]
+pub struct MemoStore(JsonStore<MemoDisk>);
 
 fn clean_text(raw: &str) -> String {
     raw.split_whitespace()
@@ -107,12 +101,8 @@ impl MemoStore {
         Self::default()
     }
 
-    pub fn with_path(path: PathBuf) -> Self {
-        let disk = Self::load_file(&path).unwrap_or_default();
-        Self {
-            inner: Arc::new(Mutex::new(disk)),
-            path: Some(path),
-        }
+    pub fn with_path(path: PathBuf) -> Result<Self> {
+        Ok(Self(JsonStore::open(path)?))
     }
 
     pub fn default_path() -> Option<PathBuf> {
@@ -122,147 +112,100 @@ impl MemoStore {
         Some(home.join(".cache").join("starfall").join("memo.json"))
     }
 
-    fn load_file(path: &Path) -> Result<MemoDisk> {
-        let raw = fs::read_to_string(path)?;
-        let mut disk: MemoDisk = serde_json::from_str(&raw)?;
-        disk.entries.truncate(MAX_MEMO_ENTRIES);
-        Ok(disk)
-    }
-
-    fn persist(&self, snapshot: &MemoDisk) -> Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(snapshot)?;
-        fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, path).with_context(|| format!("failed to persist {}", path.display()))?;
-        Ok(())
-    }
-
     pub fn add(
         &self,
         kind: MemoKind,
         text: &str,
         pinned: bool,
         source_app: Option<&str>,
-    ) -> Option<MemoEntry> {
+    ) -> Result<Option<MemoEntry>> {
         let cleaned = clean_text(text);
         if cleaned.is_empty() || contains_sensitive_secret(&cleaned) {
-            return None;
+            return Ok(None);
         }
+        let source_app = source_app
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let now = now_ms();
-        let (entry, snapshot) = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard
+        let entry = self.0.update(|disk| {
+            if let Some(existing) = disk
                 .entries
                 .iter_mut()
                 .find(|e| e.kind == kind && e.text == cleaned)
             {
                 existing.updated_ms = now;
                 existing.pinned |= pinned;
-                if let Some(app) = source_app.map(str::trim).filter(|s| !s.is_empty()) {
-                    existing.source_app = Some(app.to_owned());
+                if source_app.is_some() {
+                    existing.source_app = source_app;
                 }
-                let updated = existing.clone();
-                (updated, guard.clone())
-            } else {
-                guard.next_seq = guard.next_seq.saturating_add(1);
-                let id = format!("m-{}-{}", now, guard.next_seq);
-                let entry = MemoEntry {
-                    id,
-                    kind,
-                    text: cleaned,
-                    pinned,
-                    source_app: source_app
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                    created_ms: now,
-                    updated_ms: now,
-                };
-                guard.entries.push_front(entry.clone());
-                while guard.entries.len() > MAX_MEMO_ENTRIES {
-                    if let Some(pos) = guard.entries.iter().rposition(|e| !e.pinned) {
-                        guard.entries.remove(pos);
-                    } else {
-                        guard.entries.pop_back();
-                    }
-                }
-                (entry, guard.clone())
+                return existing.clone();
             }
-        };
-        let _ = self.persist(&snapshot);
-        Some(entry)
+            disk.next_seq = disk.next_seq.saturating_add(1);
+            let entry = MemoEntry {
+                id: format!("m-{}-{}", now, disk.next_seq),
+                kind,
+                text: cleaned,
+                pinned,
+                source_app,
+                created_ms: now,
+                updated_ms: now,
+            };
+            disk.entries.push_front(entry.clone());
+            while disk.entries.len() > MAX_MEMO_ENTRIES {
+                if let Some(pos) = disk.entries.iter().rposition(|e| !e.pinned) {
+                    disk.entries.remove(pos);
+                } else {
+                    disk.entries.pop_back();
+                }
+            }
+            entry
+        })?;
+        Ok(Some(entry))
     }
 
-    pub fn toggle_pin(&self, id: &str) -> Option<bool> {
-        let (pinned, snapshot) = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.entries.iter_mut().find(|e| e.id == id)?;
+    pub fn toggle_pin(&self, id: &str) -> Result<Option<bool>> {
+        self.0.update(|disk| {
+            let entry = disk.entries.iter_mut().find(|e| e.id == id)?;
             entry.pinned = !entry.pinned;
             entry.updated_ms = now_ms();
-            (entry.pinned, guard.clone())
-        };
-        let _ = self.persist(&snapshot);
-        Some(pinned)
+            Some(entry.pinned)
+        })
     }
 
-    pub fn edit(&self, id: &str, new_text: &str) -> bool {
+    pub fn edit(&self, id: &str, new_text: &str) -> Result<bool> {
         let cleaned = clean_text(new_text);
         if cleaned.is_empty() || contains_sensitive_secret(&cleaned) {
-            return false;
+            return Ok(false);
         }
-        let snapshot = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = guard.entries.iter_mut().find(|e| e.id == id) else {
+        self.0.update(|disk| {
+            let Some(entry) = disk.entries.iter_mut().find(|e| e.id == id) else {
                 return false;
             };
             entry.text = cleaned;
             entry.updated_ms = now_ms();
-            guard.clone()
-        };
-        let _ = self.persist(&snapshot);
-        true
+            true
+        })
     }
 
-    pub fn delete(&self, id: &str) -> bool {
-        let snapshot = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let before = guard.entries.len();
-            guard.entries.retain(|e| e.id != id);
-            if guard.entries.len() == before {
-                return false;
-            }
-            guard.clone()
-        };
-        let _ = self.persist(&snapshot);
-        true
+    pub fn delete(&self, id: &str) -> Result<bool> {
+        self.0.update(|disk| {
+            let before = disk.entries.len();
+            disk.entries.retain(|e| e.id != id);
+            disk.entries.len() != before
+        })
     }
 
-    pub fn clear_unpinned(&self) {
-        let snapshot = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.entries.retain(|e| e.pinned);
-            guard.clone()
-        };
-        let _ = self.persist(&snapshot);
+    pub fn clear_unpinned(&self) -> Result<()> {
+        self.0.update(|disk| disk.entries.retain(|e| e.pinned))
     }
 
-    pub fn clear_all(&self) {
-        let snapshot = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.entries.clear();
-            guard.clone()
-        };
-        let _ = self.persist(&snapshot);
+    pub fn clear_all(&self) -> Result<()> {
+        self.0.update(|disk| disk.entries.clear())
     }
 
     pub fn list(&self) -> Vec<MemoEntry> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.0.read();
         let mut out: Vec<MemoEntry> = guard.entries.iter().cloned().collect();
         out.sort_by(|a, b| {
             b.pinned
@@ -273,11 +216,7 @@ impl MemoStore {
     }
 
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .len()
+        self.0.read().entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -314,34 +253,44 @@ impl MemoStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn add_pin_edit_delete_and_persist_round_trip() {
-        let dir = std::env::temp_dir().join(format!(
-            "sf-memo-test-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sf-memo-test-{}-{}", std::process::id(), now_ms()));
         let path = dir.join("memo.json");
-        let store = MemoStore::with_path(path.clone());
+        let store = MemoStore::with_path(path.clone()).unwrap();
 
         let m1 = store
-            .add(MemoKind::Finding, "Auth token expires in 60s", true, Some("Antigravity"))
+            .add(
+                MemoKind::Finding,
+                "Auth token expires in 60s",
+                true,
+                Some("Antigravity"),
+            )
+            .unwrap()
             .unwrap();
         let m2 = store
             .add(MemoKind::Note, "Use hstn for cargo builds", false, None)
+            .unwrap()
             .unwrap();
-        assert!(store.add(MemoKind::Note, "Bearer secret-token-123", false, None).is_none());
+        assert!(
+            store
+                .add(MemoKind::Note, "Bearer secret-token-123", false, None)
+                .unwrap()
+                .is_none()
+        );
 
         assert_eq!(store.len(), 2);
         let prompt = store.format_prompt_context().unwrap();
         assert!(prompt.contains("[PIN] [finding] (Antigravity) Auth token expires in 60s"));
         assert!(prompt.contains("[note] Use hstn for cargo builds"));
 
-        assert!(store.edit(&m2.id, "Always run hstn cargo test"));
-        assert_eq!(store.toggle_pin(&m2.id), Some(true));
+        assert!(store.edit(&m2.id, "Always run hstn cargo test").unwrap());
+        assert_eq!(store.toggle_pin(&m2.id).unwrap(), Some(true));
 
-        let reloaded = MemoStore::with_path(path.clone());
+        let reloaded = MemoStore::with_path(path.clone()).unwrap();
         assert_eq!(reloaded.len(), 2);
         assert!(
             reloaded
@@ -350,11 +299,11 @@ mod tests {
                 .any(|e| e.id == m2.id && e.pinned && e.text == "Always run hstn cargo test")
         );
 
-        assert!(reloaded.delete(&m1.id));
+        assert!(reloaded.delete(&m1.id).unwrap());
         assert_eq!(reloaded.len(), 1);
-        reloaded.clear_unpinned();
+        reloaded.clear_unpinned().unwrap();
         assert_eq!(reloaded.len(), 1);
-        reloaded.clear_all();
+        reloaded.clear_all().unwrap();
         assert!(reloaded.is_empty());
 
         let _ = fs::remove_dir_all(dir);
@@ -365,9 +314,12 @@ mod tests {
         let store = MemoStore::new();
         let pinned = store
             .add(MemoKind::Finding, "Critical invariant", true, None)
+            .unwrap()
             .unwrap();
         for i in 0..(MAX_MEMO_ENTRIES + 12) {
-            store.add(MemoKind::Note, &format!("ephemeral note {i}"), false, None);
+            store
+                .add(MemoKind::Note, &format!("ephemeral note {i}"), false, None)
+                .unwrap();
         }
         assert_eq!(store.len(), MAX_MEMO_ENTRIES);
         assert!(store.list().iter().any(|e| e.id == pinned.id && e.pinned));

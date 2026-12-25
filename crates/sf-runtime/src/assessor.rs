@@ -64,7 +64,10 @@ fn deterministic(passed: bool, reason: &str, evidence: Vec<String>) -> Assessmen
     }
 }
 
-pub fn assess_deterministic(cond: &PostCondition, ev: &EvidenceBundle) -> Option<AssessmentVerdict> {
+pub fn assess_deterministic(
+    cond: &PostCondition,
+    ev: &EvidenceBundle,
+) -> Option<AssessmentVerdict> {
     let mut checks = Vec::new();
     if let Some(zero) = cond.expected_exit_zero {
         checks.push((
@@ -149,9 +152,7 @@ pub fn parse_assessor_reply(reply: &str) -> AssessmentVerdict {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
-    let (word, reason) = line
-        .split_once(char::is_whitespace)
-        .unwrap_or((line, ""));
+    let (word, reason) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let word = word.trim_matches(|c: char| !c.is_ascii_alphabetic());
     let passed = word.eq_ignore_ascii_case("pass");
     AssessmentVerdict {

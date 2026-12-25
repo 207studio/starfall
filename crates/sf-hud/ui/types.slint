@@ -19,6 +19,20 @@ export struct MarkRow {
     note: string,
 }
 
+export global CardMetrics {
+    in property <length> width;
+    in property <length> edge-margin;
+    in property <length> padding;
+    in property <length> header-height;
+    in property <length> section-gap;
+    in property <length> row-height;
+    in property <length> row-gap;
+    in property <int> visible-rows;
+    in property <length> summary-height;
+    in property <length> footer-height;
+    in property <length> badge-radius;
+}
+
 export global HudMetrics {
     out property <length> bar-width: 560px;
     out property <length> bar-height: 56px;

@@ -1,9 +1,9 @@
 #[cfg(unix)]
 use crate::AuditPhase;
 use crate::{
-    BrainConfig, ConfirmBroker, HostAuthPolicy, MemoryReceiptSink, Principal,
-    RuntimeState, StarfallBrain, mcp, mounted_router, mounted_routes, run_benchmarks,
-    starfall_router, starfall_routes,
+    BrainConfig, ConfirmBroker, HostAuthPolicy, MemoryReceiptSink, Principal, RuntimeState,
+    StarfallBrain, mcp, mounted_router, mounted_routes, run_benchmarks, starfall_router,
+    starfall_routes,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -117,6 +117,15 @@ struct PrivateDesktop {
 const SECRET: &str = "sensitive-password-987";
 
 impl OsBackend for PrivateDesktop {
+    fn window_positions_are_known(&self) -> bool {
+        self.mock.window_positions_are_known()
+    }
+    fn keyboard_focus(&self) -> Result<sf_os::WindowInfo> {
+        self.mock.keyboard_focus()
+    }
+    fn cursor_point(&self) -> Result<sf_protocol::Point> {
+        self.mock.cursor_point()
+    }
     fn os_name(&self) -> &'static str {
         "private"
     }
@@ -349,8 +358,6 @@ fn benchmarks_materialize_work_and_enforce_the_frame_budget() -> Result<()> {
     assert!(report.parser_safety_ref_per_command.median_us > 0.0);
     assert!(report.dirty_jpeg_bytes < report.full_jpeg_bytes);
     assert!(report.dirty_estimated_tokens < report.full_estimated_tokens);
-    assert_eq!(report.ring_frames_pushed, 500);
-    assert!((8_000_000..=8 * 1024 * 1024).contains(&report.ring_peak_payload_bytes));
     assert!((1..=2).contains(&report.first_run_clicks.starfall_doctor));
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
@@ -918,9 +925,9 @@ async fn mounted_routes_enforce_auth_json_404_and_ws_reauthorization() -> Result
             &self,
             headers: &axum::http::HeaderMap,
             host: Option<&str>,
-            operation: &str,
+            operation: crate::Operation,
         ) -> Result<Principal, crate::AuthError> {
-            if operation == "decisions.write" && self.revoked.load(Ordering::SeqCst) {
+            if operation == crate::Operation::Decide && self.revoked.load(Ordering::SeqCst) {
                 return Err(crate::AuthError::Forbidden);
             }
             self.policy.authorize(headers, host, operation)
@@ -985,32 +992,6 @@ async fn confirmations_are_single_use_and_cancelled_waiters_are_closed() -> Resu
     broker.confirm("first", true);
     broker.cancel_all();
     assert!(second.await.is_err());
-    Ok(())
-}
-
-#[test]
-fn constellation_manifests_feed_the_injected_registry_when_present() -> Result<()> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../constellation-v2/crates/cst-exec/engines");
-    if !dir.try_exists()? {
-        return Ok(());
-    }
-    let registry = EngineRegistry::load_constellation_dir(&dir)?;
-    assert_eq!(registry.get("codex").unwrap().args, ["app-server"]);
-    let brain = StarfallBrain::with_registry(
-        Arc::new(MockOsBackend::new()),
-        BrainConfig::default(),
-        registry.subscription_only(),
-    );
-    let available = brain.doctor_report().engines;
-    assert!(
-        available
-            .iter()
-            .any(|e| e.id == "codex" && e.transport == EngineTransport::JsonRpc)
-    );
-    assert!(available.iter().all(|e| e.subscription_zero_token
-        && e.transport != EngineTransport::DirectHttp
-        && e.id != "demo"));
     Ok(())
 }
 
@@ -1082,7 +1063,10 @@ respond() {
             })
         }
 
-        fn with_backend(script: &str, backend: Arc<dyn OsBackend>) -> Result<(PathBuf, Arc<StarfallBrain>)> {
+        fn with_backend(
+            script: &str,
+            backend: Arc<dyn OsBackend>,
+        ) -> Result<(PathBuf, Arc<StarfallBrain>)> {
             let (log, registry) = Self::build_registry(script)?;
             let sink = Arc::new(MemoryReceiptSink::new());
             let brain = StarfallBrain::with_registry(backend, BrainConfig::default(), registry)
@@ -1425,7 +1409,10 @@ respond 'done \"deep done\"'
 "#,
         )?;
         let mut events = fake.brain.subscribe();
-        let mut req = task("open app then verify step; compare state", InputMode::Background);
+        let mut req = task(
+            "open app then verify step; compare state",
+            InputMode::Background,
+        );
         req.max_turns = 2;
         req.max_turns_hard = Some(6);
         let status = fake.run_req(req).await?;
@@ -1458,7 +1445,10 @@ done
         let cap_status = capped.run_req(cap_req).await?;
         assert_eq!(cap_status.state, RunState::Stopped, "{cap_status:?}");
         assert_eq!(cap_status.turn, 4);
-        assert_eq!(cap_status.stop_reason, Some(StopReason::TurnBudgetExhausted));
+        assert_eq!(
+            cap_status.stop_reason,
+            Some(StopReason::TurnBudgetExhausted)
+        );
         assert_eq!(cap_status.resumable, Some(true));
         let mut saved = false;
         while let Ok(ev) = cap_events.try_recv() {
@@ -1680,24 +1670,27 @@ esac
             can_write: true,
             can_approve: true,
         };
-        let sample = |run_id: &str, task_name: &str, stop_reason: StopReason| sf_protocol::RunCheckpoint {
-            run_id: run_id.into(),
-            task: task_name.into(),
-            mode: InputMode::Background,
-            engine: "demo".into(),
-            model: None,
-            target_app: None,
-            turn: 1,
-            allocated_turns: 4,
-            hard_max_turns: 8,
-            commands_executed: 1,
-            tokens_used: 100,
-            max_context_tokens: 24_000,
-            confirmed_steps: vec![],
-            notes: vec![],
-            last_tree_hash: None,
-            stop_reason: Some(stop_reason),
-        };
+        let sample =
+            |run_id: &str, task_name: &str, stop_reason: StopReason| sf_protocol::RunCheckpoint {
+                run_id: run_id.into(),
+                task: task_name.into(),
+                mode: InputMode::Background,
+                engine: "demo".into(),
+                model: None,
+                target_app: None,
+                turn: 1,
+                allocated_turns: 4,
+                hard_max_turns: 8,
+                commands_executed: 1,
+                tokens_used: 100,
+                max_context_tokens: 24_000,
+                confirmed_steps: vec![],
+                notes: vec![],
+                last_tree_hash: None,
+                stop_reason: Some(stop_reason),
+                step_profile: sf_protocol::StepProfile::Gui,
+                computer_id: None,
+            };
 
         brain.save_checkpoint(
             owner_a.clone(),
@@ -1777,7 +1770,9 @@ esac
             )
             .await?;
         assert_eq!(
-            brain.lookup_checkpoint(Some("parent-id"), &owner_a)?.stop_reason,
+            brain
+                .lookup_checkpoint(Some("parent-id"), &owner_a)?
+                .stop_reason,
             Some(StopReason::UserPaused)
         );
         client
@@ -1792,7 +1787,8 @@ esac
     }
 
     #[tokio::test]
-    async fn active_run_id_reservation_is_atomic_released_and_owner_buckets_prevent_eviction() -> Result<()> {
+    async fn active_run_id_reservation_is_atomic_released_and_owner_buckets_prevent_eviction()
+    -> Result<()> {
         let desktop = Arc::new(PrivateDesktop::default());
         let brain = Arc::new(StarfallBrain::new(desktop.clone(), BrainConfig::default()));
         assert_eq!(brain.active_reserved_run_ids(), 0);
@@ -1851,7 +1847,11 @@ esac
             engine: Some("does-not-exist".into()),
             ..task("hello", InputMode::DryRun)
         };
-        assert!(brain.prepare(unknown_engine_req, None, owner_a.clone()).is_err());
+        assert!(
+            brain
+                .prepare(unknown_engine_req, None, owner_a.clone())
+                .is_err()
+        );
         assert_eq!(desktop.releases.load(Ordering::SeqCst), 0);
         assert_eq!(brain.active_reserved_run_ids(), 0);
 
@@ -1872,15 +1872,14 @@ esac
             notes: vec![],
             last_tree_hash: None,
             stop_reason: Some(stop_reason),
+            step_profile: sf_protocol::StepProfile::Gui,
+            computer_id: None,
         };
         brain.save_checkpoint(
             owner_a.clone(),
             sample("alice-paused", StopReason::UserPaused),
         );
-        brain.save_checkpoint(
-            owner_a.clone(),
-            sample("alice-done", StopReason::Completed),
-        );
+        brain.save_checkpoint(owner_a.clone(), sample("alice-done", StopReason::Completed));
         for i in 0..80 {
             brain.save_checkpoint(
                 owner_b.clone(),
@@ -1888,7 +1887,9 @@ esac
             );
         }
         assert_eq!(
-            brain.lookup_checkpoint(Some("alice-paused"), &owner_a)?.run_id,
+            brain
+                .lookup_checkpoint(Some("alice-paused"), &owner_a)?
+                .run_id,
             "alice-paused"
         );
         assert_eq!(
@@ -2002,7 +2003,8 @@ esac
     }
 
     #[tokio::test]
-    async fn checkpoint_lineage_tombstones_workspace_isolation_and_pause_terminal_races() -> Result<()> {
+    async fn checkpoint_lineage_tombstones_workspace_isolation_and_pause_terminal_races()
+    -> Result<()> {
         let (_, brain) = setup(5);
         let alice = Principal {
             workspace_id: "workspace".into(),
@@ -2042,6 +2044,8 @@ esac
             notes: vec![],
             last_tree_hash: None,
             stop_reason: Some(stop_reason),
+            step_profile: sf_protocol::StepProfile::Gui,
+            computer_id: None,
         };
 
         brain.save_checkpoint(alice.clone(), cp("r1-paused", StopReason::UserPaused));
@@ -2110,9 +2114,7 @@ esac
             .save_checkpoint(alice.clone(), cp("prior-paused", StopReason::UserPaused));
         let mut denied_req = task("safety deny", InputMode::Background);
         denied_req.engine = Some("fake".into());
-        let denied_run = denied_cli
-            .brain
-            .prepare(denied_req, None, alice.clone())?;
+        let denied_run = denied_cli.brain.prepare(denied_req, None, alice.clone())?;
         let denied_status = denied_cli.brain.run(denied_run, None).await;
         assert_eq!(denied_status.state, RunState::Failed);
         assert_eq!(denied_status.stop_reason, Some(StopReason::SafetyDenied));
@@ -2136,6 +2138,15 @@ esac
     }
 
     impl OsBackend for HookedBackend {
+        fn window_positions_are_known(&self) -> bool {
+            self.mock.window_positions_are_known()
+        }
+        fn keyboard_focus(&self) -> Result<sf_os::WindowInfo> {
+            self.mock.keyboard_focus()
+        }
+        fn cursor_point(&self) -> Result<sf_protocol::Point> {
+            self.mock.cursor_point()
+        }
         fn os_name(&self) -> &'static str {
             self.mock.os_name()
         }
@@ -2177,7 +2188,8 @@ esac
     }
 
     #[tokio::test]
-    async fn cleanup_failure_and_terminal_pause_races_preserve_non_resumable_states() -> Result<()> {
+    async fn cleanup_failure_and_terminal_pause_races_preserve_non_resumable_states() -> Result<()>
+    {
         let alice = Principal {
             workspace_id: "workspace".into(),
             subject: "alice".into(),
@@ -2187,8 +2199,10 @@ esac
         };
         let hooked_deny = Arc::new(HookedBackend::default());
         hooked_deny.fail_release.store(true, Ordering::SeqCst);
-        let (deny_log, deny_brain) =
-            FakeCli::with_backend(r#"receive; respond 'type @e3 \"secret\"'"#, hooked_deny.clone())?;
+        let (deny_log, deny_brain) = FakeCli::with_backend(
+            r#"receive; respond 'type @e3 \"secret\"'"#,
+            hooked_deny.clone(),
+        )?;
         *hooked_deny.pause_on_release.lock().unwrap() = Some(deny_brain.clone());
         let mut deny_req = task("safety deny cleanup fail", InputMode::Background);
         deny_req.engine = Some("fake".into());
@@ -2213,8 +2227,10 @@ esac
 
         let hooked_done = Arc::new(HookedBackend::default());
         hooked_done.fail_release.store(true, Ordering::SeqCst);
-        let (done_log, done_brain) =
-            FakeCli::with_backend(r#"receive; respond 'done \"finished\"'"#, hooked_done.clone())?;
+        let (done_log, done_brain) = FakeCli::with_backend(
+            r#"receive; respond 'done \"finished\"'"#,
+            hooked_done.clone(),
+        )?;
         *hooked_done.pause_on_release.lock().unwrap() = Some(done_brain.clone());
         done_brain.save_checkpoint(
             alice.clone(),
@@ -2235,6 +2251,8 @@ esac
                 notes: vec![],
                 last_tree_hash: None,
                 stop_reason: Some(StopReason::UserPaused),
+                step_profile: sf_protocol::StepProfile::Gui,
+                computer_id: None,
             },
         );
         let mut done_req = task("done cleanup fail", InputMode::Background);
@@ -2271,7 +2289,7 @@ esac
             &self,
             headers: &axum::http::HeaderMap,
             _host: Option<&str>,
-            operation: &str,
+            operation: crate::Operation,
         ) -> std::result::Result<Principal, crate::AuthError> {
             let token = headers
                 .get(axum::http::header::AUTHORIZATION)
@@ -2285,10 +2303,9 @@ esac
                 .get(token)
                 .ok_or(crate::AuthError::Unauthorized)?;
             let allowed = match operation {
-                "starfall.read" => principal.can_read,
-                "starfall.write" => principal.can_write,
-                "decisions.write" => principal.can_approve,
-                _ => false,
+                crate::Operation::Read => principal.can_read,
+                crate::Operation::Write => principal.can_write,
+                crate::Operation::Decide => principal.can_approve,
             };
             allowed
                 .then(|| principal.clone())
@@ -2297,7 +2314,8 @@ esac
     }
 
     #[tokio::test]
-    async fn ws_sentinel_filtering_cross_workspace_cap_idle_stop_and_status_precedence() -> Result<()> {
+    async fn ws_sentinel_filtering_cross_workspace_cap_idle_stop_and_status_precedence()
+    -> Result<()> {
         let fake = FakeCli::new(
             r#"
 receive
@@ -2328,10 +2346,7 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
         .into();
         let strict_client = Client::start(mounted_router(
             Arc::new(RuntimeState::new(fake.brain.clone())),
-            Arc::new(HostAuthPolicy::authenticated(
-                "workspace",
-                tokens.clone(),
-            )),
+            Arc::new(HostAuthPolicy::authenticated("workspace", tokens.clone())),
         ));
         strict_client.api("doctor", foreign, None, 401).await?;
 
@@ -2439,7 +2454,10 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
         fake.brain.stop()?;
         for sock in [&mut other_ws, &mut foreign_ws] {
             let ev = read_event(sock).await?;
-            assert_eq!(ev["event"], "killed", "expected only killed fence, got {ev}");
+            assert_eq!(
+                ev["event"], "killed",
+                "expected only killed fence, got {ev}"
+            );
         }
 
         let pause_cli = FakeCli::new("receive; exec sleep 60")?;
@@ -2471,6 +2489,8 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
             notes: vec![],
             last_tree_hash: None,
             stop_reason: Some(StopReason::UserPaused),
+            step_profile: sf_protocol::StepProfile::Gui,
+            computer_id: None,
         };
         pause_cli
             .brain
@@ -2488,12 +2508,18 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
                 .save_checkpoint(ws_b_owner, cp(&format!("ws-b-paused-{i}")));
         }
         assert_eq!(
-            pause_cli.brain.lookup_checkpoint(Some("ws-a-paused"), &ws_a)?.run_id,
+            pause_cli
+                .brain
+                .lookup_checkpoint(Some("ws-a-paused"), &ws_a)?
+                .run_id,
             "ws-a-paused"
         );
 
         let demo_desktop = Arc::new(PrivateDesktop::default());
-        let demo_brain = Arc::new(StarfallBrain::new(demo_desktop.clone(), BrainConfig::default()));
+        let demo_brain = Arc::new(StarfallBrain::new(
+            demo_desktop.clone(),
+            BrainConfig::default(),
+        ));
         let demo_policy = Arc::new(MultiWorkspaceAuthorizer {
             tokens: [
                 ("owner", "workspace", "alice", true, true),
@@ -2530,7 +2556,10 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
             .await?;
         let owner_confirm = socket_event(&mut demo_owner, "confirmation_required").await?;
         let other_confirm = socket_event(&mut demo_other, "confirmation_required").await?;
-        assert_eq!(owner_confirm["confirmation_id"], other_confirm["confirmation_id"]);
+        assert_eq!(
+            owner_confirm["confirmation_id"],
+            other_confirm["confirmation_id"]
+        );
         assert!(
             timeout(Duration::from_millis(200), read_event(&mut demo_foreign))
                 .await
@@ -2541,7 +2570,9 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
             socket_event(&mut demo_other, "rejected").await?["reason"],
             "Permission denied"
         );
-        demo_client.api("resume", OWNER, Some(json!({})), 409).await?;
+        demo_client
+            .api("resume", OWNER, Some(json!({})), 409)
+            .await?;
         demo_client.api("stop", OWNER, Some(json!({})), 200).await?;
         let _ = socket_event(&mut demo_owner, "killed").await?;
         loop {
@@ -2583,7 +2614,8 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
     }
 
     #[tokio::test]
-    async fn done_tombstones_never_evict_paused_owners_or_workspaces_and_preflight_start_matches_state() -> Result<()> {
+    async fn done_tombstones_never_evict_paused_owners_or_workspaces_and_preflight_start_matches_state()
+    -> Result<()> {
         let (_, brain) = setup(5);
         let paused_cp = |id: &str| RunCheckpoint {
             run_id: id.into(),
@@ -2602,6 +2634,8 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
             notes: vec![],
             last_tree_hash: None,
             stop_reason: Some(StopReason::UserPaused),
+            step_profile: sf_protocol::StepProfile::Gui,
+            computer_id: None,
         };
         let done_cp = |id: &str| RunCheckpoint {
             stop_reason: Some(StopReason::Completed),
@@ -2793,6 +2827,8 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
             notes: vec![],
             last_tree_hash: None,
             stop_reason: Some(reason),
+            step_profile: sf_protocol::StepProfile::Gui,
+            computer_id: None,
         };
         let mk_owner = |ws: &str, sub: &str| Principal {
             workspace_id: ws.into(),
@@ -2887,6 +2923,8 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
             notes: vec![],
             last_tree_hash: None,
             stop_reason: Some(reason),
+            step_profile: sf_protocol::StepProfile::Gui,
+            computer_id: None,
         };
         let mk_owner = |sub: &str| Principal {
             workspace_id: "workspace-p2b".into(),
@@ -2923,7 +2961,9 @@ respond 'note \"ws-note-sentinel\"\ntype @e1 \"ws-type-sentinel\"\ndone \"ws-don
             Err(crate::brain::CheckpointError::NotFound)
         );
         assert_eq!(
-            brain.lookup_checkpoint(Some("retry-cp"), &retry_owner)?.run_id,
+            brain
+                .lookup_checkpoint(Some("retry-cp"), &retry_owner)?
+                .run_id,
             "retry-cp"
         );
         Ok(())
@@ -2976,15 +3016,26 @@ mod next_wave {
     #[test]
     fn step_profiles_classify_deterministically_and_scope_tools() {
         for (text, expected) in [
-            ("Open https://example.com and read the title", StepProfile::Browser),
+            (
+                "Open https://example.com and read the title",
+                StepProfile::Browser,
+            ),
             ("switch to the second tab", StepProfile::Browser),
             ("브라우저에서 검색", StepProfile::Browser),
             ("웹 페이지 확인", StepProfile::Browser),
-            ("cargo test the workspace", StepProfile::Shell),
-            ("git status then commit", StepProfile::Shell),
-            ("run it in the Terminal", StepProfile::Shell),
-            ("파일 정리", StepProfile::Shell),
-            ("빌드 후 테스트", StepProfile::Shell),
+            ("cargo test the workspace", StepProfile::Gui),
+            ("git status then commit", StepProfile::Gui),
+            ("run it in the Terminal", StepProfile::Gui),
+            ("파일 정리", StepProfile::Gui),
+            ("빌드 후 테스트", StepProfile::Gui),
+            (
+                "Reply to the unread emails from Alice in Mail",
+                StepProfile::Gui,
+            ),
+            ("Format the table with random domain data", StepProfile::Gui),
+            ("open HTTP://example.com", StepProfile::Browser),
+            ("see (https://example.com)", StepProfile::Browser),
+            ("browser에서 확인", StepProfile::Browser),
             ("Find Jev in Directory", StepProfile::Gui),
             ("Click the Save button", StepProfile::Gui),
         ] {
@@ -3010,7 +3061,10 @@ mod next_wave {
         assert!(browser.contains("open") && browser.contains("fill"));
         assert!(shell.contains("run \"command\""));
         for narrow in [browser, shell] {
-            assert!(!narrow.contains("@eN") && !narrow.contains("press"), "{narrow}");
+            assert!(
+                !narrow.contains("@eN") && !narrow.contains("press"),
+                "{narrow}"
+            );
         }
         assert!(!shell.contains("open") && !browser.contains("run "));
     }
@@ -3043,8 +3097,16 @@ mod next_wave {
         };
         let fail = assess_deterministic(&strict, &failed_exit).unwrap();
         assert!(!fail.passed && fail.tier == AssessmentTier::Deterministic);
-        assert!(!assess_deterministic(&PostCondition::default(), &failed_exit).unwrap().passed);
-        assert!(assess_deterministic(&PostCondition::default(), &changed).unwrap().passed);
+        assert!(
+            !assess_deterministic(&PostCondition::default(), &failed_exit)
+                .unwrap()
+                .passed
+        );
+        assert!(
+            assess_deterministic(&PostCondition::default(), &changed)
+                .unwrap()
+                .passed
+        );
 
         let hash_only = PostCondition {
             expected_tree_hash_change: true,
@@ -3066,7 +3128,11 @@ mod next_wave {
             expected_file_receipt: Some("report.txt".into()),
             ..Default::default()
         };
-        assert!(!assess_deterministic(&missing_receipt, &stale).unwrap().passed);
+        assert!(
+            !assess_deterministic(&missing_receipt, &stale)
+                .unwrap()
+                .passed
+        );
         assert!(assess_deterministic(&PostCondition::default(), &stale).is_none());
 
         let bare = CompletionGate::default().assess(None, "task", &stale);
@@ -3089,10 +3155,11 @@ mod next_wave {
             assert!(!gate.assess(None, "task", &stale).passed);
             assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
         }
-        let strict_gate = CompletionGate::new(hash_only).with_assessor(Arc::new(CountingAssessor {
-            calls: AtomicUsize::new(0),
-            pass: true,
-        }));
+        let strict_gate =
+            CompletionGate::new(hash_only).with_assessor(Arc::new(CountingAssessor {
+                calls: AtomicUsize::new(0),
+                pass: true,
+            }));
         assert!(!strict_gate.assess(Some(&binding), "task", &stale).passed);
     }
 
@@ -3165,7 +3232,10 @@ mod next_wave {
         }
         spans.sort();
         assert_eq!(peak.load(Ordering::SeqCst), 1);
-        assert!(spans.windows(2).all(|pair| pair[0].1 <= pair[1].0), "{spans:?}");
+        assert!(
+            spans.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "{spans:?}"
+        );
         assert!(table.active_holders().is_empty());
 
         let barrier = Arc::new(Barrier::new(2));
@@ -3182,7 +3252,8 @@ mod next_wave {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn different_computers_and_non_gui_profiles_overlap() -> Result<()> {
         let table = DisplayLockTable::new();
-        let spawn_pair = |a: (StepProfile, &'static str, u32), b: (StepProfile, &'static str, u32)| {
+        let spawn_pair = |a: (StepProfile, &'static str, u32),
+                          b: (StepProfile, &'static str, u32)| {
             let barrier = Arc::new(Barrier::new(2));
             let first = tokio::spawn(locked_step(table.clone(), a.0, a.1, a.2, barrier.clone()));
             let second = tokio::spawn(locked_step(table.clone(), b.0, b.1, b.2, barrier));
@@ -3194,17 +3265,29 @@ mod next_wave {
             }
         };
         let both = vec![("mac-a".to_owned(), 0), ("mac-b".to_owned(), 0)];
-        let (a, b) = spawn_pair((StepProfile::Gui, "mac-a", 0), (StepProfile::Gui, "mac-b", 0)).await?;
+        let (a, b) = spawn_pair(
+            (StepProfile::Gui, "mac-a", 0),
+            (StepProfile::Gui, "mac-b", 0),
+        )
+        .await?;
         assert_eq!((a, b), (both.clone(), both));
         let displays = vec![("mac-a".to_owned(), 0), ("mac-a".to_owned(), 1)];
-        let (a, b) = spawn_pair((StepProfile::Gui, "mac-a", 0), (StepProfile::Gui, "mac-a", 1)).await?;
+        let (a, b) = spawn_pair(
+            (StepProfile::Gui, "mac-a", 0),
+            (StepProfile::Gui, "mac-a", 1),
+        )
+        .await?;
         assert_eq!((a, b), (displays.clone(), displays));
         let only_gui = vec![("mac-a".to_owned(), 0)];
         for other in [StepProfile::Shell, StepProfile::Browser] {
             let (a, b) = spawn_pair((StepProfile::Gui, "mac-a", 0), (other, "mac-a", 0)).await?;
             assert_eq!((a, b), (only_gui.clone(), only_gui.clone()));
         }
-        let (a, b) = spawn_pair((StepProfile::Shell, "mac-a", 0), (StepProfile::Browser, "mac-a", 0)).await?;
+        let (a, b) = spawn_pair(
+            (StepProfile::Shell, "mac-a", 0),
+            (StepProfile::Browser, "mac-a", 0),
+        )
+        .await?;
         assert!(a.is_empty() && b.is_empty());
         assert!(table.active_holders().is_empty());
         Ok(())
@@ -3294,6 +3377,13 @@ respond() {
             }
         }
 
+        fn shell_request(cli: &Cli, text: &str) -> TaskRunRequest {
+            TaskRunRequest {
+                step_profile: Some(StepProfile::Shell),
+                ..cli.request(text)
+            }
+        }
+
         async fn run(brain: &StarfallBrain, req: TaskRunRequest) -> Result<TaskRunStatus> {
             timeout(Duration::from_secs(10), brain.run_task(req, None)).await?
         }
@@ -3370,22 +3460,35 @@ respond() {
             )
             .await?;
             assert_eq!(status.state, RunState::Failed, "{status:?}");
-            assert!(status.error.unwrap_or_default().contains("Completion rejected"));
+            assert!(
+                status
+                    .error
+                    .unwrap_or_default()
+                    .contains("Completion rejected")
+            );
             assert_eq!(cli.counts()?, (1, 1));
 
             let cli = Cli::new("codex", &assessed("PASS never consulted"))?;
             let ungated = run(&cli.brain(), cli.request("Search Directory")).await?;
             assert_eq!(ungated.state, RunState::Done, "{ungated:?}");
 
-            let cli = Cli::new("codex", r#"receive; respond 'done \"all tests pass\"'; receive; respond 'done \"really\"'"#)?;
+            let cli = Cli::new(
+                "codex",
+                r#"receive; respond 'done \"all tests pass\"'; receive; respond 'done \"really\"'"#,
+            )?;
             let shell = Arc::new(MockShellExecutor::default());
             let brain = cli
                 .brain()
                 .with_shell_executor(shell.clone())
                 .with_completion_gate(CompletionGate::default().with_max_replans(1));
-            let status = run(&brain, cli.request("cargo test the workspace")).await?;
+            let status = run(&brain, shell_request(&cli, "cargo test the workspace")).await?;
             assert_eq!(status.state, RunState::Failed, "{status:?}");
-            assert!(status.error.unwrap_or_default().contains("Completion rejected"));
+            assert!(
+                status
+                    .error
+                    .unwrap_or_default()
+                    .contains("Completion rejected")
+            );
             assert!(shell.calls().is_empty());
             assert_eq!(cli.counts()?, (1, 2));
             Ok(())
@@ -3419,7 +3522,7 @@ esac"#,
                 .brain()
                 .with_shell_executor(shell.clone())
                 .with_completion_gate(gate);
-            let status = run(&brain, cli.request("cargo test the workspace")).await?;
+            let status = run(&brain, shell_request(&cli, "cargo test the workspace")).await?;
             assert_eq!(status.state, RunState::Done, "{status:?}");
             assert_eq!(status.summary, "suffix ok");
             assert_eq!(
@@ -3581,10 +3684,12 @@ respond 'open \"http://127.0.0.1:4207/v1/cards\"\ndone \"opened\"'"#,
                             actual: req.origin.clone(),
                         });
                     }
-                    self.filled
-                        .lock()
-                        .unwrap()
-                        .push(format!("{}:{}:{}", req.target, req.slot.as_str(), self.secret));
+                    self.filled.lock().unwrap().push(format!(
+                        "{}:{}:{}",
+                        req.target,
+                        req.slot.as_str(),
+                        self.secret
+                    ));
                     Ok(FillReceipt {
                         slot: req.slot,
                         origin: req.origin.clone(),
@@ -3671,10 +3776,13 @@ respond 'open \"http://127.0.0.1:4207/v1/cards\"\ndone \"opened\"'"#,
 
         #[tokio::test]
         async fn shell_profile_keeps_destructive_command_deny() -> Result<()> {
-            let cli = Cli::new("codex", r#"receive; respond 'run \"csrutil disable\"\ndone \"off\"'"#)?;
+            let cli = Cli::new(
+                "codex",
+                r#"receive; respond 'run \"csrutil disable\"\ndone \"off\"'"#,
+            )?;
             let shell = Arc::new(MockShellExecutor::default());
             let brain = cli.brain().with_shell_executor(shell.clone());
-            let status = run(&brain, cli.request("cargo clean the workspace")).await?;
+            let status = run(&brain, shell_request(&cli, "cargo clean the workspace")).await?;
             assert_eq!(status.state, RunState::Failed, "{status:?}");
             assert_eq!(status.stop_reason, Some(StopReason::SafetyDenied));
             assert!(shell.calls().is_empty());
@@ -3694,7 +3802,11 @@ respond 'open \"http://127.0.0.1:4207/v1/cards\"\ndone \"opened\"'"#,
         }
 
         impl ShellExecutor for WatchingExecutor {
-            fn run(&self, command: &str) -> Result<StepReceipt> {
+            fn run(
+                &self,
+                command: &str,
+                _cancel: &std::sync::atomic::AtomicBool,
+            ) -> Result<StepReceipt> {
                 self.observe(command)
             }
         }
@@ -3711,8 +3823,16 @@ respond 'open \"http://127.0.0.1:4207/v1/cards\"\ndone \"opened\"'"#,
             let held = table.acquire_gui("mac-a", 3).await;
             let holder = vec![("mac-a".to_owned(), 3)];
             for (text, reply, profile) in [
-                ("git status of the repo", r#"run \"git status\"\ndone \"clean\""#, StepProfile::Shell),
-                ("Open https://example.com", r#"open \"https://example.com\"\ndone \"opened\""#, StepProfile::Browser),
+                (
+                    "git status of the repo",
+                    r#"run \"git status\"\ndone \"clean\""#,
+                    StepProfile::Shell,
+                ),
+                (
+                    "Open https://example.com",
+                    r#"open \"https://example.com\"\ndone \"opened\""#,
+                    StepProfile::Browser,
+                ),
             ] {
                 let cli = Cli::new("claude-code", &format!("receive; respond '{reply}'"))?;
                 let watcher = Arc::new(WatchingExecutor {
@@ -3725,7 +3845,8 @@ respond 'open \"http://127.0.0.1:4207/v1/cards\"\ndone \"opened\"'"#,
                     .with_display("mac-a", 3)
                     .with_shell_executor(watcher.clone())
                     .with_browser_executor(watcher.clone());
-                let req = cli.request(text);
+                let mut req = cli.request(text);
+                req.step_profile = (profile == StepProfile::Shell).then_some(profile);
                 assert_eq!(brain.step_profile(&req)?, profile);
                 let status = run(&brain, req).await?;
                 assert_eq!(status.state, RunState::Done, "{status:?}");
@@ -3787,11 +3908,8 @@ esac"#,
             )?;
             let backend = Arc::new(MockOsBackend::new());
             backend.set_occluder(true);
-            let brain = StarfallBrain::with_registry(
-                backend,
-                BrainConfig::default(),
-                cli.registry.clone(),
-            );
+            let brain =
+                StarfallBrain::with_registry(backend, BrainConfig::default(), cli.registry.clone());
             let mut req = cli.request("Open Calculator and finish");
             req.mode = InputMode::Drive;
             let status = run(&brain, req).await?;
@@ -3828,6 +3946,15 @@ esac"#,
         }
 
         impl OsBackend for ShiftingBackend {
+            fn window_positions_are_known(&self) -> bool {
+                self.inner.window_positions_are_known()
+            }
+            fn keyboard_focus(&self) -> Result<sf_os::WindowInfo> {
+                self.inner.keyboard_focus()
+            }
+            fn cursor_point(&self) -> Result<sf_protocol::Point> {
+                self.inner.cursor_point()
+            }
             fn os_name(&self) -> &'static str {
                 self.inner.os_name()
             }
@@ -4075,6 +4202,15 @@ esac"#,
                 clicks: std::sync::atomic::AtomicUsize,
             }
             impl OsBackend for ModalBackend {
+                fn window_positions_are_known(&self) -> bool {
+                    self.inner.window_positions_are_known()
+                }
+                fn keyboard_focus(&self) -> Result<sf_os::WindowInfo> {
+                    self.inner.keyboard_focus()
+                }
+                fn cursor_point(&self) -> Result<sf_protocol::Point> {
+                    self.inner.cursor_point()
+                }
                 fn os_name(&self) -> &'static str {
                     self.inner.os_name()
                 }
@@ -4119,7 +4255,10 @@ esac"#,
                 fn release_all(&self) -> Result<()> {
                     self.inner.release_all()
                 }
-                fn fast_window_probe(&self, target_app: Option<&str>) -> Option<sf_os::WindowProbe> {
+                fn fast_window_probe(
+                    &self,
+                    target_app: Option<&str>,
+                ) -> Option<sf_os::WindowProbe> {
                     self.inner.fast_window_probe(target_app)
                 }
             }
@@ -4208,7 +4347,10 @@ esac"#,
             req2.mode = InputMode::Drive;
             let status2 = run(&brain, req2).await?;
             assert_eq!(status2.state, RunState::Done, "{status2:?}");
-            assert!(status2.summary.contains("Replayed verified skill"), "{status2:?}");
+            assert!(
+                status2.summary.contains("Replayed verified skill"),
+                "{status2:?}"
+            );
             assert_eq!(status2.commands_executed, 2);
             assert_eq!(cli.counts()?, (1, 1));
 
@@ -4244,8 +4386,8 @@ esac"#,
         }
 
         #[tokio::test]
-        async fn inline_open_app_batch_continues_semantic_actions_and_guards_stale_refs() -> Result<()>
-        {
+        async fn inline_open_app_batch_continues_semantic_actions_and_guards_stale_refs()
+        -> Result<()> {
             let batch_cli = Cli::new(
                 "claude-code",
                 r#"receive
@@ -4296,6 +4438,15 @@ esac"#,
                 captures: std::sync::atomic::AtomicUsize,
             }
             impl OsBackend for DelayedChangeBackend {
+                fn window_positions_are_known(&self) -> bool {
+                    self.inner.window_positions_are_known()
+                }
+                fn keyboard_focus(&self) -> Result<sf_os::WindowInfo> {
+                    self.inner.keyboard_focus()
+                }
+                fn cursor_point(&self) -> Result<sf_protocol::Point> {
+                    self.inner.cursor_point()
+                }
                 fn os_name(&self) -> &'static str {
                     self.inner.os_name()
                 }
@@ -4411,7 +4562,7 @@ esac"#,
                 "Use hstn for cargo",
                 true,
                 Some("Antigravity"),
-            );
+            )?;
             let brain = StarfallBrain::with_registry(
                 Arc::new(MockOsBackend::new()),
                 BrainConfig::default(),
@@ -4435,6 +4586,15 @@ esac"#,
         async fn default_run_never_stops_on_artificial_context_token_ceiling() -> Result<()> {
             struct HugeTreeBackend(Arc<MockOsBackend>);
             impl OsBackend for HugeTreeBackend {
+                fn window_positions_are_known(&self) -> bool {
+                    self.0.window_positions_are_known()
+                }
+                fn keyboard_focus(&self) -> Result<sf_os::WindowInfo> {
+                    self.0.keyboard_focus()
+                }
+                fn cursor_point(&self) -> Result<sf_protocol::Point> {
+                    self.0.cursor_point()
+                }
                 fn os_name(&self) -> &'static str {
                     self.0.os_name()
                 }
@@ -4813,4 +4973,5 @@ respond 'done \"deployed\"'"#,
 }
 
 #[cfg(unix)]
+mod guards;
 mod operator;

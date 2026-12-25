@@ -6,3 +6,7 @@ license = "Apache-2.0"
 links = "sf_ui_theme"
 
 [dependencies]
+
+[dev-dependencies]
+i-slint-core = { version = "=1.19.1", default-features = false, features = ["std"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }

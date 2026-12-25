@@ -1,4 +1,3 @@
-
 use crate::locate::{Locator, resolve_in};
 use crate::text::{count, cut, in_row, jlen, line, norm, path, q, row_line, shown_name, tail};
 use crate::{Node, Tree, is_leaf};
@@ -10,13 +9,43 @@ fn inline<H>(t: &Tree<H>, i: usize) -> Option<String> {
         return None;
     }
     let role = t.role(kids[0]);
-    let small = |k: usize| t.role(k) == role && !t.name(k).is_empty() && jlen(t.name(k)) <= 16 && t.kids(k).is_empty() && t.value(k).is_none_or(str::is_empty);
+    let small = |k: usize| {
+        t.role(k) == role
+            && !t.name(k).is_empty()
+            && jlen(t.name(k)) <= 16
+            && t.kids(k).is_empty()
+            && t.value(k).is_none_or(str::is_empty)
+    };
     if !is_leaf(role) || !kids.iter().all(|&k| small(k)) {
         return None;
     }
-    let names: Vec<String> = kids.iter().map(|&k| format!("{}{}", t.name(k), if t.state(k).selected || t.state(k).checked == Some(true) { "*" } else { "" })).collect();
-    let name = if t.name(i).is_empty() { String::new() } else { format!(" {}", q(t.name(i))) };
-    let text = format!("{}{} {} {}s: {}", t.role(i), name, kids.len(), role, names.join(", "));
+    let names: Vec<String> = kids
+        .iter()
+        .map(|&k| {
+            format!(
+                "{}{}",
+                t.name(k),
+                if t.state(k).selected || t.state(k).checked == Some(true) {
+                    "*"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+    let name = if t.name(i).is_empty() {
+        String::new()
+    } else {
+        format!(" {}", q(t.name(i)))
+    };
+    let text = format!(
+        "{}{} {} {}s: {}",
+        t.role(i),
+        name,
+        kids.len(),
+        role,
+        names.join(", ")
+    );
     (jlen(&text) <= 220).then_some(text)
 }
 
@@ -34,11 +63,28 @@ fn folded<H>(t: &Tree<H>, i: usize) -> String {
         }
     }
     let rows = t.kids(i).iter().filter(|&&k| t.role(k) == "row").count();
-    let what = if rows >= 3 { format!("{rows} rows") } else { format!("{} controls", count(t, i)) };
-    let shown = labels.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-    let name = if t.name(i).is_empty() { String::new() } else { format!(" {}", q(&cut(t.name(i), 40))) };
+    let what = if rows >= 3 {
+        format!("{rows} rows")
+    } else {
+        format!("{} controls", count(t, i))
+    };
+    let shown = labels
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let name = if t.name(i).is_empty() {
+        String::new()
+    } else {
+        format!(" {}", q(&cut(t.name(i), 40)))
+    };
     let more = if labels.len() > 3 { ", …" } else { "" };
-    let listed = if shown.is_empty() { String::new() } else { format!(": {shown}{more}") };
+    let listed = if shown.is_empty() {
+        String::new()
+    } else {
+        format!(": {shown}{more}")
+    };
     format!("{}{} ({what}{listed})", t.role(i), name)
 }
 
@@ -56,7 +102,12 @@ fn render<H>(t: &Tree<H>, i: usize, depth: usize, closed: &HashSet<usize>, out: 
     if let Some(one) = inline(t, i) {
         return out.push(format!("{pad}{one}"));
     }
-    out.push(format!("{pad}{}{}{}", t.role(i), shown_name(t, i, 40), tail(t, i, 60)));
+    out.push(format!(
+        "{pad}{}{}{}",
+        t.role(i),
+        shown_name(t, i, 40),
+        tail(t, i, 60)
+    ));
     for &k in t.kids(i) {
         render(t, k, depth + 1, closed, out);
     }
@@ -75,7 +126,7 @@ pub(crate) fn outline_in<H>(t: &Tree<H>, budget: usize, scope: Option<&Locator>)
     let mut top = 0;
     if let Some(scope) = scope {
         match resolve_in(t, scope) {
-            Err(why) => return why,
+            Err(why) => return why.to_string(),
             Ok((node, _)) => top = node,
         }
         while t.kids(top).is_empty() {
@@ -84,7 +135,10 @@ pub(crate) fn outline_in<H>(t: &Tree<H>, budget: usize, scope: Option<&Locator>)
                 None => break,
             }
         }
-    } else if let Some(front) = t.walk(0).find(|&n| t.role(n) == "dialog" && t.state(n).modal) {
+    } else if let Some(front) = t
+        .walk(0)
+        .find(|&n| t.role(n) == "dialog" && t.state(n).modal)
+    {
         top = front;
     }
     let mut closed = HashSet::new();
@@ -107,7 +161,9 @@ pub(crate) fn outline_in<H>(t: &Tree<H>, budget: usize, scope: Option<&Locator>)
             }
             let mut part = Vec::new();
             render(t, n, 0, &closed, &mut part);
-            let saves = jlen(&part.join("\n")) as i64 + (part.len() as i64 - 1) * depth_of(t, n, top) as i64 - jlen(&folded(t, n)) as i64;
+            let saves = jlen(&part.join("\n")) as i64
+                + (part.len() as i64 - 1) * depth_of(t, n, top) as i64
+                - jlen(&folded(t, n)) as i64;
             if saves >= over && saves < least {
                 enough = Some(n);
                 least = saves;
@@ -133,7 +189,11 @@ pub fn find<H>(root: &Node<H>, words: &str, k: usize) -> String {
 }
 
 pub(crate) fn find_in<H>(t: &Tree<H>, words: &str, k: usize) -> String {
-    let terms: Vec<String> = norm(words).split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let terms: Vec<String> = norm(words)
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
     let mut hits: Vec<(f64, usize)> = Vec::new();
     for n in t.walk(0).skip(1) {
         let role = t.role(n);
@@ -167,11 +227,32 @@ pub(crate) fn find_in<H>(t: &Tree<H>, words: &str, k: usize) -> String {
         .take(k)
         .enumerate()
         .map(|(i, &(_, n))| {
-            let said = if t.role(n) == "row" { row_line(t, n) } else { line(t, n) };
+            let said = if t.role(n) == "row" {
+                row_line(t, n)
+            } else {
+                line(t, n)
+            };
             let p = path(t, n);
-            format!("{} {said}{}", i + 1, if p.is_empty() { String::new() } else { format!(" — {p}") })
+            format!(
+                "{} {said}{}",
+                i + 1,
+                if p.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {p}")
+                }
+            )
         })
         .collect();
-    let more = if hits.len() > k { format!("\n+{} more; use more words", hits.len() - k) } else { String::new() };
-    format!("find {}: {}\n{}{more}", q(words), hits.len(), shown.join("\n"))
+    let more = if hits.len() > k {
+        format!("\n+{} more; use more words", hits.len() - k)
+    } else {
+        String::new()
+    };
+    format!(
+        "find {}: {}\n{}{more}",
+        q(words),
+        hits.len(),
+        shown.join("\n")
+    )
 }

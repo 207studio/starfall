@@ -13,6 +13,7 @@ pub mod profile;
 pub mod readiness;
 pub mod server;
 pub mod skill_cache;
+mod store;
 
 pub use adaptive::{
     ABSOLUTE_MAX_CONTEXT_TOKENS, ABSOLUTE_MAX_TURNS, AdaptiveBudget, BudgetDecision,
@@ -30,7 +31,7 @@ pub use decider::{DoneCheck, LocalDecider};
 pub use dispatch_shield::{DispatchShield, RaisedShield};
 pub use host_auth::{
     AccessMode, AuditPhase, AuditReceipt, AuthError, HostAuthPolicy, HostAuthorizer,
-    MemoryReceiptSink, Principal, ReceiptSink,
+    MemoryReceiptSink, Operation, Principal, ReceiptSink,
 };
 pub use human_input::{HumanInputBroker, PendingHumanInput};
 pub use intent::RunIntent;
@@ -48,11 +49,17 @@ pub use sf_execution::{
     AllowAllSurfacePolicy, DenyAllSecretFiller, DesktopLease, DesktopLeaseGuard,
     DesktopLeaseStartGuard, DisplayLockGuard, DisplayLockTable, FrameAudience, FrameSource,
     LatchAdmit, LatchRecord, LatchStore, LeaseConflict, LeaseKind, LeaseOwner, MemoryLatchStore,
-    NoopLatchStore, ScopedOsBackend, SecretFiller, SurfacePolicy, SurfaceVerdict, TakeoverMonitor,
-    mask_rects, mask_secure_fields, pointer_taken_over,
+    ScopedOsBackend, SecretFiller, SurfacePolicy, SurfaceVerdict, mask_rects, mask_secure_fields,
 };
 pub use sf_overlay::{OverlayCommand, OverlayHandle, OverlayPhase};
 pub use skill_cache::{SkillCache, SkillRecord, normalize_task_key};
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 #[cfg(test)]
 mod tests;

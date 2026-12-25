@@ -39,7 +39,7 @@
 
 [![Watch Starfall Live Uncut Meta-Demo — Starfall attaching a video on X by itself](./docs/media/starfall-hero.jpg)](./docs/media/starfall-live-attach.mp4)
 
-> **Meta-Inception:** Watch **[`docs/media/starfall-live-attach.mp4`](./docs/media/starfall-live-attach.mp4)** (`1080p30 · 29 s · 2.2 MB`) — recorded live on macOS with zero manual clicks while **Starfall** opens X compose, types Korean + emoji + URLs, opens macOS `Add media`, triggers `Cmd+Shift+G`, and attaches [`starfall-reveal.mp4`](./docs/media/starfall-reveal.mp4) in **`22.89 s`** (`5` turns, `12` commands) with its breathing Constellation Gold border and living eye-tracking star cursor visible on camera. Then Starfall published *that exact recorded video* to X.
+> **Meta-Inception:** Watch **[`docs/media/starfall-live-attach.mp4`](./docs/media/starfall-live-attach.mp4)** (`1080p30 · 29 s · 2.2 MB`) — recorded live on macOS with zero manual clicks while **Starfall** opens X compose, types Korean + emoji + URLs, opens macOS `Add media`, triggers `Cmd+Shift+G`, and attaches [`starfall-reveal.mp4`](./docs/media/starfall-reveal.mp4) in **`22.89 s`** (`5` turns, `12` commands) with its living eye-tracking star cursor visible on camera. Then Starfall published *that exact recorded video* to X.
 
 </div>
 
@@ -58,7 +58,7 @@ Most desktop agents stream heavy full-screen screenshots on every turn (slow, br
 | **Agent working memory** | Ephemeral prompt only | Fading floating bubbles | **Persistent Agent Memo panel** (`memo.json`, pinned across turns & runs, secret-filtered) |
 | **Visual screen annotation** | None | None | **Layout A 320px auto-dodging corner annotation** (click=point, drag=region, numbered marks → live steer) |
 | **Logins, 2FA & CAPTCHAs** | Fails or guesses | Fails or guesses | **`ask_user` handoff**: pauses, you sign in, one click resumes with a fresh look at the screen |
-| **Execution presence** | Invisible or steals focus | Overlay bubble | **Detached Gold Border + Living Eye-Tracking Bot Cursor** (`487 KB`, `NSWindowSharingNone`) |
+| **Execution presence** | Invisible or steals focus | Overlay bubble | **Detached Living Eye-Tracking Bot Cursor** (`487 KB`, `NSWindowSharingNone`) |
 | **GUI + CLI + IDE bridging** | GUI only | GUI only | **Unified out-of-the-box** (no mode toggle: AX/mouse/keyboard + `SafetyGate`-checked `shell` + Memo) |
 | **Dynamic web safety gate** | None or full-hash flake | None | **Target-preserving TOCTOU rebind** (blocks target swaps/PID hijack, tolerates live badges/popups) |
 | **Cross-platform footprint** | Electron / Python | Closed single-OS | **10-crate Rust workspace** (`5.2 MB` CLI + `487 KB` overlay + pure-Rust Slint 1.19 HUD · 3-OS) |
@@ -148,13 +148,13 @@ starfall doctor
 starfall observe
 starfall observe --app "ego lite"
 
-# 3. Run any desktop + CLI task with Gold Border & Living Eye-Tracking Bot Cursor
+# 3. Run any desktop + CLI task with the Living Eye-Tracking Bot Cursor
 starfall run --fast "Open Calculator and compute 234 x 56"
 
 # 4. Launch the 3-OS Slint 1.19 Transparent Conversation Bar + Speech Bubbles + Full-Screen Annotation
 starfall hud
 
-# 5. Record a live demo with the Gold HUD & Bot Cursor visible on screen capture (opt-in)
+# 5. Record a live demo with the Bot Cursor visible on screen capture (opt-in)
 STARFALL_OVERLAY_CAPTURE=1 starfall run --fast "Open Calculator and compute 234 x 56"
 
 # 6. Manage persistent Agent Memos (injected into prompts across runs)
@@ -164,7 +164,7 @@ starfall memo list
 # 7. Run host microbenchmarks or expose Starfall via MCP / HTTP+WS
 starfall bench
 starfall mcp
-starfall serve --bind 127.0.0.1:4210
+starfall serve --bind 127.0.0.1:4210   # loopback addresses only
 ```
 
 ### First Launch
@@ -190,12 +190,12 @@ When a task reaches a login, 2FA prompt or CAPTCHA, Starfall stops and asks. Fin
 | [`crates/sf-protocol`](./crates/sf-protocol) | Shared typed protocol: UI snapshots, window summaries, semantic/mark/coordinate `ActionCommand`s, safety verdicts, checkpoints, and session events |
 | [`crates/sf-perception`](./crates/sf-perception) | Semantic AX diffing, `0.105 ms` pixel change gating, Retina 2×2 single-pass dirty-tile & zoomed JPEG encoder, Set-of-Mark (`@mN`) overlay + Zero-AX 4×3 grid fallback, 42-group KO↔EN + spatial resolver |
 | [`crates/sf-os`](./crates/sf-os) | OS desktop backends (`macos`, `linux`, `windows`, `mock`): AX trees with Chromium/Electron `AXEnhancedUserInterface` unlock, chrome-backdrop-safe occlusion checks, un-minimize & focus recovery, `<1 ms` probes, 16-UTF16 chunked Hangul/Emoji typing |
-| [`crates/sf-overlay`](./crates/sf-overlay) | Detached `starfall-overlay` daemon (`487 KB` on macOS): Constellation Gold (`#E9C46A`) breathing border, target highlight, top status pill, and living eye-tracking `byeol` Bot Cursor (`NSWindowSharingNone` default, opt-in `STARFALL_OVERLAY_CAPTURE=1`, 3-OS stubs) |
+| [`crates/sf-overlay`](./crates/sf-overlay) | Detached `starfall-overlay` daemon (`487 KB` on macOS): living eye-tracking `byeol` Bot Cursor with click ripples (`NSWindowSharingNone` default, opt-in `STARFALL_OVERLAY_CAPTURE=1`, 3-OS stubs) |
 | [`crates/sf-safety`](./crates/sf-safety) | EN/KO irreversible-action confirmation gate, destructive shell filter, secure-field pixel/AX redaction, `HeldGuard` unwind key/mouse release, and `Esc×2` killswitch |
 | [`crates/sf-engine`](./crates/sf-engine) | Engine manifests & streaming sessions (`aether`, `codex`, `claude-code`, `gemini`, `antigravity`, `opencode`, `pi`, `ollama`, `vllm`, `demo`), OAuth routing, `<600 ms` turn cancellation, 120-node ranked prompts, Warp batching |
 | [`crates/sf-runtime`](./crates/sf-runtime) | `StarfallBrain` & `RuntimeState`: streaming dispatch, inline `open_app`/`focus_app` batch continuation, adaptive early-exit `wait`, dynamic confirmation target rebinding, 0-LLM `SkillCache` with `@eN`/`@mN` semantic promotion, persistent `MemoStore`, `LocalDecider`, adaptive budgets, HTTP/WS + MCP servers |
 | [`crates/sf-cli`](./crates/sf-cli) | Standalone `starfall` CLI (`doctor`, `observe`, `run`, `act`, `memo`, `hud`, `bench`, `mcp`, `serve`) |
-| [`crates/sf-ui-theme`](./crates/sf-ui-theme) | Reusable Slint 1.19 Constellation Starlight design system tokens (`#0f1b30`, `#e9c46a`, `#12213a`, `#ff4f2b`) and components (`SfCard`, `SfPill`, `SfButton`, `SfBadge`, `SfField`) |
+| [`crates/sf-ui-theme`](./crates/sf-ui-theme) | Reusable Slint 1.19 Constellation Starlight design system tokens (`#0f1b30`, `#e9c46a`, `#12213a`, `#ff4f2b`) and components (`SfPill`, `SfButton`, `SfBadge`, `SfField`) |
 | [`crates/sf-hud`](./crates/sf-hud) | Standalone 3-OS Slint 1.19 `starfall-hud` desktop app: transparent floating conversation bar + live mid-run steering, expandable agent speech bubbles with pinned memos, and full-screen Constellation Layout A annotation |
 
 ---
@@ -211,7 +211,7 @@ When a task reaches a login, 2FA prompt or CAPTCHA, Starfall stops and asks. Fin
 | **First-Run Setup Card** | Drag-and-drop permissions | Readiness checks + install hints | Readiness checks |
 | **HUD Hidden from Screen Capture During Runs** | Yes | No | Yes |
 | **Tested for v0.4.0 On** | Live desktop | X11 (Xvfb + openbox) and headless `sway` in containers; `ydotool`, GNOME and KDE untested | Compiles and lints only; not yet run on a Windows desktop |
-| **Detached Border & Eye-Tracking Bot Cursor (`sf-overlay`)** | Native CoreAnimation (`NSWindowSharingNone`, 120Hz glide, 30Hz gaze) | Clean no-op stub (3-OS Slint overlay planned) | Clean no-op stub (3-OS Slint overlay planned) |
+| **Detached Eye-Tracking Bot Cursor (`sf-overlay`)** | Native CoreAnimation (`NSWindowSharingNone`, 120Hz glide, 30Hz gaze) | Clean no-op stub (3-OS Slint overlay planned) | Clean no-op stub (3-OS Slint overlay planned) |
 | **Transparent Conversation Bar, Speech Bubbles & Full-Screen Annotation (`sf-hud`)** | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) | Same, with software rendering when OpenGL is unusable; transparency needs a compositor | Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) |
 | **SafetyGate, SkillCache, MemoStore, MCP & HTTP/WS** | Full | Full | Full |
 
@@ -219,11 +219,12 @@ When a task reaches a login, 2FA prompt or CAPTCHA, Starfall stops and asks. Fin
 
 ## Safety & Privacy by Construction
 
-- **Screenshot-invisible HUD (`NSWindowSharingNone`)**: By default, Starfall's border and living Bot Cursor are excluded from OS screen capture so perception frames never see the overlay (opt-in `STARFALL_OVERLAY_CAPTURE=1` for filming demos).
+- **Screenshot-invisible HUD (`NSWindowSharingNone`)**: By default, Starfall's living Bot Cursor is excluded from OS screen capture so perception frames never see the overlay (opt-in `STARFALL_OVERLAY_CAPTURE=1` for filming demos).
 - **Secure-field zero-pixel masking**: Password and secure AX nodes are stripped from observations/events and zeroed out in BGRA frame buffers before any JPEG leaves the host.
 - **Bilingual EN/KO `SafetyGate` + TOCTOU Guard**: Irreversible actions (send, post, purchase, delete, transfer, submit, `전송`, `게시`, `결제`, `삭제`, `이체`) pause for explicit user approval via `ConfirmBroker`, then verify PID + target element identity before dispatch (blocking target swaps while tolerating unrelated live-DOM badges).
 - **Deterministic emergency stop**: Double-tap `Esc` (`KillSwitch`) interrupts active LLM streams (`<600 ms`), releases every held key/mouse button via `HeldGuard` even on unwind, and hides the overlay immediately on `Run::drop`.
 - **Logins stay with you**: Passwords, one-time codes, passkeys, OAuth consent and CAPTCHAs go to `ask_user`. Pasted text is never written to receipts or events.
+- **Shell boundary**: A static `SafetyGate` denylist refuses destructive commands, the `auto` profile never selects `shell`, and `starfall serve` listens on loopback addresses only.
 - **Secret filtering**: `MemoStore` and `SkillCache` reject credentials/API keys/passwords, and engine stderr tails redact split bearer tokens.
 
 See **[SECURITY.md](./SECURITY.md)** for the complete threat model.

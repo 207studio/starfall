@@ -1,5 +1,9 @@
-use super::{on_com_thread, pure};
+use super::on_com_thread;
+use crate::OpenableUrl;
 use ::windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+use ::windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+};
 use ::windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
@@ -58,17 +62,54 @@ fn start_menu_shortcut(app: &str) -> Option<PathBuf> {
         })
 }
 
-pub fn launch_app(app: &str) -> Result<()> {
-    let app = app.trim();
-    ensure!(!app.is_empty(), "application name is empty");
-    execute(app).or_else(|error| {
-        let shortcut = start_menu_shortcut(app).ok_or(error)?;
-        execute(shortcut.to_str().context("unreadable shortcut path")?)
-    })
+fn registered_app(app: &str) -> Option<PathBuf> {
+    let file = if app.to_ascii_lowercase().ends_with(".exe") {
+        app.to_string()
+    } else {
+        format!("{app}.exe")
+    };
+    let key: Vec<u16> = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{file}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .find_map(|root| {
+            let mut value = [0u16; 1024];
+            let mut bytes = size_of_val(&value) as u32;
+            unsafe {
+                RegGetValueW(
+                    root,
+                    PCWSTR(key.as_ptr()),
+                    PCWSTR::null(),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(value.as_mut_ptr().cast()),
+                    Some(&mut bytes),
+                )
+            }
+            .ok()
+            .ok()?;
+            let path = String::from_utf16_lossy(value.get(..bytes as usize / 2)?);
+            let path = PathBuf::from(path.trim_end_matches('\0').trim_matches('"'));
+            path.is_file().then_some(path)
+        })
 }
 
-pub fn open_url(url: &str) -> Result<()> {
-    execute(pure::openable_url(url).context("http, https, mailto 주소만 열 수 있어요")?)
+fn installed_app(app: &str) -> Option<PathBuf> {
+    if app.is_empty() || app.contains(['\\', '/', ':', '\0']) {
+        return None;
+    }
+    start_menu_shortcut(app).or_else(|| registered_app(app))
+}
+
+pub fn launch_app(app: &str) -> Result<()> {
+    let target = installed_app(app.trim()).with_context(|| format!("{app} 앱을 찾지 못했어요"))?;
+    execute(target.to_str().context("unreadable application path")?)
+}
+
+pub fn open_url(url: &OpenableUrl) -> Result<()> {
+    execute(url.as_str())
 }
 
 #[cfg(test)]
@@ -91,10 +132,16 @@ mod tests {
     }
 
     #[test]
-    fn open_url_rejects_non_web_targets_before_touching_the_shell() {
-        for url in ["sf-missing-program.exe", "file:///Z:/sf-missing.bat"] {
-            let error = open_url(url).expect_err(url).to_string();
-            assert!(error.contains("http, https, mailto"), "{error}");
+    fn only_installed_applications_can_be_launched() {
+        for app in [
+            "/home/u/x.sh",
+            "poweroff",
+            r"\\server\share\x.exe",
+            r"C:\Windows\System32\cmd.exe",
+            "sf-missing.bat",
+            "",
+        ] {
+            assert_eq!(installed_app(app), None, "{app}");
         }
     }
 }

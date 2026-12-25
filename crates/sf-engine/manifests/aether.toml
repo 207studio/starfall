@@ -7,4 +7,3 @@ priority = 85
 subscription_zero_token = false
 auth_hints = ["~/Library/Application Support/aether/vault/vault.enc.json","~/.local/share/aether/vault/vault.enc.json","~/.207-harness/accounts","~/.codex/auth.json","~/.claude/.credentials.json"]
 supports_image = true
-supports_steer = true

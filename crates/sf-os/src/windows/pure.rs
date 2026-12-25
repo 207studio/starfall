@@ -1,4 +1,4 @@
-use sf_protocol::{Point, UiRole};
+use sf_protocol::{Key as Named, Platform, Point, UiRole};
 
 pub const WHEEL_NOTCH: i32 = 120;
 const PIXELS_PER_NOTCH: i64 = 100;
@@ -173,72 +173,52 @@ pub const VK_SHIFT: u16 = 0x10;
 
 pub fn key_name(name: &str) -> Option<KeyName> {
     let plain = |vk| {
-        Some(KeyName::Virtual(Key {
+        KeyName::Virtual(Key {
             vk,
             extended: false,
-        }))
+        })
     };
-    let extended = |vk| Some(KeyName::Virtual(Key { vk, extended: true }));
-    let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
-        "cmd" | "command" | "ctrl" | "control" => plain(VK_CONTROL),
-        "shift" => plain(VK_SHIFT),
-        "alt" | "option" => plain(0x12),
-        "meta" | "super" | "win" | "windows" => extended(0x5B),
-        "enter" | "return" => plain(VK_RETURN),
-        "kp_enter" => extended(VK_RETURN),
-        "tab" => plain(VK_TAB),
-        "space" | "spacebar" | " " => plain(0x20),
-        "backspace" => plain(0x08),
-        "delete" | "del" => extended(0x2E),
-        "insert" => extended(0x2D),
-        "esc" | "escape" => plain(0x1B),
-        "left" | "arrowleft" => extended(0x25),
-        "up" | "arrowup" => extended(0x26),
-        "right" | "arrowright" => extended(0x27),
-        "down" | "arrowdown" => extended(0x28),
-        "pageup" => extended(0x21),
-        "pagedown" => extended(0x22),
-        "end" => extended(0x23),
-        "home" => extended(0x24),
-        "capslock" => plain(0x14),
-        "printscreen" => extended(0x2C),
-        "menu" | "apps" | "contextmenu" => extended(0x5D),
-        "plus" => plain(0xBB),
-        "comma" => plain(0xBC),
-        "minus" => plain(0xBD),
-        "period" => plain(0xBE),
-        _ => {
-            if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) {
-                return (1..=24).contains(&n).then(|| plain(0x6F + n)).flatten();
-            }
-            let mut chars = lower.chars();
-            let (ch, None) = (chars.next()?, chars.next()) else {
-                return None;
-            };
-            if ch.is_ascii_alphanumeric() {
-                plain(ch.to_ascii_uppercase() as u16)
-            } else {
-                Some(KeyName::Character(ch))
-            }
-        }
-    }
-}
-
-pub fn openable_url(url: &str) -> Option<&str> {
-    let url = url.trim();
-    if url.chars().any(|c| c.is_control() || c == '"') {
-        return None;
-    }
-    let (scheme, rest) = url.split_once(':')?;
-    let ok = match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" => rest
-            .strip_prefix("//")
-            .is_some_and(|host| !host.is_empty() && !host.starts_with('/')),
-        "mailto" => !rest.is_empty(),
-        _ => false,
-    };
-    ok.then_some(url)
+    let extended = |vk| KeyName::Virtual(Key { vk, extended: true });
+    let spelled = name.chars().count() > 1;
+    Some(match Named::parse(name)?.on(Platform::Windows) {
+        Named::Control | Named::Command => plain(VK_CONTROL),
+        Named::Shift => plain(VK_SHIFT),
+        Named::Alt => plain(0x12),
+        Named::Super => extended(0x5B),
+        Named::Enter => plain(VK_RETURN),
+        Named::KeypadEnter => extended(VK_RETURN),
+        Named::Tab => plain(VK_TAB),
+        Named::Space => plain(0x20),
+        Named::Backspace => plain(0x08),
+        Named::Delete => extended(0x2E),
+        Named::Insert => extended(0x2D),
+        Named::Escape => plain(0x1B),
+        Named::Left => extended(0x25),
+        Named::Up => extended(0x26),
+        Named::Right => extended(0x27),
+        Named::Down => extended(0x28),
+        Named::PageUp => extended(0x21),
+        Named::PageDown => extended(0x22),
+        Named::End => extended(0x23),
+        Named::Home => extended(0x24),
+        Named::CapsLock => plain(0x14),
+        Named::PrintScreen => extended(0x2C),
+        Named::Menu => extended(0x5D),
+        Named::Clear => plain(0x0C),
+        Named::F(n) => plain(0x6F + u16::from(n)),
+        Named::KeypadDigit(n) => plain(0x60 + u16::from(n)),
+        Named::KeypadMultiply => plain(0x6A),
+        Named::KeypadAdd => plain(0x6B),
+        Named::KeypadSubtract => plain(0x6D),
+        Named::KeypadDivide => extended(0x6F),
+        Named::Char('+') if spelled => plain(0xBB),
+        Named::Char(',') if spelled => plain(0xBC),
+        Named::Char('-') if spelled => plain(0xBD),
+        Named::Char('.') if spelled => plain(0xBE),
+        Named::Char(ch) if ch.is_ascii_alphanumeric() => plain(ch.to_ascii_uppercase() as u16),
+        Named::Char(ch) => KeyName::Character(ch),
+        Named::Function | Named::KeypadEqual => return None,
+    })
 }
 
 pub fn process_name(path: &str) -> &str {
@@ -395,6 +375,11 @@ mod tests {
         assert_eq!(vk("backspace"), Some((0x08, false)));
         assert_eq!(vk("f1"), Some((0x70, false)));
         assert_eq!(vk("f24"), Some((0x87, false)));
+        assert_eq!(vk("command"), Some((VK_CONTROL, false)));
+        assert_eq!(vk("plus"), Some((0xBB, false)));
+        assert_eq!(vk("period"), Some((0xBE, false)));
+        assert_eq!(vk("page_down"), Some((0x22, true)));
+        assert_eq!(key_name("+"), Some(KeyName::Character('+')));
         assert_eq!(vk("f"), Some((0x46, false)));
         assert_eq!(vk("7"), Some((0x37, false)));
         assert_eq!(key_name("["), Some(KeyName::Character('[')));
@@ -402,32 +387,6 @@ mod tests {
         assert_eq!(key_name("fn"), None);
         assert_eq!(key_name("hyper"), None);
         assert_eq!(key_name(""), None);
-    }
-
-    #[test]
-    fn only_web_and_mail_urls_open_and_ampersands_survive() {
-        for url in [
-            "https://example.com/?a=1&b=2|calc",
-            "HTTP://EXAMPLE.COM",
-            "mailto:someone@example.com?subject=hi",
-        ] {
-            assert_eq!(openable_url(url), Some(url));
-        }
-        for url in [
-            "file:///C:/Windows/System32/calc.exe",
-            "javascript:alert(1)",
-            "ms-settings:",
-            "calc.exe",
-            "C:\\Windows\\notepad.exe",
-            "https:calc",
-            "https://",
-            "https:///C:/x",
-            "https://a.example/\" --flag",
-            "https://a.example/\r\nx",
-            "mailto:",
-        ] {
-            assert_eq!(openable_url(url), None, "{url}");
-        }
     }
 
     #[test]

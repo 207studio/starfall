@@ -195,15 +195,6 @@ mod tests {
     }
 
     #[test]
-    fn system_messages_project_as_replies() {
-        let mut system = HudChatMessage::assistant("알림");
-        system.role = HudChatRole::System;
-        let projected = project_bubbles(&state(vec![system], Vec::new()));
-        assert_eq!(projected[0].tone, BubbleTone::Reply);
-        assert_eq!(projected[0].label, "Starfall");
-    }
-
-    #[test]
     fn a_message_backed_by_a_pinned_memo_appears_once() {
         let memo = HudMemoItem::new(HudMemoKind::Pinned, "같은 내용");
         let message = HudChatMessage::assistant("같은 내용").with_memo_id(memo.id.clone());

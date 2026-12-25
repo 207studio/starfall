@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sf_protocol::{Point, Rect};
+use std::io::BufRead;
 use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
@@ -37,19 +38,12 @@ pub enum OverlayCommand {
     Show {
         display: Rect,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        window: Option<Rect>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target: Option<Rect>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<Point>,
         #[serde(default)]
         click_ripple: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gaze: Option<Point>,
         phase: OverlayPhase,
-        label: String,
-        #[serde(default)]
-        elapsed_ms: u64,
     },
     Hide,
     Quit,
@@ -75,7 +69,9 @@ impl OverlayHandle {
     }
 
     pub fn is_active(&self) -> bool {
-        self.inner.as_deref().is_some_and(platform::PlatformOverlay::is_active)
+        self.inner
+            .as_deref()
+            .is_some_and(platform::PlatformOverlay::is_active)
     }
 
     pub fn send(&self, cmd: &OverlayCommand) {
@@ -84,69 +80,20 @@ impl OverlayHandle {
         }
     }
 
-    pub fn show(
-        &self,
-        display: Rect,
-        window: Option<Rect>,
-        target: Option<Rect>,
-        phase: OverlayPhase,
-        label: impl Into<String>,
-        elapsed_ms: u64,
-    ) {
-        self.show_with_cursor(display, window, target, None, false, phase, label, elapsed_ms);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn show_with_cursor(
-        &self,
-        display: Rect,
-        window: Option<Rect>,
-        target: Option<Rect>,
-        cursor: Option<Point>,
-        click_ripple: bool,
-        phase: OverlayPhase,
-        label: impl Into<String>,
-        elapsed_ms: u64,
-    ) {
-        self.show_bot(
-            display,
-            window,
-            target,
-            cursor,
-            click_ripple,
-            None,
-            phase,
-            label,
-            elapsed_ms,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn show_bot(
         &self,
         display: Rect,
-        window: Option<Rect>,
-        target: Option<Rect>,
         cursor: Option<Point>,
         click_ripple: bool,
         gaze: Option<Point>,
         phase: OverlayPhase,
-        label: impl Into<String>,
-        elapsed_ms: u64,
     ) {
-        if !self.is_active() {
-            return;
-        }
         self.send(&OverlayCommand::Show {
             display,
-            window,
-            target,
             cursor,
             click_ripple,
             gaze,
             phase,
-            label: label.into(),
-            elapsed_ms,
         });
     }
 
@@ -160,6 +107,13 @@ impl OverlayHandle {
 
 pub fn run_overlay_daemon() -> i32 {
     platform::run()
+}
+
+fn read_commands(input: impl BufRead) -> impl Iterator<Item = OverlayCommand> {
+    input
+        .split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_slice(&line).ok())
 }
 
 fn overlay_disabled() -> bool {
@@ -202,14 +156,10 @@ mod tests {
 
             let show_full = OverlayCommand::Show {
                 display: Rect::new(0, 0, 1512, 982),
-                window: Some(Rect::new(40, 60, 1000, 700)),
-                target: Some(Rect::new(320, 240, 120, 36)),
                 cursor: Some(Point { x: 380, y: 258 }),
                 click_ripple: true,
                 gaze: Some(Point { x: 240, y: 580 }),
                 phase,
-                label: "✦ STARFALL · Click \"게시하기\" · 0.4s · Esc×2".to_string(),
-                elapsed_ms: 412,
             };
             let line = serde_json::to_string(&show_full).unwrap();
             assert!(!line.contains('\n'));
@@ -219,50 +169,27 @@ mod tests {
 
         let show_minimal = OverlayCommand::Show {
             display: Rect::new(1512, 0, 1920, 1080),
-            window: None,
-            target: None,
             cursor: None,
             click_ripple: false,
             gaze: None,
             phase: OverlayPhase::Observing,
-            label: "Observing".to_string(),
-            elapsed_ms: 0,
         };
         let min_line = serde_json::to_string(&show_minimal).unwrap();
-        assert!(!min_line.contains("\"cursor\""));
-        assert!(!min_line.contains("\"gaze\""));
+        assert_eq!(
+            min_line,
+            r#"{"type":"show","display":{"x":1512,"y":0,"w":1920,"h":1080},"click_ripple":false,"phase":"observing"}"#
+        );
         assert_eq!(
             serde_json::from_str::<OverlayCommand>(&min_line).unwrap(),
             show_minimal
         );
 
-        let legacy_json = r#"{"type":"show","display":{"x":0,"y":0,"w":1440,"h":900},"phase":"thinking","label":"Thinking"}"#;
-        let parsed_legacy: OverlayCommand = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(
-            parsed_legacy,
-            OverlayCommand::Show {
-                display: Rect::new(0, 0, 1440, 900),
-                window: None,
-                target: None,
-                cursor: None,
-                click_ripple: false,
-                gaze: None,
-                phase: OverlayPhase::Thinking,
-                label: "Thinking".to_string(),
-                elapsed_ms: 0,
-            }
-        );
-
         let with_cursor = OverlayCommand::Show {
             display: Rect::new(0, 0, 1440, 900),
-            window: None,
-            target: None,
             cursor: Some(Point { x: 420, y: 310 }),
             click_ripple: true,
             gaze: Some(Point { x: 200, y: 600 }),
             phase: OverlayPhase::Acting,
-            label: "Clicking".to_string(),
-            elapsed_ms: 55,
         };
         let cursor_line = serde_json::to_string(&with_cursor).unwrap();
         assert!(cursor_line.contains("\"cursor\":{\"x\":420,\"y\":310}"));
@@ -289,27 +216,25 @@ mod tests {
     }
 
     #[test]
+    fn reader_skips_undecodable_lines_and_ends_on_eof() {
+        let input: &[u8] = b"\xff\xfe\x00\n\nnot json\n{\"type\":\"hide\"}\r\n{\"type\":\"show\"}\n{\"type\":\"quit\"}\n{\"type\":\"hi";
+        assert_eq!(
+            read_commands(input).collect::<Vec<_>>(),
+            [OverlayCommand::Hide, OverlayCommand::Quit]
+        );
+    }
+
+    #[test]
     fn noop_handle_is_safe_and_inactive() {
         assert_send_sync_clone::<OverlayHandle>();
         let handle = OverlayHandle::noop();
         assert!(!handle.is_active());
-        handle.show(
+        handle.show_bot(
             Rect::new(0, 0, 1440, 900),
-            None,
-            None,
-            OverlayPhase::Thinking,
-            "Thinking",
-            10,
-        );
-        handle.show_with_cursor(
-            Rect::new(0, 0, 1440, 900),
-            None,
-            None,
             Some(Point { x: 420, y: 310 }),
             true,
+            None,
             OverlayPhase::Acting,
-            "Clicking",
-            20,
         );
         handle.hide();
         handle.send(&OverlayCommand::Quit);

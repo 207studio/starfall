@@ -2,28 +2,26 @@ pub mod change_gate;
 pub mod grounding;
 pub mod pipeline;
 pub mod resolve;
-pub mod ring;
 pub mod semantic;
 pub mod som;
 pub mod tile;
+mod transform;
 
 pub use change_gate::{ChangeGate, DirtyRegion, PixelFormat};
 pub use grounding::{
     DEFAULT_VISION_AX_THRESHOLD, GroundedTarget, VisionGroundingRequest, build_grounding_request,
-    needs_vision_grounding, parse_grounded_targets, parse_grounded_targets_scaled,
-    render_grounded_ir,
+    needs_vision_grounding, parse_grounded_targets_scaled, render_grounded_ir,
 };
 pub use pipeline::{
     FREEFALL_TOKENS_PER_TURN, MIN_AX_COVERAGE, PerceptionEngine, RawFrameInput,
     SKYDIVE_TOKENS_PER_SECOND, active_window_crop,
 };
 pub use resolve::{TargetResolution, resolve_ax_target};
-pub use ring::{AdaptiveCadence, BoundedFrameRing, FrameEntry};
-pub use sf_protocol::escape_screen_fence;
 pub use semantic::{
     ax_coverage, diff_trees, normalize_and_hash, render_delta, render_ir, stable_regression_hash,
     summarize_delta,
 };
+pub use sf_protocol::escape_screen_fence;
 pub use som::{SomMark, SomOverlayResult, encode_som_overlay, render_som_legend};
 pub use tile::{encode_dirty_tile, encode_full_keyframe, encode_zoomed_crop};
 

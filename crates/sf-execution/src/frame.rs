@@ -1,5 +1,5 @@
-use crate::policy::{AllowAllSurfacePolicy, SurfacePolicy, SurfaceVerdict};
-use anyhow::{Context, Result, bail, ensure};
+use crate::policy::{AllowAllSurfacePolicy, PolicyBackend, SurfacePolicy};
+use anyhow::{Context, Result, ensure};
 use sf_os::{OsBackend, RawFrame};
 use sf_protocol::{Rect, UiTreeSnapshot};
 use std::sync::Arc;
@@ -44,32 +44,31 @@ pub fn mask_rects(frame: &mut RawFrame, rects: &[Rect]) -> Result<()> {
     Ok(())
 }
 
-pub fn mask_secure_fields(frame: &mut RawFrame, tree: &UiTreeSnapshot) -> Result<()> {
-    let rects: Vec<Rect> = tree
-        .nodes
+pub(crate) fn secure_rects(tree: &UiTreeSnapshot) -> impl Iterator<Item = Rect> {
+    tree.nodes
         .iter()
         .filter(|node| node.secure)
         .map(|node| node.bounds)
-        .collect();
-    mask_rects(frame, &rects)
+}
+
+pub fn mask_secure_fields(frame: &mut RawFrame, tree: &UiTreeSnapshot) -> Result<()> {
+    mask_rects(frame, &secure_rects(tree).collect::<Vec<_>>())
 }
 
 #[derive(Clone)]
 pub struct FrameSource {
-    backend: Arc<dyn OsBackend>,
-    policy: Arc<dyn SurfacePolicy>,
+    guard: PolicyBackend,
 }
 
 impl FrameSource {
     pub fn new(backend: Arc<dyn OsBackend>) -> Self {
-        Self {
-            backend,
-            policy: Arc::new(AllowAllSurfacePolicy),
-        }
+        Self::with_policy(backend, Arc::new(AllowAllSurfacePolicy))
     }
 
     pub fn with_policy(backend: Arc<dyn OsBackend>, policy: Arc<dyn SurfacePolicy>) -> Self {
-        Self { backend, policy }
+        Self {
+            guard: PolicyBackend::new(backend, policy),
+        }
     }
 
     pub fn capture(
@@ -78,46 +77,14 @@ impl FrameSource {
         target_app: Option<&str>,
         extra_exclude_bundle_ids: &[String],
         audience: FrameAudience,
-    ) -> Result<(RawFrame, Option<UiTreeSnapshot>)> {
-        if audience == FrameAudience::Agent
-            && let Some(app) = target_app
-            && let SurfaceVerdict::Deny { code, reason } = self.policy.check_app(app)
-        {
-            bail!("surface_denied:{code}: {reason}");
-        }
-        let mut excluded = self.policy.excluded_bundle_ids();
-        for id in extra_exclude_bundle_ids {
-            if !excluded.iter().any(|existing| existing.eq_ignore_ascii_case(id)) {
-                excluded.push(id.clone());
-            }
-        }
-        let mut frame = self.backend.capture_screen(display_id, &excluded)?;
-        let tree = match self.backend.capture_tree(target_app, 1500) {
-            Ok(tree) => Some(tree),
-            Err(err) if audience == FrameAudience::Agent => return Err(err),
-            Err(_) => None,
+    ) -> Result<(RawFrame, UiTreeSnapshot)> {
+        let tree = match audience {
+            FrameAudience::Agent => self.guard.capture_tree(target_app, 1500)?,
+            FrameAudience::HumanPreview => self.guard.inner.capture_tree(target_app, 1500)?,
         };
-        if let Some(tree_ref) = tree.as_ref() {
-            if audience == FrameAudience::Agent
-                && let SurfaceVerdict::Deny { code, reason } =
-                    self.policy.check_app(&tree_ref.app_name)
-            {
-                bail!("surface_denied:{code}: {reason}");
-            }
-            mask_secure_fields(&mut frame, tree_ref)?;
-        }
-        if audience == FrameAudience::Agent
-            && let Ok(windows) = self.backend.windows(None)
-        {
-            let denied_rects: Vec<Rect> = windows
-                .iter()
-                .filter(|w| !self.policy.check_window(w).is_allowed())
-                .map(|w| w.bounds)
-                .collect();
-            if !denied_rects.is_empty() {
-                mask_rects(&mut frame, &denied_rects)?;
-            }
-        }
+        let frame =
+            self.guard
+                .capture_for(audience, display_id, extra_exclude_bundle_ids, Some(&tree))?;
         Ok((frame, tree))
     }
 }
@@ -125,6 +92,7 @@ impl FrameSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::SurfaceVerdict;
     use sf_os::MockOsBackend;
 
     struct DenyApp(&'static str);
@@ -150,7 +118,6 @@ mod tests {
             .capture(None, None, &[], FrameAudience::HumanPreview)
             .unwrap();
         let secure_node = tree
-            .unwrap()
             .nodes
             .into_iter()
             .find(|n| n.secure)
@@ -163,7 +130,22 @@ mod tests {
         let denied_source = FrameSource::with_policy(mock, Arc::new(DenyApp("Directory")));
         assert!(
             denied_source
+                .capture(None, None, &[], FrameAudience::HumanPreview)
+                .is_ok()
+        );
+        assert!(
+            denied_source
                 .capture(None, None, &[], FrameAudience::Agent)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn human_preview_returns_the_tree_error_instead_of_an_unmasked_frame() {
+        let source = FrameSource::new(Arc::new(MockOsBackend::new()));
+        assert!(
+            source
+                .capture(None, Some("Missing"), &[], FrameAudience::HumanPreview)
                 .is_err()
         );
     }

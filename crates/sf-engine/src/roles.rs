@@ -1,5 +1,5 @@
 use crate::driver::EngineRegistry;
-use sf_protocol::{EngineStatus, RoleBinding, RolePlan, RoleTier, StarfallRole};
+use sf_protocol::{EngineStatus, EngineTransport, RoleBinding, RolePlan, RoleTier, StarfallRole};
 
 pub struct RoleResolver;
 
@@ -40,7 +40,12 @@ impl RoleResolver {
     pub fn ready_oauth(statuses: &[EngineStatus]) -> Vec<&EngineStatus> {
         statuses
             .iter()
-            .filter(|s| s.installed && s.auth_ready && s.subscription_zero_token && s.id != "demo")
+            .filter(|s| {
+                s.installed
+                    && s.auth_ready
+                    && s.subscription_zero_token
+                    && s.transport != EngineTransport::BuiltinDemo
+            })
             .collect()
     }
 }
@@ -78,7 +83,6 @@ fn binding(role: StarfallRole, engine_id: &str) -> RoleBinding {
 mod tests {
     use super::*;
     use crate::driver::EngineProbe;
-    use sf_protocol::EngineTransport;
 
     const ROLES: [StarfallRole; 4] = [
         StarfallRole::ContextKeeper,

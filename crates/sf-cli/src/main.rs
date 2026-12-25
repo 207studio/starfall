@@ -1,58 +1,35 @@
-use anyhow::{Context, Result, bail};
-use sf_protocol::{InputMode, RunState, SessionEvent, StepProfile, TaskRunRequest};
+mod args;
+mod events;
+
+use anyhow::{Context, Result};
+use args::{Command, MemoCommand, RunOptions, USAGE};
+use events::{Notice, watch_events};
+use sf_engine::select_engine;
+use sf_protocol::{ActionCommand, EngineStatus, InputMode, RunState, SessionEvent, TaskRunRequest};
 use sf_runtime::{
-    BrainConfig, ConfirmBroker, LocalShellExecutor, MemoKind, MemoStore, RuntimeState, SkillCache,
-    StarfallBrain,
+    BrainConfig, ConfirmBroker, HumanInputBroker, LocalShellExecutor, MemoStore, RuntimeState,
+    SkillCache, StarfallBrain,
     readiness::{evaluate_readiness_for, probe_host_snapshot},
 };
 use std::{
     env,
+    future::Future,
     io::{self, IsTerminal, Write},
     net::SocketAddr,
+    path::PathBuf,
     sync::Arc,
 };
 
-fn usage() -> &'static str {
-    "Usage:
-  starfall doctor [--json]
-  starfall observe [--app <name>] [--vision] [--json]
-  starfall run <task> [--mode drive|background|dry_run] [--engine <id>] [--model <id>]
-                      [--app <name>] [--max-turns N] [--hard-max-turns N]
-                      [--profile gui|auto|shell|browser] [--no-shell] [--fast] [--no-overlay]
-                      [--no-skill-cache] [--yes] [--json]
-  starfall act <action-line> [--mode drive|background|dry_run] [--app <name>] [--json]
-  starfall memo [list|add [--pin] [--kind note|finding|steer|annotation] <text>|pin <id>|delete <id>|clear]
-  starfall hud
-  starfall bench [--json]
-  starfall mcp [--mode drive|background|dry_run] [--no-shell]
-  starfall serve [--bind 127.0.0.1:4210] [--mode drive|background|dry_run] [--no-shell]"
+fn bare_brain() -> StarfallBrain {
+    StarfallBrain::new(sf_os::default_backend(), BrainConfig::default())
 }
 
-fn parse_mode(value: &str) -> Result<InputMode> {
-    match value.to_ascii_lowercase().as_str() {
-        "drive" => Ok(InputMode::Drive),
-        "background" | "bg" => Ok(InputMode::Background),
-        "dry_run" | "dry-run" | "dryrun" => Ok(InputMode::DryRun),
-        other => bail!("unknown mode: {other}"),
-    }
-}
-
-fn parse_profile(value: &str) -> Result<Option<StepProfile>> {
-    match value.to_ascii_lowercase().as_str() {
-        "auto" => Ok(None),
-        "gui" => Ok(Some(StepProfile::Gui)),
-        "shell" => Ok(Some(StepProfile::Shell)),
-        "browser" => Ok(Some(StepProfile::Browser)),
-        other => bail!("unknown profile: {other}"),
-    }
-}
-
-fn build_brain(
+fn agent_brain(
     mode: InputMode,
     enable_shell: bool,
     use_skill_cache: bool,
     enable_overlay: bool,
-) -> Arc<StarfallBrain> {
+) -> Result<Arc<StarfallBrain>> {
     let config = BrainConfig {
         mode,
         ..BrainConfig::default()
@@ -62,25 +39,38 @@ fn build_brain(
         brain = brain.with_shell_executor(Arc::new(LocalShellExecutor::default()));
     }
     if use_skill_cache && let Some(path) = SkillCache::default_cache_path() {
-        brain = brain.with_skill_cache(SkillCache::with_path(path));
+        brain = brain.with_skill_cache(SkillCache::with_path(path)?);
     }
-    if let Some(memo_path) = MemoStore::default_path() {
-        brain = brain.with_memo_store(MemoStore::with_path(memo_path));
+    if let Some(path) = MemoStore::default_path() {
+        brain = brain.with_memo_store(MemoStore::with_path(path)?);
     }
     if enable_overlay && mode == InputMode::Drive {
         brain = brain.with_overlay(sf_runtime::OverlayHandle::spawn());
     }
-    Arc::new(brain)
+    Ok(Arc::new(brain))
 }
 
-fn next_arg(args: &mut std::vec::IntoIter<String>, flag: &str) -> Result<String> {
-    args.next()
-        .with_context(|| format!("missing value for {flag}"))
+async fn stop_on_interrupt<T>(
+    brain: &Arc<StarfallBrain>,
+    interrupt: impl Future<Output = io::Result<()>> + Send + 'static,
+    work: impl Future<Output = T>,
+) -> T {
+    let stopper = brain.clone();
+    let watcher = tokio::spawn(async move {
+        if interrupt.await.is_ok()
+            && let Err(error) = stopper.stop()
+        {
+            eprintln!("Input release failed: {error}");
+        }
+    });
+    let out = work.await;
+    watcher.abort();
+    let _ = watcher.await;
+    out
 }
 
-async fn cmd_doctor(args: Vec<String>) -> Result<()> {
-    let json_out = args.iter().any(|a| a == "--json");
-    let brain = build_brain(InputMode::Drive, false, false, false);
+async fn cmd_doctor(json_out: bool) -> Result<()> {
+    let brain = bare_brain();
     let report = brain.doctor_report();
     let snap = probe_host_snapshot().await;
     let readiness = evaluate_readiness_for(&report.permissions, &snap, "Starfall");
@@ -134,20 +124,8 @@ async fn cmd_doctor(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_observe(args: Vec<String>) -> Result<()> {
-    let mut app = None;
-    let mut vision = false;
-    let mut json_out = false;
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--app" => app = Some(next_arg(&mut it, "--app")?),
-            "--vision" => vision = true,
-            "--json" => json_out = true,
-            other => bail!("unknown flag for observe: {other}"),
-        }
-    }
-    let brain = build_brain(InputMode::Drive, false, false, false);
+async fn cmd_observe(app: Option<String>, vision: bool, json_out: bool) -> Result<()> {
+    let brain = bare_brain();
     let (tree, packet, text) = brain.observe(app.as_deref(), vision)?;
     if json_out {
         println!(
@@ -182,26 +160,19 @@ async fn cmd_observe(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_act(args: Vec<String>) -> Result<()> {
-    let mut mode = InputMode::Drive;
-    let mut app = None;
-    let mut json_out = false;
-    let mut parts = Vec::new();
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--mode" => mode = parse_mode(&next_arg(&mut it, "--mode")?)?,
-            "--app" => app = Some(next_arg(&mut it, "--app")?),
-            "--json" => json_out = true,
-            other if other.starts_with("--") => bail!("unknown flag for act: {other}"),
-            _ => parts.push(arg),
-        }
-    }
-    let line = parts.join(" ");
-    let cmd = sf_engine::parse_line(&line)
-        .with_context(|| format!("invalid action syntax: {line:?}"))?;
-    let brain = build_brain(mode, true, false, false);
-    let status = brain.act(cmd, mode, app, None).await?;
+async fn cmd_act(
+    action: ActionCommand,
+    mode: InputMode,
+    app: Option<String>,
+    json_out: bool,
+) -> Result<()> {
+    let brain = agent_brain(mode, true, false, false)?;
+    let status = stop_on_interrupt(
+        &brain,
+        tokio::signal::ctrl_c(),
+        brain.act(action, mode, app, None),
+    )
+    .await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&status)?);
     } else {
@@ -220,193 +191,136 @@ fn user_finished(read: io::Result<usize>, line: &str) -> bool {
     matches!(read, Ok(n) if n > 0) && !line.trim().eq_ignore_ascii_case("q")
 }
 
-async fn cmd_run(args: Vec<String>) -> Result<()> {
-    let mut mode = InputMode::Drive;
-    let mut engine = None;
-    let mut model = None;
-    let mut target_app = None;
-    let mut max_turns = 12u32;
-    let mut hard_max_turns = Some(32u32);
-    let mut profile: Option<StepProfile> = Some(StepProfile::Gui);
-    let mut enable_shell = true;
-    let mut use_skill_cache = true;
-    let mut fast = false;
-    let mut no_overlay = false;
-    let mut auto_confirm = false;
-    let mut json_out = false;
-    let mut task_parts = Vec::new();
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--mode" => mode = parse_mode(&next_arg(&mut it, "--mode")?)?,
-            "--engine" => engine = Some(next_arg(&mut it, "--engine")?),
-            "--model" => model = Some(next_arg(&mut it, "--model")?),
-            "--app" => target_app = Some(next_arg(&mut it, "--app")?),
-            "--max-turns" => {
-                max_turns = next_arg(&mut it, "--max-turns")?
-                    .parse()
-                    .context("invalid --max-turns")?;
-            }
-            "--hard-max-turns" => {
-                hard_max_turns = Some(
-                    next_arg(&mut it, "--hard-max-turns")?
-                        .parse()
-                        .context("invalid --hard-max-turns")?,
+fn apply_fast_mode(
+    request: &mut TaskRunRequest,
+    engines: &[EngineStatus],
+    recommended: Option<&str>,
+) {
+    let explicit = request.engine.as_deref().filter(|id| *id != "auto");
+    let pick = select_engine(engines, recommended, explicit, true);
+    if explicit.is_none_or(|id| pick.engine == Some(id)) {
+        let model = pick.model;
+        if let Some(engine) = pick.engine.map(str::to_owned) {
+            request.engine = Some(engine);
+        }
+        request.model = request.model.take().or_else(|| model.map(str::to_owned));
+    }
+}
+
+fn ask_for_help(prompt: String, request_id: String, inputs: HumanInputBroker) {
+    std::thread::spawn(move || {
+        eprintln!("[도움 필요] {prompt}");
+        let stdin = io::stdin();
+        let completed = if stdin.is_terminal() {
+            eprint!("직접 마친 뒤 Enter를 눌러 주세요 (그만두려면 q): ");
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            let read = stdin.read_line(&mut line);
+            user_finished(read, &line)
+        } else {
+            eprintln!("대화형 터미널이 아니라서 답을 받을 수 없어 작업을 멈춰요.");
+            false
+        };
+        inputs.resolve(&request_id, completed);
+    });
+}
+
+fn ask_to_confirm(action: String, reason: String, id: String, broker: ConfirmBroker) {
+    std::thread::spawn(move || {
+        eprint!("[confirm] Allow {action} ({reason})? [y/N]: ");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        let allow = io::stdin().read_line(&mut line).is_ok()
+            && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+        broker.confirm(&id, allow);
+    });
+}
+
+fn report_progress(event: SessionEvent) {
+    match event {
+        SessionEvent::CommandPlanned { seq, command } => {
+            eprintln!("[#{seq}] plan: {:?}", command);
+        }
+        SessionEvent::CommandExecuted {
+            seq,
+            ok,
+            via,
+            error,
+            ..
+        } => {
+            if ok {
+                eprintln!("[#{seq}] ok ({via})");
+            } else {
+                eprintln!(
+                    "[#{seq}] failed ({via}): {}",
+                    error.as_deref().unwrap_or("error")
                 );
             }
-            "--profile" => profile = parse_profile(&next_arg(&mut it, "--profile")?)?,
-            "--shell" => enable_shell = true,
-            "--no-shell" => enable_shell = false,
-            "--fast" => fast = true,
-            "--no-overlay" => no_overlay = true,
-            "--no-skill-cache" => use_skill_cache = false,
-            "--yes" | "-y" => auto_confirm = true,
-            "--json" => json_out = true,
-            other if other.starts_with("--") => bail!("unknown flag for run: {other}"),
-            _ => task_parts.push(arg),
         }
+        SessionEvent::Say { text } => {
+            eprintln!("[say] {text}");
+        }
+        SessionEvent::BudgetAdjusted {
+            previous_limit,
+            new_limit,
+            ..
+        } => {
+            eprintln!("[budget] extended {previous_limit} -> {new_limit}");
+        }
+        _ => {}
     }
-    let task = task_parts.join(" ").trim().to_owned();
-    if task.is_empty() {
-        bail!("task text is required\n\n{}", usage());
-    }
-    let brain = build_brain(mode, enable_shell, use_skill_cache, !no_overlay);
+}
+
+async fn cmd_run(options: RunOptions) -> Result<()> {
+    let RunOptions {
+        mut request,
+        shell,
+        skill_cache,
+        fast,
+        overlay,
+        yes,
+        json: json_out,
+    } = options;
+    let brain = agent_brain(request.mode, shell, skill_cache, overlay)?;
     if fast {
         let report = brain.doctor_report();
-        let aether_ready = report
-            .engines
-            .iter()
-            .any(|e| e.id == "aether" && e.auth_ready);
-        let chosen = engine.as_deref().unwrap_or("auto");
-        if (chosen == "auto" && aether_ready) || chosen == "aether" {
-            if engine.is_none() || chosen == "auto" {
-                engine = Some("aether".into());
-            }
-            if model.is_none() {
-                model = Some("gpt-6-luna".into());
-            }
-        } else if model.is_none()
-            && (chosen == "codex"
-                || (chosen == "auto" && report.recommended_engine.as_deref() == Some("codex")))
-        {
-            model = Some("gpt-6.2-sol".into());
-        }
+        apply_fast_mode(
+            &mut request,
+            &report.engines,
+            report.recommended_engine.as_deref(),
+        );
     }
     let broker = ConfirmBroker::new();
-    let mut events = brain.subscribe();
-    let broker_for_events = broker.clone();
-    let brain_for_events = brain.clone();
-    let quiet = json_out;
+    let events = brain.subscribe();
+    let inputs = brain.human_inputs().clone();
+    let event_broker = broker.clone();
     let event_task = tokio::spawn(async move {
-        while let Ok(ev) = events.recv().await {
-            match ev {
-                SessionEvent::CommandPlanned { seq, command } if !quiet => {
-                    eprintln!("[#{seq}] plan: {:?}", command);
+        watch_events(events, &event_broker, &inputs, |notice| match notice {
+            Notice::Progress(event) if !json_out => report_progress(*event),
+            Notice::Progress(_) => {}
+            Notice::Help { id, prompt } => ask_for_help(prompt, id, inputs.clone()),
+            Notice::Confirm { id, action, reason } if yes => {
+                if !json_out {
+                    eprintln!("[confirm] auto-approved: {action} ({reason})");
                 }
-                SessionEvent::CommandExecuted {
-                    seq,
-                    ok,
-                    via,
-                    error,
-                    ..
-                } if !quiet => {
-                    if ok {
-                        eprintln!("[#{seq}] ok ({via})");
-                    } else {
-                        eprintln!(
-                            "[#{seq}] failed ({via}): {}",
-                            error.as_deref().unwrap_or("error")
-                        );
-                    }
-                }
-                SessionEvent::Say { text } if !quiet => {
-                    eprintln!("[say] {text}");
-                }
-                SessionEvent::BudgetAdjusted {
-                    previous_limit,
-                    new_limit,
-                    ..
-                } if !quiet => {
-                    eprintln!("[budget] extended {previous_limit} -> {new_limit}");
-                }
-                SessionEvent::HumanInputRequired {
-                    request_id, prompt, ..
-                } => {
-                    let inputs = brain_for_events.human_inputs().clone();
-                    std::thread::spawn(move || {
-                        eprintln!("[도움 필요] {prompt}");
-                        let stdin = io::stdin();
-                        let completed = if stdin.is_terminal() {
-                            eprint!("직접 마친 뒤 Enter를 눌러 주세요 (그만두려면 q): ");
-                            let _ = io::stderr().flush();
-                            let mut line = String::new();
-                            let read = stdin.read_line(&mut line);
-                            user_finished(read, &line)
-                        } else {
-                            eprintln!(
-                                "대화형 터미널이 아니라서 답을 받을 수 없어 작업을 멈춰요."
-                            );
-                            false
-                        };
-                        inputs.resolve(&request_id, completed);
-                    });
-                }
-                SessionEvent::ConfirmationRequired {
-                    confirmation_id,
-                    command,
-                    verdict,
-                    ..
-                } => {
-                    if auto_confirm {
-                        if !quiet {
-                            eprintln!("[confirm] auto-approved: {:?} ({})", command, verdict.reason);
-                        }
-                        broker_for_events.confirm(&confirmation_id, true);
-                    } else {
-                        let broker = broker_for_events.clone();
-                        tokio::task::spawn_blocking(move || {
-                            eprint!(
-                                "[confirm] Allow {:?} ({})? [y/N]: ",
-                                command, verdict.reason
-                            );
-                            let _ = io::stderr().flush();
-                            let mut line = String::new();
-                            let allow = io::stdin().read_line(&mut line).is_ok()
-                                && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-                            broker.confirm(&confirmation_id, allow);
-                        });
-                    }
-                }
-                _ => {}
+                event_broker.confirm(&id, true);
             }
-        }
+            Notice::Confirm { id, action, reason } => {
+                ask_to_confirm(action, reason, id, event_broker.clone());
+            }
+        })
+        .await;
     });
 
-    let brain_stop = brain.clone();
-    let ctrl_c = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = brain_stop.stop();
-        }
-    });
-
-    let req = TaskRunRequest {
-        task,
-        mode,
-        engine,
-        model,
-        target_app,
-        max_turns,
-        max_turns_hard: hard_max_turns.map(|cap| cap.max(max_turns)),
-        max_context_tokens: None,
-        stagnation_limit: None,
-        resume_run_id: None,
-        computer_id: None,
-        step_profile: profile,
-        ..Default::default()
-    };
-    let status = brain.run_task(req, Some(broker)).await?;
-    ctrl_c.abort();
-    event_task.abort();
+    let status = stop_on_interrupt(
+        &brain,
+        tokio::signal::ctrl_c(),
+        brain.run_task(request, Some(broker)),
+    )
+    .await;
+    drop(brain);
+    event_task.await?;
+    let status = status?;
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&status)?);
@@ -428,8 +342,7 @@ async fn cmd_run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_bench(args: Vec<String>) -> Result<()> {
-    let json_out = args.iter().any(|a| a == "--json");
+async fn cmd_bench(json_out: bool) -> Result<()> {
     let report = tokio::task::spawn_blocking(sf_runtime::run_benchmarks).await??;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -447,9 +360,7 @@ async fn cmd_bench(args: Vec<String>) -> Result<()> {
     );
     println!(
         "  workflow_total:      median={:.2}us (min={:.2}, max={:.2})",
-        report.workflow_total.median_us,
-        report.workflow_total.min_us,
-        report.workflow_total.max_us
+        report.workflow_total.median_us, report.workflow_total.min_us, report.workflow_total.max_us
     );
     println!(
         "  change_gate/frame:   median={:.2}us (min={:.2}, max={:.2}) [{}x{}]",
@@ -496,32 +407,20 @@ async fn cmd_bench(args: Vec<String>) -> Result<()> {
         report.full_jpeg_bytes,
         report.full_estimated_tokens
     );
-    println!(
-        "  ring_memory:         peak={} / {} bytes ({} frames)",
-        report.ring_peak_payload_bytes, report.ring_capacity_bytes, report.ring_frames_pushed
-    );
     Ok(())
 }
 
-fn parse_memo_kind(value: &str) -> Result<MemoKind> {
-    match value.to_ascii_lowercase().as_str() {
-        "note" => Ok(MemoKind::Note),
-        "finding" => Ok(MemoKind::Finding),
-        "steer" => Ok(MemoKind::Steer),
-        "annotation" => Ok(MemoKind::Annotation),
-        other => bail!("unknown memo kind: {other}"),
-    }
+fn open_memo_store(path: Option<PathBuf>) -> Result<MemoStore> {
+    let path = path
+        .filter(|path| path.is_absolute())
+        .context("memo commands need HOME or USERPROFILE set to an absolute directory")?;
+    MemoStore::with_path(path)
 }
 
-fn cmd_memo(args: Vec<String>) -> Result<()> {
-    let store = match MemoStore::default_path() {
-        Some(path) => MemoStore::with_path(path),
-        None => MemoStore::new(),
-    };
-    let mut it = args.into_iter();
-    let sub = it.next().unwrap_or_else(|| "list".into());
-    match sub.as_str() {
-        "list" | "ls" => {
+fn cmd_memo(command: MemoCommand) -> Result<()> {
+    let store = open_memo_store(MemoStore::default_path())?;
+    match command {
+        MemoCommand::List => {
             let entries = store.list();
             if entries.is_empty() {
                 println!("No memos stored.");
@@ -537,49 +436,32 @@ fn cmd_memo(args: Vec<String>) -> Result<()> {
                 println!("{} {pin}[{}]{app} {}", e.id, e.kind.tag(), e.text);
             }
         }
-        "add" => {
-            let mut pinned = false;
-            let mut kind = MemoKind::Note;
-            let mut parts = Vec::new();
-            while let Some(arg) = it.next() {
-                match arg.as_str() {
-                    "--pin" => pinned = true,
-                    "--kind" => kind = parse_memo_kind(&next_arg(&mut it, "--kind")?)?,
-                    other if other.starts_with("--") => bail!("unknown flag for memo add: {other}"),
-                    _ => parts.push(arg),
-                }
-            }
-            let text = parts.join(" ");
+        MemoCommand::Add { kind, text, pinned } => {
             let entry = store
-                .add(kind, &text, pinned, None)
+                .add(kind, &text, pinned, None)?
                 .context("memo text was empty or contained sensitive credentials")?;
             println!("Saved memo {} [{}]", entry.id, entry.kind.tag());
         }
-        "pin" => {
-            let id = it.next().context("memo id is required")?;
+        MemoCommand::Pin(id) => {
             let state = store
-                .toggle_pin(&id)
+                .toggle_pin(&id)?
                 .with_context(|| format!("memo not found: {id}"))?;
             println!("Memo {id} pinned={state}");
         }
-        "delete" | "rm" => {
-            let id = it.next().context("memo id is required")?;
-            if !store.delete(&id) {
-                bail!("memo not found: {id}");
+        MemoCommand::Delete(id) => {
+            if !store.delete(&id)? {
+                anyhow::bail!("memo not found: {id}");
             }
             println!("Deleted memo {id}");
         }
-        "clear" => {
-            let all = it.any(|a| a == "--all");
-            if all {
-                store.clear_all();
-                println!("Cleared all memos.");
-            } else {
-                store.clear_unpinned();
-                println!("Cleared unpinned memos.");
-            }
+        MemoCommand::Clear { all: true } => {
+            store.clear_all()?;
+            println!("Cleared all memos.");
         }
-        other => bail!("unknown memo subcommand: {other}\n\n{}", usage()),
+        MemoCommand::Clear { all: false } => {
+            store.clear_unpinned()?;
+            println!("Cleared unpinned memos.");
+        }
     }
     Ok(())
 }
@@ -605,69 +487,37 @@ fn cmd_hud(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_mcp(args: Vec<String>) -> Result<()> {
-    let mut mode = InputMode::Drive;
-    let mut enable_shell = true;
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--mode" => mode = parse_mode(&next_arg(&mut it, "--mode")?)?,
-            "--shell" => enable_shell = true,
-            "--no-shell" => enable_shell = false,
-            other => bail!("unknown flag for mcp: {other}"),
-        }
-    }
-    let state = Arc::new(RuntimeState::new(build_brain(
-        mode,
-        enable_shell,
-        true,
-        false,
-    )));
+async fn cmd_mcp(mode: InputMode, shell: bool) -> Result<()> {
+    let state = Arc::new(RuntimeState::new(agent_brain(mode, shell, true, false)?));
     sf_runtime::mcp::run_stdio(state).await
 }
 
-async fn cmd_serve(args: Vec<String>) -> Result<()> {
-    let mut bind: SocketAddr = "127.0.0.1:4210".parse()?;
-    let mut mode = InputMode::Drive;
-    let mut enable_shell = true;
-    let mut it = args.into_iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--bind" => bind = next_arg(&mut it, "--bind")?.parse()?,
-            "--mode" => mode = parse_mode(&next_arg(&mut it, "--mode")?)?,
-            "--shell" => enable_shell = true,
-            "--no-shell" => enable_shell = false,
-            other => bail!("unknown flag for serve: {other}"),
-        }
-    }
-    let state = Arc::new(RuntimeState::new(build_brain(
-        mode,
-        enable_shell,
-        true,
-        false,
-    )));
+async fn cmd_serve(bind: SocketAddr, mode: InputMode, shell: bool) -> Result<()> {
+    let state = Arc::new(RuntimeState::new(agent_brain(mode, shell, true, false)?));
     sf_runtime::serve(state, bind, None).await
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        println!("{}", usage());
-        return Ok(());
-    }
-    let cmd = args.remove(0);
-    match cmd.as_str() {
-        "doctor" => cmd_doctor(args).await,
-        "observe" => cmd_observe(args).await,
-        "run" => cmd_run(args).await,
-        "act" => cmd_act(args).await,
-        "memo" => cmd_memo(args),
-        "hud" => cmd_hud(args),
-        "bench" => cmd_bench(args).await,
-        "mcp" => cmd_mcp(args).await,
-        "serve" => cmd_serve(args).await,
-        other => bail!("unknown subcommand: {other}\n\n{}", usage()),
+    match args::parse(env::args().skip(1).collect())? {
+        Command::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Command::Doctor { json } => cmd_doctor(json).await,
+        Command::Observe { app, vision, json } => cmd_observe(app, vision, json).await,
+        Command::Run(options) => cmd_run(*options).await,
+        Command::Act {
+            action,
+            mode,
+            app,
+            json,
+        } => cmd_act(action, mode, app, json).await,
+        Command::Memo(command) => cmd_memo(command),
+        Command::Hud(args) => cmd_hud(args),
+        Command::Bench { json } => cmd_bench(json).await,
+        Command::Mcp { mode, shell } => cmd_mcp(mode, shell).await,
+        Command::Serve { bind, mode, shell } => cmd_serve(bind, mode, shell).await,
     }
 }
 
@@ -683,5 +533,62 @@ mod tests {
         assert!(!user_finished(Ok(2), "Q\n"));
         assert!(!user_finished(Ok(0), ""));
         assert!(!user_finished(Err(io::ErrorKind::BrokenPipe.into()), ""));
+    }
+
+    fn engine(id: &str, ready: bool) -> EngineStatus {
+        EngineStatus {
+            id: id.into(),
+            display_name: id.into(),
+            binary: id.into(),
+            transport: sf_protocol::EngineTransport::JsonRpc,
+            installed: ready,
+            auth_ready: ready,
+            subscription_zero_token: ready,
+            resolved_path: None,
+            priority: 1,
+        }
+    }
+
+    #[test]
+    fn fast_mode_never_replaces_an_explicit_engine() {
+        let engines = [engine("aether", true), engine("codex", false)];
+        let fast = |preferred: Option<&str>| {
+            let mut request = TaskRunRequest {
+                engine: preferred.map(str::to_owned),
+                ..Default::default()
+            };
+            apply_fast_mode(&mut request, &engines, None);
+            (request.engine, request.model)
+        };
+        let aether = (Some("aether".into()), Some("gpt-6-luna".into()));
+        assert_eq!(fast(None), aether);
+        assert_eq!(fast(Some("auto")), aether);
+        assert_eq!(fast(Some("codex")), (Some("codex".into()), None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupt_stops_the_run_and_returns_its_final_status() {
+        let brain = Arc::new(StarfallBrain::new(
+            Arc::new(sf_os::MockOsBackend::new()),
+            BrainConfig::default(),
+        ));
+        let started = std::time::Instant::now();
+        let status = stop_on_interrupt(
+            &brain,
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Ok(())
+            },
+            brain.act(
+                ActionCommand::Wait { ms: 8_000 },
+                InputMode::Drive,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.state, RunState::Stopped);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
     }
 }

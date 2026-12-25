@@ -35,6 +35,13 @@ pub enum AccessMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Read,
+    Write,
+    Decide,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthError {
     Unauthorized,
     Forbidden,
@@ -45,7 +52,7 @@ pub trait HostAuthorizer: Send + Sync {
         &self,
         headers: &HeaderMap,
         host: Option<&str>,
-        operation: &str,
+        operation: Operation,
     ) -> Result<Principal, AuthError>;
 }
 
@@ -118,10 +125,10 @@ impl HostAuthorizer for HostAuthPolicy {
         &self,
         headers: &HeaderMap,
         host: Option<&str>,
-        operation: &str,
+        operation: Operation,
     ) -> Result<Principal, AuthError> {
         if self.mode == AccessMode::LocalOnly {
-            if host.is_some_and(|host| !loopback(host)) {
+            if !host.is_some_and(loopback) {
                 return Err(AuthError::Forbidden);
             }
             return Ok(Principal::local(&self.workspace_id));
@@ -131,10 +138,9 @@ impl HostAuthorizer for HostAuthPolicy {
             .filter(|p| p.workspace_id == self.workspace_id && !p.subject.trim().is_empty())
             .ok_or(AuthError::Unauthorized)?;
         let allowed = match operation {
-            "starfall.read" => principal.can_read,
-            "starfall.write" => principal.can_write,
-            "decisions.write" => principal.can_approve,
-            _ => false,
+            Operation::Read => principal.can_read,
+            Operation::Write => principal.can_write,
+            Operation::Decide => principal.can_approve,
         };
         allowed
             .then(|| principal.clone())

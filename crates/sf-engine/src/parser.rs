@@ -797,7 +797,15 @@ mod tests {
         assert!(valid_mark_ref("@m12"));
         assert!(!valid_ref("@m1"));
         assert!(!valid_mark_ref("@e1"));
-        for bad in ["@m", "@m0", "@m00", "@mabc", "@m+1", "@m-1", "@m99999999999"] {
+        for bad in [
+            "@m",
+            "@m0",
+            "@m00",
+            "@mabc",
+            "@m+1",
+            "@m-1",
+            "@m99999999999",
+        ] {
             assert!(!valid_mark_ref(bad), "{bad}");
         }
 

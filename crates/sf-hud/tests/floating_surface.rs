@@ -1,3 +1,4 @@
+use sf_hud::annotate::{CORNER_PANEL_EDGE_MARGIN_PX, CORNER_PANEL_WIDTH_PX, panel_height};
 use sf_hud::onboarding::{OnboardingPlatform, OnboardingSnapshot};
 use sf_hud::placement::{BAR_HEIGHT_PT, BAR_WIDTH_PT, card_origin};
 use sf_hud::state::{
@@ -363,6 +364,21 @@ fn floating_bar_expands_bubbles_and_annotates_the_whole_display(platform: &Headl
     assert!(region.is_region);
     assert!((region.x * DISPLAY.w as f32 - 600.0).abs() < 0.5);
     assert!((region.w * DISPLAY.w as f32 - 300.0).abs() < 0.5);
+
+    harness.settle();
+    let card = harness.alpha_map();
+    let column = DISPLAY.w - CORNER_PANEL_EDGE_MARGIN_PX as u32 - CORNER_PANEL_WIDTH_PX as u32 / 2;
+    let top = DISPLAY.h
+        - CORNER_PANEL_EDGE_MARGIN_PX as u32
+        - panel_height(marks.row_count(), false, false) as u32;
+    assert!(
+        card.at(column, top + 3) > 200,
+        "the card reaches its computed top"
+    );
+    assert!(
+        card.at(column, top - 3) < 100,
+        "the card stops at its computed top"
+    );
 
     harness.key(slint::platform::Key::Escape);
     assert!(harness.hud.get_annotate_confirm_close());

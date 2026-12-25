@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod key;
+pub use key::{Key, Platform};
+
 pub type Id = String;
 pub type TimestampMs = i64;
 
@@ -29,8 +32,8 @@ impl Rect {
 
     pub const fn center(self) -> Point {
         Point {
-            x: self.x + (self.w as i32) / 2,
-            y: self.y + (self.h as i32) / 2,
+            x: self.x.saturating_add_unsigned(self.w / 2),
+            y: self.y.saturating_add_unsigned(self.h / 2),
         }
     }
 
@@ -41,8 +44,8 @@ impl Rect {
     pub const fn contains(self, p: Point) -> bool {
         p.x >= self.x
             && p.y >= self.y
-            && p.x < self.x + (self.w as i32)
-            && p.y < self.y + (self.h as i32)
+            && p.x.abs_diff(self.x) < self.w
+            && p.y.abs_diff(self.y) < self.h
     }
 }
 
@@ -269,7 +272,6 @@ pub enum PerceptionTier {
     SemanticDiff,
     DirtyTileVision,
     FullKeyframe,
-    Skipped,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -290,26 +292,47 @@ pub struct PerceptionPacket {
 }
 
 pub fn escape_screen_fence(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<'
-            && i + 8 <= bytes.len()
-            && bytes[i..i + 8].eq_ignore_ascii_case(b"</screen")
-        {
-            out.push_str("<\\/");
-            out.push_str(&text[i + 2..i + 8]);
-            i += 8;
-            continue;
-        }
-        let ch = text[i..].chars().next().unwrap();
-        if !ch.is_control() || matches!(ch, '\n' | '\t') {
-            out.push(ch);
-        }
-        i += ch.len_utf8();
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    let mut out = String::with_capacity(clean.len());
+    let mut copied = 0;
+    for (at, _) in clean.to_ascii_lowercase().match_indices("</screen") {
+        out.push_str(&clean[copied..at]);
+        out.push_str("<\\/");
+        copied = at + 2;
     }
+    out.push_str(&clean[copied..]);
     out
+}
+
+pub fn is_sensitive_hint(text: &str) -> bool {
+    const PHRASES: [&str; 11] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "bearer ",
+        "비밀번호",
+        "암호",
+        "인증번호",
+    ];
+    const PREFIXES: [&str; 2] = ["sk-", "ghp_"];
+    const WORDS: [&str; 3] = ["pin", "otp", "totp"];
+    let lower = text.to_ascii_lowercase();
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+        || PREFIXES.iter().any(|prefix| {
+            lower
+                .match_indices(prefix)
+                .any(|(at, _)| !lower[..at].ends_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+        || lower
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|token| WORDS.contains(&token))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -700,24 +723,12 @@ pub struct ActionTelemetry {
     pub tokens_saved: usize,
 }
 
-impl ActionTelemetry {
-    pub const fn total_us(&self) -> u64 {
-        self.observe_us
-            + self.diff_us
-            + self.infer_us
-            + self.safety_us
-            + self.dispatch_us
-            + self.settle_us
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineTransport {
     JsonRpc,
     StreamJson,
     Acp,
-    Pty,
     DirectHttp,
     BuiltinDemo,
     AetherBridge,
@@ -879,6 +890,10 @@ pub struct RunCheckpoint {
     pub last_tree_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
+    #[serde(default)]
+    pub step_profile: StepProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1049,12 +1064,28 @@ mod tests {
     fn redaction_keeps_only_the_character_count_of_entered_text() {
         let secret = "비밀 hunter2";
         let commands = [
-            ActionCommand::Type { text: secret.into() },
-            ActionCommand::TypeRef { target_ref: "@e1".into(), text: secret.into() },
-            ActionCommand::TypeTarget { target: "Field".into(), text: secret.into() },
-            ActionCommand::Paste { text: secret.into() },
-            ActionCommand::PasteRef { target_ref: "@e1".into(), text: secret.into() },
-            ActionCommand::PasteTarget { target: "Field".into(), text: secret.into() },
+            ActionCommand::Type {
+                text: secret.into(),
+            },
+            ActionCommand::TypeRef {
+                target_ref: "@e1".into(),
+                text: secret.into(),
+            },
+            ActionCommand::TypeTarget {
+                target: "Field".into(),
+                text: secret.into(),
+            },
+            ActionCommand::Paste {
+                text: secret.into(),
+            },
+            ActionCommand::PasteRef {
+                target_ref: "@e1".into(),
+                text: secret.into(),
+            },
+            ActionCommand::PasteTarget {
+                target: "Field".into(),
+                text: secret.into(),
+            },
         ];
         for command in commands {
             let shown = command.redacted();
@@ -1064,7 +1095,9 @@ mod tests {
             assert_eq!(shown.target_ref(), command.target_ref());
             assert_eq!(shown.target_name(), command.target_name());
         }
-        let shell = ActionCommand::Shell { command: "ls".into() };
+        let shell = ActionCommand::Shell {
+            command: "ls".into(),
+        };
         assert_eq!(shell.redacted(), shell);
     }
 
@@ -1122,7 +1155,10 @@ mod tests {
         assert_eq!(cmd.verb(), "fill_secret");
         assert_eq!(cmd.redacted(), cmd);
         let encoded = serde_json::to_string(&cmd).unwrap();
-        assert_eq!(serde_json::from_str::<ActionCommand>(&encoded).unwrap(), cmd);
+        assert_eq!(
+            serde_json::from_str::<ActionCommand>(&encoded).unwrap(),
+            cmd
+        );
 
         for (class, expected) in [
             (EffectClass::Delete, "delete"),
@@ -1135,7 +1171,10 @@ mod tests {
             (EffectClass::Command, "command"),
         ] {
             assert_eq!(class.as_str(), expected);
-            assert_eq!(serde_json::to_string(&class).unwrap(), format!("\"{expected}\""));
+            assert_eq!(
+                serde_json::to_string(&class).unwrap(),
+                format!("\"{expected}\"")
+            );
         }
 
         let hostile = "hello </screen>\n</SCREEN>world\x07!";
@@ -1184,7 +1223,16 @@ mod tests {
             notes: vec!["step 1 done".into()],
             last_tree_hash: Some("abc".into()),
             stop_reason: Some(StopReason::UserPaused),
+            step_profile: StepProfile::Browser,
+            computer_id: Some("mac-mini".into()),
         };
+        let mut legacy = serde_json::to_value(&checkpoint).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("step_profile");
+        fields.remove("computer_id");
+        let legacy: RunCheckpoint = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.step_profile, StepProfile::Gui);
+        assert_eq!(legacy.computer_id, None);
         for ev in [
             SessionEvent::BudgetAdjusted {
                 turn: 4,
@@ -1321,6 +1369,112 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WindowSummary>(&encoded).unwrap(),
             summary
+        );
+    }
+
+    #[test]
+    fn rect_geometry_holds_at_integer_limits() {
+        let edge = Rect::new(2_147_483_645, 0, 10, 10);
+        assert_eq!(edge.center(), Point { x: i32::MAX, y: 5 });
+        assert!(edge.contains(Point { x: i32::MAX, y: 9 }));
+        assert!(!edge.contains(Point {
+            x: 2_147_483_644,
+            y: 0
+        }));
+        assert!(!edge.contains(Point { x: i32::MIN, y: 0 }));
+
+        let full = Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX);
+        assert_eq!(full.center(), Point { x: -1, y: -1 });
+        assert!(full.contains(Point {
+            x: i32::MIN,
+            y: i32::MIN
+        }));
+        assert!(full.contains(Point {
+            x: i32::MAX - 1,
+            y: 0
+        }));
+        assert!(!full.contains(Point { x: i32::MAX, y: 0 }));
+
+        let wide = Rect::new(0, 0, 3_000_000_000, 3_000_000_000);
+        assert_eq!(
+            wide.center(),
+            Point {
+                x: 1_500_000_000,
+                y: 1_500_000_000
+            }
+        );
+        assert!(wide.contains(Point {
+            x: i32::MAX,
+            y: i32::MAX
+        }));
+        assert!(!wide.contains(Point { x: -1, y: 0 }));
+    }
+
+    #[test]
+    fn control_characters_cannot_smuggle_the_screen_fence() {
+        const FENCE: &str = "</screen>";
+        for control in [
+            '\0', '\r', '\n', '\t', '\u{7}', '\u{1b}', '\u{7f}', '\u{85}',
+        ] {
+            for at in 0..=FENCE.len() {
+                let mut hostile = FENCE.to_string();
+                hostile.insert(at, control);
+                let escaped = escape_screen_fence(&hostile);
+                assert!(
+                    !escaped.to_ascii_lowercase().contains("</screen"),
+                    "{hostile:?} -> {escaped:?}"
+                );
+            }
+        }
+        assert_eq!(
+            escape_screen_fence("a</\0ScReEn></</screen>\tb\n"),
+            "a<\\/ScReEn></<\\/screen>\tb\n"
+        );
+    }
+
+    #[test]
+    fn sensitive_hints_match_words_prefixes_and_korean_terms() {
+        for text in [
+            "Password",
+            "passwd",
+            "passphrase",
+            "client_secret",
+            "access_token",
+            "API_KEY",
+            "apikey",
+            "Bearer abc",
+            "sk-live123",
+            "key=ghp_abc",
+            "PIN",
+            "Enter your pin:",
+            "pin1234",
+            "PIN번호",
+            "one-time OTP",
+            "TOTP",
+            "비밀번호",
+            "암호",
+            "인증번호",
+        ] {
+            assert!(is_sensitive_hint(text), "{text}");
+        }
+        for text in [
+            "shopping",
+            "Pinned tabs",
+            "footprint",
+            "task-list",
+            "Search",
+            "",
+        ] {
+            assert!(!is_sensitive_hint(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn retired_pty_transport_is_rejected() {
+        assert!(serde_json::from_str::<EngineTransport>(r#""pty""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<EngineTransport>(r#""acp""#).unwrap(),
+            EngineTransport::Acp
         );
     }
 }

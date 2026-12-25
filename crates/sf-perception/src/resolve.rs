@@ -201,10 +201,7 @@ fn parse_query(query: &str) -> ParsedQuery {
     }
 
     if after_spatial.is_empty() && spatial.len() > 1 {
-        let first = match_spatial(
-            &raw_non_ord[0],
-            raw_non_ord.get(1).map(String::as_str),
-        );
+        let first = match_spatial(&raw_non_ord[0], raw_non_ord.get(1).map(String::as_str));
         if let Some((sq, step)) = first {
             spatial = vec![sq];
             after_spatial = raw_non_ord[step..].to_vec();
@@ -407,63 +404,81 @@ fn score_candidates<'a>(
 ) -> Vec<(&'a UiNode, f32, bool)> {
     let (hints, content) = extract_hints_and_content(toks);
     let (full_query, content_query) = (toks.join(" "), content.join(" "));
-    let mut scored: Vec<(&UiNode, f32, bool)> = candidates
-        .iter()
-        .map(|&node| {
-            let name_toks = tokens(&node.name);
-            let name_norm = name_toks.join(" ");
-            let matched_hints = hints.iter().filter(|&&h| role_matches(node.role, h)).count();
-            if !name_norm.is_empty() && name_norm == full_query {
-                let (score, exact) = if prefer_text_input && !node.role.is_text_input() {
-                    (0.85, false)
-                } else {
-                    (1.0, true)
-                };
-                return (node, score, exact);
-            }
-            let s_val = if name_norm.is_empty() && !node.secure {
-                node.value.as_deref().map_or(0.0, |v| {
-                    let vt = tokens(v);
-                    let vn = vt.join(" ");
-                    0.85 * text_similarity(toks, &full_query, &vt, &vn)
-                        .max(text_similarity(&content, &content_query, &vt, &vn))
-                })
-            } else {
-                0.0
-            };
-            let text_score = text_similarity(toks, &full_query, &name_toks, &name_norm)
-                .max(text_similarity(&content, &content_query, &name_toks, &name_norm))
-                .max(s_val);
-            let mut score = if content.is_empty() && !hints.is_empty() {
-                if matched_hints > 0 {
-                    let extra = 0.05 * (matched_hints - 1).min(2) as f32;
-                    if text_score > 0.0 {
-                        (0.60 + 0.35 * text_score + extra).min(0.98)
+    let mut scored: Vec<(&UiNode, f32, bool)> =
+        candidates
+            .iter()
+            .map(|&node| {
+                let name_toks = tokens(&node.name);
+                let name_norm = name_toks.join(" ");
+                let matched_hints = hints
+                    .iter()
+                    .filter(|&&h| role_matches(node.role, h))
+                    .count();
+                if !name_norm.is_empty() && name_norm == full_query {
+                    let (score, exact) = if prefer_text_input && !node.role.is_text_input() {
+                        (0.85, false)
                     } else {
-                        (0.55 + extra).min(0.70)
-                    }
-                } else {
-                    (text_score - 0.08).max(0.0)
+                        (1.0, true)
+                    };
+                    return (node, score, exact);
                 }
-            } else if text_score == 0.0 {
-                0.0
-            } else {
-                let role_adj = if matched_hints > 0 {
-                    0.12 + 0.02 * (matched_hints - 1).min(2) as f32
-                } else if !hints.is_empty() {
-                    -0.18
-                } else {
+                let s_val =
+                    if name_norm.is_empty() && !node.secure {
+                        node.value.as_deref().map_or(0.0, |v| {
+                            let vt = tokens(v);
+                            let vn = vt.join(" ");
+                            0.85 * text_similarity(toks, &full_query, &vt, &vn)
+                                .max(text_similarity(&content, &content_query, &vt, &vn))
+                        })
+                    } else {
+                        0.0
+                    };
+                let text_score = text_similarity(toks, &full_query, &name_toks, &name_norm)
+                    .max(text_similarity(
+                        &content,
+                        &content_query,
+                        &name_toks,
+                        &name_norm,
+                    ))
+                    .max(s_val);
+                let mut score = if content.is_empty() && !hints.is_empty() {
+                    if matched_hints > 0 {
+                        let extra = 0.05 * (matched_hints - 1).min(2) as f32;
+                        if text_score > 0.0 {
+                            (0.60 + 0.35 * text_score + extra).min(0.98)
+                        } else {
+                            (0.55 + extra).min(0.70)
+                        }
+                    } else {
+                        (text_score - 0.08).max(0.0)
+                    }
+                } else if text_score == 0.0 {
                     0.0
+                } else {
+                    let role_adj = if matched_hints > 0 {
+                        0.12 + 0.02 * (matched_hints - 1).min(2) as f32
+                    } else if !hints.is_empty() {
+                        -0.18
+                    } else {
+                        0.0
+                    };
+                    let inter_adj = if node.role.is_interactive() {
+                        0.0
+                    } else {
+                        -0.06
+                    };
+                    text_score + role_adj + inter_adj
                 };
-                let inter_adj = if node.role.is_interactive() { 0.0 } else { -0.06 };
-                text_score + role_adj + inter_adj
-            };
-            if score > 0.0 && prefer_text_input {
-                score += if node.role.is_text_input() { 0.08 } else { -0.12 };
-            }
-            (node, score.clamp(0.0, 0.98), false)
-        })
-        .collect();
+                if score > 0.0 && prefer_text_input {
+                    score += if node.role.is_text_input() {
+                        0.08
+                    } else {
+                        -0.12
+                    };
+                }
+                (node, score.clamp(0.0, 0.98), false)
+            })
+            .collect();
     scored.sort_by(|a, b| {
         b.1.total_cmp(&a.1)
             .then_with(|| b.0.role.is_interactive().cmp(&a.0.role.is_interactive()))
@@ -485,9 +500,7 @@ fn spatial_cmp(a: &UiNode, b: &UiNode, qualifiers: &[SpatialQualifier]) -> Order
         (Some(v), Some(h)) => {
             let v_ord = match v {
                 SpatialQualifier::Top => a.bounds.y.div_euclid(8).cmp(&b.bounds.y.div_euclid(8)),
-                SpatialQualifier::Bottom => {
-                    b.bounds.y.div_euclid(8).cmp(&a.bounds.y.div_euclid(8))
-                }
+                SpatialQualifier::Bottom => b.bounds.y.div_euclid(8).cmp(&a.bounds.y.div_euclid(8)),
                 _ => Ordering::Equal,
             };
             let h_ord = match h {
@@ -526,9 +539,8 @@ pub fn resolve_ax_target(
                 score_candidates(&candidates, &parsed.after_spatial, prefer_text_input);
             let raw_top = raw_scored.first().copied();
             let spatial_top_score = spatial_scored.first().map_or(0.0, |x| x.1);
-            let keep_literal = raw_top.is_some_and(|(_, s, exact)| {
-                exact || (s >= 0.70 && s > spatial_top_score + 0.05)
-            });
+            let keep_literal = raw_top
+                .is_some_and(|(_, s, exact)| exact || (s >= 0.70 && s > spatial_top_score + 0.05));
             if keep_literal {
                 (raw_scored, &[])
             } else {
@@ -602,8 +614,8 @@ pub fn resolve_ax_target(
         .iter()
         .filter(|(n, _, ex)| *ex && n.role.is_interactive())
         .count();
-    let unique_exact =
-        top_exact && (exact_count == 1 || (top_node.role.is_interactive() && interactive_exact == 1));
+    let unique_exact = top_exact
+        && (exact_count == 1 || (top_node.role.is_interactive() && interactive_exact == 1));
     if !unique_exact
         && let Some(&(_, second_score, _)) = scored.get(1)
         && top_score >= 0.55
@@ -830,16 +842,20 @@ mod tests {
             node("@en", UiRole::Button, "Save", 10, 10),
             node("@ko", UiRole::Button, "저장", 100, 10),
         ]);
-        let TargetResolution::Matched { node: m1, score: s1 } =
-            resolve_ax_target("Save", &tree, false)
+        let TargetResolution::Matched {
+            node: m1,
+            score: s1,
+        } = resolve_ax_target("Save", &tree, false)
         else {
             panic!()
         };
         assert_eq!(m1.ref_id, "@en");
         assert_eq!(s1, 1.0);
 
-        let TargetResolution::Matched { node: m2, score: s2 } =
-            resolve_ax_target("저장", &tree, false)
+        let TargetResolution::Matched {
+            node: m2,
+            score: s2,
+        } = resolve_ax_target("저장", &tree, false)
         else {
             panic!()
         };
@@ -922,8 +938,7 @@ mod tests {
             TargetResolution::Ambiguous { candidates } if candidates.len() == 2
         ));
 
-        let TargetResolution::Matched { node: m, score } =
-            resolve_ax_target("Email", &tree, true)
+        let TargetResolution::Matched { node: m, score } = resolve_ax_target("Email", &tree, true)
         else {
             panic!()
         };

@@ -25,10 +25,6 @@ impl HeldState {
         self.keys.is_empty() && self.mouse.is_none()
     }
 
-    pub fn held_keys(&self) -> &[String] {
-        &self.keys
-    }
-
     pub fn held_mouse(&self) -> Option<MouseButton> {
         self.mouse
     }

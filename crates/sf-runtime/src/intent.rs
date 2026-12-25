@@ -31,8 +31,6 @@ impl RunIntent {
             instruction: Some(self.user_instruction.as_deref().unwrap_or(task)),
             annotated_targets: &self.annotated_targets,
             annotated_regions: &self.annotated_regions,
-            secure_target_ref: None,
-            ambiguous_target: false,
             bot_authored: self.bot_authored,
         }
     }

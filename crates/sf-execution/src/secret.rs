@@ -30,7 +30,10 @@ mod tests {
             actor: None,
             run_id: None,
         };
-        assert_eq!(DenyAllSecretFiller.fill(&req), Err(FillRefusal::NotConfigured));
+        assert_eq!(
+            DenyAllSecretFiller.fill(&req),
+            Err(FillRefusal::NotConfigured)
+        );
         assert_eq!(
             DenyAllSecretFiller.arm_passkey("example.com", None),
             Err(FillRefusal::NotConfigured)

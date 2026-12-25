@@ -4,29 +4,9 @@ pub use sf_execution::{
 };
 use sf_protocol::{ActionCommand, MouseButton, SecretSlot, StepProfile};
 
-const BROWSER_MARKERS: [&str; 7] = [
-    "http://",
-    "https://",
-    "browser",
-    "tab",
-    "dom",
-    "웹",
-    "브라우저",
-];
-
-const SHELL_MARKERS: [&str; 11] = [
-    "cargo ",
-    "git ",
-    "npm ",
-    "ls ",
-    "cat ",
-    "shell",
-    "terminal",
-    "파일",
-    "빌드",
-    "테스트",
-    "터미널",
-];
+const URL_PREFIXES: [&str; 2] = ["http://", "https://"];
+const BROWSER_WORDS: [&str; 3] = ["browser", "tab", "dom"];
+const BROWSER_STEMS: [&str; 2] = ["웹", "브라우저"];
 
 const GUI_PROMPT: &str = "Profile: gui. Tools: click @eN, focus @eN, type @eN \"text\", fill_secret @eN SLOT \"origin\", press KEY+KEY, wait MS, done \"summary\". Use visible refs only.";
 const BROWSER_PROMPT: &str = "Profile: browser. Tools: open \"url\", click \"selector\", fill \"selector\" \"text\", fill_secret \"selector\" SLOT \"origin\", read \"selector\", ask_user \"reason\", done \"summary\". Act on the DOM only. Use ask_user for a CAPTCHA, a payment, or a sign-in or 2FA step that fill_secret cannot complete. Reply with tool lines only.";
@@ -37,11 +17,15 @@ pub fn classify_step_profile(task: &str, explicit: Option<StepProfile>) -> StepP
         return profile;
     }
     let task = task.to_lowercase();
-    let mentions = |markers: &[&str]| markers.iter().any(|marker| task.contains(marker));
-    if mentions(&BROWSER_MARKERS) {
+    let browser = URL_PREFIXES.iter().any(|prefix| task.contains(prefix))
+        || task
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| BROWSER_WORDS.contains(&word))
+        || task
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| BROWSER_STEMS.iter().any(|stem| word.starts_with(stem)));
+    if browser {
         StepProfile::Browser
-    } else if mentions(&SHELL_MARKERS) {
-        StepProfile::Shell
     } else {
         StepProfile::Gui
     }
@@ -115,9 +99,9 @@ impl ProfileStep {
             Self::Shell { command } => ActionCommand::Shell {
                 command: command.clone(),
             },
-            Self::Browser(BrowserAction::Open { url }) => ActionCommand::OpenUrl {
-                url: url.clone(),
-            },
+            Self::Browser(BrowserAction::Open { url }) => {
+                ActionCommand::OpenUrl { url: url.clone() }
+            }
             Self::Browser(BrowserAction::Click { selector }) => ActionCommand::ClickTarget {
                 target: selector.clone(),
                 button: MouseButton::Left,

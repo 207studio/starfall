@@ -81,11 +81,7 @@ impl LocalDecider {
         Self::check_done_with_context(task, summary, 1)
     }
 
-    pub fn check_done_with_context(
-        task: &str,
-        summary: &str,
-        commands_executed: u32,
-    ) -> DoneCheck {
+    pub fn check_done_with_context(task: &str, summary: &str, commands_executed: u32) -> DoneCheck {
         let trimmed = summary.trim();
         if trimmed.is_empty() {
             return DoneCheck::Accept;

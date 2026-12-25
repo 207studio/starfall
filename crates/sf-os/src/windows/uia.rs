@@ -282,7 +282,10 @@ pub fn inspect_point(point: Point, app: Option<&str>) -> Result<Option<UiNode>> 
     let wanted = app.is_empty()
         || app.parse() == Ok(pid)
         || window::executable_name(pid).is_some_and(|name| name.eq_ignore_ascii_case(app));
-    Ok((wanted && pid != std::process::id()).then(|| client.node(&element, String::new(), None, 0)))
+    Ok(
+        (wanted && pid != std::process::id())
+            .then(|| client.node(&element, String::new(), None, 0)),
+    )
 }
 
 fn is_unchanged(live: &UiNode, expected: &UiNode) -> bool {

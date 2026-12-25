@@ -4,19 +4,20 @@
 )]
 
 mod core_hud;
+mod launch;
 
 use anyhow::{Result, bail};
 use core_hud::CoreHudController;
+use launch::LaunchState;
+use sf_engine::select_engine;
 use sf_hud::annotate::{AnnotationMark, annotation_has_content, format_annotation_prompt};
 use sf_hud::bubbles::{PinRequest, pin_request};
-use sf_hud::core_link::{
-    CoreAuth, CoreLinkConfig, ends_run, hud_updates, marks_to_annotations,
-};
+use sf_hud::core_link::{CoreAuth, CoreLinkConfig, ends_run, hud_updates, marks_to_annotations};
 use sf_hud::instance::{InstanceLock, default_lock_path};
 use sf_hud::native;
 use sf_hud::onboarding::{
-    self, ActivationOutcome, OnboardingAction, OnboardingRecord,
-    OnboardingSnapshot, PERMISSION_POLL_INTERVAL,
+    self, ActivationOutcome, OnboardingAction, OnboardingRecord, OnboardingSnapshot,
+    PERMISSION_POLL_INTERVAL,
 };
 use sf_hud::state::{
     HudAction, HudChatMessage, HudController, HudFrame, HudHandoff, HudLaunchConfig, HudMemoItem,
@@ -35,7 +36,7 @@ use sf_runtime::{
     SkillCache, StarfallBrain,
 };
 use slint::ComponentHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -54,6 +55,39 @@ const HELP: &str = r#"starfall-hud — Starfall 데스크톱 HUD
   --preview-onboarding   예시 데이터로 설정 카드만 보여줘요 (에이전트를 실행하지 않아요)
   --preview-handoff      예시 데이터로 직접 입력 말풍선만 보여줘요 (에이전트를 실행하지 않아요)
   --help                 이 도움말을 보여줘요"#;
+
+type Emit = Arc<dyn Fn(HudUpdate) + Send + Sync>;
+
+fn kept_draft(draft: Option<u64>) -> &'static str {
+    if draft.is_some() {
+        " 그린 표시는 남아 있으니 화면 주석을 다시 열어 보내 주세요."
+    } else {
+        ""
+    }
+}
+
+fn assistant(text: impl Into<String>) -> HudUpdate {
+    HudUpdate::PushMessage(HudChatMessage::assistant(text))
+}
+
+fn stored<T>(state: &mut HudState, saved: Result<T>) -> Option<T> {
+    saved
+        .map_err(|err| {
+            state.apply_update(assistant(format!("메모를 저장하지 못했어요: {err:#}")));
+        })
+        .ok()
+}
+
+fn opened<T>(store: Option<Result<T>>, failure: &str, notices: &mut Vec<String>) -> Option<T> {
+    store?
+        .map_err(|err| notices.push(format!("{failure}: {err:#}")))
+        .ok()
+}
+
+fn claim_instance(path: &Path) -> Result<Option<InstanceLock>> {
+    InstanceLock::acquire(path)
+        .map_err(|err| anyhow::anyhow!("HUD 중복 실행을 확인하지 못해 시작하지 않았어요: {err}"))
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Flags {
@@ -81,21 +115,21 @@ impl Flags {
             } else {
                 match arg.as_str() {
                     "--core-url" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| anyhow::anyhow!("--core-url 뒤에 주소가 필요해요\n\n{HELP}"))?;
+                        let val = iter.next().ok_or_else(|| {
+                            anyhow::anyhow!("--core-url 뒤에 주소가 필요해요\n\n{HELP}")
+                        })?;
                         flags.core_url = Some(val);
                     }
                     "--session" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| anyhow::anyhow!("--session 뒤에 세션 ID가 필요해요\n\n{HELP}"))?;
+                        let val = iter.next().ok_or_else(|| {
+                            anyhow::anyhow!("--session 뒤에 세션 ID가 필요해요\n\n{HELP}")
+                        })?;
                         flags.session = Some(val);
                     }
                     "--bot" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| anyhow::anyhow!("--bot 뒤에 봇 ID가 필요해요\n\n{HELP}"))?;
+                        let val = iter.next().ok_or_else(|| {
+                            anyhow::anyhow!("--bot 뒤에 봇 ID가 필요해요\n\n{HELP}")
+                        })?;
                         flags.bot = Some(val);
                     }
                     "--auth-stdin" => flags.auth_stdin = true,
@@ -203,38 +237,6 @@ fn watch_setup(
     }
 }
 
-fn choose_engine(
-    report: &DoctorReport,
-    preferred: Option<&str>,
-    fast: bool,
-) -> (Option<String>, Option<String>) {
-    let ready = |id: &str| {
-        report
-            .engines
-            .iter()
-            .any(|engine| engine.id == id && engine.installed && engine.auth_ready)
-    };
-    let automatic = || {
-        if !fast {
-            None
-        } else if ready("aether") {
-            Some("aether")
-        } else {
-            report
-                .recommended_engine
-                .as_deref()
-                .filter(|id| *id == "codex")
-        }
-    };
-    let engine = preferred.filter(|id| ready(id)).or_else(automatic);
-    let model = match engine {
-        Some("aether") if fast => Some("gpt-6-luna"),
-        Some("codex") if fast => Some("gpt-6.2-sol"),
-        _ => None,
-    };
-    (engine.map(str::to_string), model.map(str::to_string))
-}
-
 fn answer_handoff(state: &mut HudState, action: &HudAction, accepted: bool) -> bool {
     let HudAction::ResumeHumanInput { completed, .. } = action else {
         return false;
@@ -275,16 +277,6 @@ fn to_hud_memo(entry: MemoEntry) -> HudMemoItem {
         text: entry.text,
         pinned: entry.pinned,
         timestamp,
-    }
-}
-
-fn to_runtime_memo_kind(kind: HudMemoKind) -> (MemoKind, bool) {
-    match kind {
-        HudMemoKind::Pinned => (MemoKind::Note, true),
-        HudMemoKind::Discovery => (MemoKind::Finding, false),
-        HudMemoKind::Annotation => (MemoKind::Annotation, false),
-        HudMemoKind::Steer => (MemoKind::Steer, false),
-        HudMemoKind::Note => (MemoKind::Note, false),
     }
 }
 
@@ -344,14 +336,10 @@ fn composer_gaze(overlay: &OverlayHandle, state: &HudState, target: Option<Point
     };
     overlay.show_bot(
         state.display_bounds,
-        None,
-        None,
         Some(bot),
         false,
         Some(gaze),
         OverlayPhase::Observing,
-        "STARFALL · 듣는 중...",
-        0,
     );
 }
 
@@ -394,7 +382,6 @@ fn bgra_frame_to_hud_frame(frame: &RawFrame, max_edge: u32) -> HudFrame {
         height: dst_h as u32,
         rgba,
         display,
-        pointer_x_norm: 0.25,
     }
 }
 
@@ -404,10 +391,13 @@ struct LiveHudController {
     runtime_state: Arc<RuntimeState>,
     memo: MemoStore,
     overlay: OverlayHandle,
-    sender: Arc<Mutex<Option<HudEventSender>>>,
+    sender: Mutex<Option<HudEventSender>>,
+    emit: Mutex<Option<Emit>>,
     active_run_id: Arc<Mutex<Option<String>>>,
     setup: Arc<Mutex<Setup>>,
     shield: Arc<HudShield>,
+    launches: Arc<LaunchState>,
+    hand_back: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl LiveHudController {
@@ -417,10 +407,13 @@ impl LiveHudController {
             .build()?;
         let backend = sf_os::default_backend();
         let (display_bounds, displays) = display_layout(backend.as_ref());
-        let memo = match MemoStore::default_path() {
-            Some(path) => MemoStore::with_path(path),
-            None => MemoStore::new(),
-        };
+        let mut notices = Vec::new();
+        let memo = opened(
+            MemoStore::default_path().map(MemoStore::with_path),
+            "메모를 불러오지 못했어요. 이번 실행의 메모는 저장되지 않아요",
+            &mut notices,
+        )
+        .unwrap_or_default();
         let overlay = OverlayHandle::spawn();
         let mut brain = StarfallBrain::new(
             Arc::clone(&backend),
@@ -434,8 +427,12 @@ impl LiveHudController {
         .with_overlay(overlay.clone());
         let shield = Arc::new(HudShield::default());
         brain = brain.with_dispatch_shield(shield.clone());
-        if let Some(cache_path) = SkillCache::default_cache_path() {
-            brain = brain.with_skill_cache(SkillCache::with_path(cache_path));
+        if let Some(skills) = opened(
+            SkillCache::default_cache_path().map(SkillCache::with_path),
+            "학습한 작업 기록을 불러오지 못했어요",
+            &mut notices,
+        ) {
+            brain = brain.with_skill_cache(skills);
         }
         let runtime_state = Arc::new(RuntimeState::new(Arc::new(brain)));
         let setup = Setup::load(onboarding::default_record_path());
@@ -450,11 +447,18 @@ impl LiveHudController {
             display_bounds,
             displays,
             initial_memos,
-            initial_messages: vec![HudChatMessage::assistant(
-                "Starfall 준비 완료 — GUI·CLI·메모·주석까지 한 번에 시켜보세요.",
-            )],
+            initial_messages: std::iter::once(
+                "Starfall 준비 완료 — GUI·CLI·메모·주석까지 한 번에 시켜보세요.".to_string(),
+            )
+            .chain(notices)
+            .map(HudChatMessage::assistant)
+            .collect(),
             onboarding,
             ..HudLaunchConfig::default()
+        };
+        let hand_back = {
+            let backend = Arc::clone(&backend);
+            Arc::new(move || hand_keyboard_back(backend.as_ref()))
         };
         let controller = Arc::new(Self {
             rt,
@@ -462,10 +466,13 @@ impl LiveHudController {
             runtime_state,
             memo,
             overlay,
-            sender: Arc::new(Mutex::new(None)),
-            active_run_id: Arc::new(Mutex::new(None)),
+            sender: Mutex::new(None),
+            emit: Mutex::new(None),
+            active_run_id: Arc::default(),
             setup: Arc::new(Mutex::new(setup)),
             shield,
+            launches: Arc::default(),
+            hand_back,
         });
         Ok((controller, config))
     }
@@ -473,6 +480,10 @@ impl LiveHudController {
     fn attach_sender(self: &Arc<Self>, sender: HudEventSender) {
         *self.sender.lock().unwrap() = Some(sender.clone());
         self.shield.attach(sender.clone());
+        let emit: Emit = Arc::new(move |update| {
+            let _ = sender.send(update);
+        });
+        *self.emit.lock().unwrap() = Some(Arc::clone(&emit));
         let mut events = self.runtime_state.brain.subscribe();
         let memo = self.memo.clone();
         let active_run_id = Arc::clone(&self.active_run_id);
@@ -489,11 +500,11 @@ impl LiveHudController {
                     *active_run_id.lock().unwrap() = None;
                 }
                 for update in hud_updates(event) {
-                    let _ = sender.send(update);
+                    emit(update);
                 }
                 if changes_memos {
                     let memos = memo.list().into_iter().map(to_hud_memo).collect();
-                    let _ = sender.send(HudUpdate::SetMemos(memos));
+                    emit(HudUpdate::SetMemos(memos));
                 }
             }
         });
@@ -591,19 +602,61 @@ impl LiveHudController {
         state.close_stack_if_empty();
     }
 
-    fn start_task(&self, task: String, fast: bool, marks: Vec<AnnotationMark>, display: Rect) {
+    fn emitter(&self) -> Emit {
+        let emit = self.emit.lock().unwrap().clone();
+        emit.unwrap_or_else(|| Arc::new(|_| {}))
+    }
+
+    fn steer(
+        &self,
+        note: &str,
+        targets: Vec<String>,
+        regions: Vec<Rect>,
+    ) -> std::result::Result<(), &'static str> {
+        if self.launches.pending() {
+            return Err("작업을 시작하는 중이라 아직 받지 못해요. 잠시 뒤 다시 보내 주세요.");
+        }
+        let run_id = self.active_run_id.lock().unwrap().clone();
+        let run_id = run_id.ok_or("진행 중인 작업을 찾지 못했어요.")?;
+        if self
+            .runtime_state
+            .steer_with_intent(&run_id, note, targets, regions)
+        {
+            Ok(())
+        } else {
+            Err("실행 중인 작업이 추가 지시를 받지 않았어요.")
+        }
+    }
+
+    fn start_task(
+        &self,
+        task: String,
+        fast: bool,
+        marks: Vec<AnnotationMark>,
+        display: Rect,
+        draft: Option<u64>,
+    ) {
         let runtime_state = Arc::clone(&self.runtime_state);
         let active_run_id = Arc::clone(&self.active_run_id);
-        let sender = self.sender.lock().unwrap().clone();
+        let emit = self.emitter();
         let preferred = lock_setup(&self.setup).record.preferred_engine.clone();
-        let backend = Arc::clone(&self.backend);
+        let hand_back = Arc::clone(&self.hand_back);
         let (annotated_targets, annotated_regions) = marks_to_annotations(&marks, display);
-        self.rt.spawn(async move {
-            let _ =
-                tokio::task::spawn_blocking(move || hand_keyboard_back(backend.as_ref())).await;
+        let launch = self.launches.begin();
+        self.rt.spawn_blocking(move || {
+            hand_back();
             let (engine, model) = if fast || preferred.is_some() {
                 let report = runtime_state.brain.doctor_report();
-                choose_engine(&report, preferred.as_deref(), fast)
+                let chosen = select_engine(
+                    &report.engines,
+                    report.recommended_engine.as_deref(),
+                    preferred.as_deref(),
+                    fast,
+                );
+                (
+                    chosen.engine.map(str::to_string),
+                    chosen.model.map(str::to_string),
+                )
             } else {
                 (None, None)
             };
@@ -612,36 +665,36 @@ impl LiveHudController {
                 mode: Some(InputMode::Drive),
                 engine,
                 model,
-                target_app: None,
                 max_turns: Some(12),
                 max_turns_hard: Some(32),
-                max_context_tokens: None,
-                stagnation_limit: None,
-                resume_run_id: None,
-                computer_id: None,
                 step_profile: Some(StepProfile::Gui),
                 annotated_targets,
                 annotated_regions,
                 ..RunInput::default()
             };
-            match runtime_state
-                .start_run(local_principal(), None, input)
-                .await
-            {
-                Ok(status) => {
-                    *active_run_id.lock().unwrap() = Some(status.run_id);
-                }
-                Err((_, body)) => {
-                    if let Some(tx) = sender {
-                        let _ = tx.send(HudUpdate::SetPhase {
-                            phase: HudRunPhase::Error,
-                            detail: body.0.to_string(),
-                        });
-                        let _ = tx.send(HudUpdate::PushMessage(HudChatMessage::assistant(
-                            format!("실행을 시작하지 못했어요: {}", body.0),
-                        )));
+            let outcome =
+                launch.admit(|| {
+                    let started = tokio::runtime::Handle::current()
+                        .block_on(runtime_state.start_run(local_principal(), None, input));
+                    if let Ok(status) = &started {
+                        *active_run_id.lock().unwrap() = Some(status.run_id.clone());
                     }
-                }
+                    started
+                });
+            if let Some(id) = draft {
+                let delivered = matches!(outcome, Some(Ok(_)));
+                emit(HudUpdate::AnnotationSettled { id, delivered });
+            }
+            if let Some(Err((_, body))) = outcome {
+                emit(HudUpdate::SetPhase {
+                    phase: HudRunPhase::Error,
+                    detail: body.0.to_string(),
+                });
+                emit(assistant(format!(
+                    "실행을 시작하지 못했어요: {}{}",
+                    body.0,
+                    kept_draft(draft)
+                )));
             }
         });
     }
@@ -655,7 +708,7 @@ impl HudController for LiveHudController {
                 completed,
             } => {
                 if completed {
-                    hand_keyboard_back(self.backend.as_ref());
+                    (self.hand_back)();
                 }
                 let accepted = self.runtime_state.resume_human_input(
                     &local_principal(),
@@ -685,56 +738,81 @@ impl HudController for LiveHudController {
                     task: task.clone(),
                     fast,
                 });
-                self.start_task(task, fast, Vec::new(), display);
+                self.start_task(task, fast, Vec::new(), display, None);
             }
             HudAction::Steer { text } => {
                 state.apply_local_action(&HudAction::Steer { text: text.clone() });
-                let run_id = self.active_run_id.lock().unwrap().clone();
-                if let Some(id) = run_id {
-                    self.runtime_state.steer(&id, &text);
-                    let backend = Arc::clone(&self.backend);
-                    self.rt
-                        .spawn_blocking(move || hand_keyboard_back(backend.as_ref()));
+                match self.steer(&text, Vec::new(), Vec::new()) {
+                    Ok(()) => {
+                        let hand_back = Arc::clone(&self.hand_back);
+                        self.rt.spawn_blocking(move || hand_back());
+                    }
+                    Err(reason) => state.apply_update(assistant(format!(
+                        "추가 지시를 전달하지 못했어요. {reason}"
+                    ))),
                 }
-                self.memo
+                let saved = self
+                    .memo
                     .add(MemoKind::Steer, &text, false, Some("Starfall HUD"));
+                stored(state, saved);
                 self.reload_memos(state);
             }
             HudAction::Stop => {
-                state.apply_local_action(&HudAction::Stop);
+                if !state.begin_stop() {
+                    return;
+                }
+                self.launches.cancel();
+                let launches = Arc::clone(&self.launches);
                 let brain = Arc::clone(&self.runtime_state.brain);
+                let active_run_id = Arc::clone(&self.active_run_id);
+                let emit = self.emitter();
                 self.rt.spawn_blocking(move || {
-                    let _ = brain.stop();
+                    let stopped = launches.stop(
+                        || {},
+                        || {
+                            let stopped = brain.stop();
+                            *active_run_id.lock().unwrap() = None;
+                            stopped
+                        },
+                    );
+                    emit(match stopped {
+                        Ok(()) => HudUpdate::StopConfirmed,
+                        Err(err) => HudUpdate::StopFailed {
+                            message: format!("중지하면서 문제가 생겼어요: {err:#}"),
+                        },
+                    });
                 });
-                *self.active_run_id.lock().unwrap() = None;
             }
             HudAction::Confirm { id, allow } => {
-                state.apply_local_action(&HudAction::Confirm {
-                    id: id.clone(),
-                    allow,
-                });
+                if !state.begin_confirm(&id) {
+                    return;
+                }
                 let runtime_state = Arc::clone(&self.runtime_state);
-                let backend = Arc::clone(&self.backend);
+                let hand_back = Arc::clone(&self.hand_back);
+                let emit = self.emitter();
                 self.rt.spawn_blocking(move || {
                     if allow {
-                        hand_keyboard_back(backend.as_ref());
+                        hand_back();
                     }
-                    runtime_state.confirm_for(&local_principal(), &id, allow);
+                    emit(
+                        if runtime_state.confirm_for(&local_principal(), &id, allow) {
+                            HudUpdate::ConfirmAnswered { id, allow }
+                        } else {
+                            HudUpdate::ConfirmFailed {
+                                id,
+                                message: "이미 만료됐거나 끝난 승인 요청이라 전달하지 못했어요."
+                                    .to_string(),
+                            }
+                        },
+                    );
                 });
-            }
-            HudAction::AddMemo { text, kind } => {
-                let (memo_kind, pinned) = to_runtime_memo_kind(kind);
-                let _ = self
-                    .memo
-                    .add(memo_kind, &text, pinned, Some("Starfall HUD"));
-                self.reload_memos(state);
             }
             HudAction::ToggleBubbles | HudAction::DismissAllBubbles | HudAction::ToggleTheme => {
                 state.apply_local_action(&action)
             }
             HudAction::DismissBubble { id } => {
                 if let Some(PinRequest::Unpin { memo_id, .. }) = pin_request(state, &id) {
-                    self.memo.toggle_pin(&memo_id);
+                    stored(state, self.memo.toggle_pin(&memo_id));
                     self.reload_memos(state);
                 } else {
                     state.apply_local_action(&HudAction::DismissBubble { id });
@@ -745,25 +823,33 @@ impl HudController for LiveHudController {
                     let saved = self
                         .memo
                         .add(MemoKind::Note, &text, true, Some("Starfall HUD"));
-                    if saved.is_some() {
-                        state.messages.retain(|message| message.id != message_id);
-                        self.reload_memos(state);
+                    match stored(state, saved) {
+                        Some(Some(_)) => {
+                            state.messages.retain(|message| message.id != message_id);
+                            self.reload_memos(state);
+                        }
+                        Some(None) => state.apply_update(assistant(
+                            "비밀값으로 보이는 내용은 메모에 저장하지 않아요.",
+                        )),
+                        None => {}
                     }
                 }
                 Some(PinRequest::Repin {
                     message_id,
                     memo_id,
                 }) => {
-                    self.memo.toggle_pin(&memo_id);
-                    state.messages.retain(|message| message.id != message_id);
-                    self.reload_memos(state);
+                    if stored(state, self.memo.toggle_pin(&memo_id)).is_some() {
+                        state.messages.retain(|message| message.id != message_id);
+                        self.reload_memos(state);
+                    }
                 }
                 Some(PinRequest::Unpin { memo_id, text }) => {
-                    self.memo.toggle_pin(&memo_id);
-                    state
-                        .messages
-                        .push(HudChatMessage::assistant(text).with_memo_id(memo_id));
-                    self.reload_memos(state);
+                    if stored(state, self.memo.toggle_pin(&memo_id)).is_some() {
+                        state
+                            .messages
+                            .push(HudChatMessage::assistant(text).with_memo_id(memo_id));
+                        self.reload_memos(state);
+                    }
                 }
                 None => {}
             },
@@ -795,53 +881,65 @@ impl HudController for LiveHudController {
                 let prompt = format_annotation_prompt(&marks, &note, display);
                 let was_running = state.phase.is_active();
                 let fast = state.fast_mode;
+                let draft = state.stash_annotation(&marks, &note);
                 state.apply_local_action(&HudAction::SendAnnotation {
                     marks: marks.clone(),
                     note,
                 });
-                self.memo
+                let saved = self
+                    .memo
                     .add(MemoKind::Annotation, &prompt, false, Some("Annotation"));
+                stored(state, saved);
                 self.reload_memos(state);
                 if was_running {
-                    if let Some(id) = self.active_run_id.lock().unwrap().clone() {
-                        self.runtime_state.steer(&id, &prompt);
+                    let (targets, regions) = marks_to_annotations(&marks, display);
+                    let sent = self.steer(&prompt, targets, regions);
+                    state.apply_update(HudUpdate::AnnotationSettled {
+                        id: draft,
+                        delivered: sent.is_ok(),
+                    });
+                    if let Err(reason) = sent {
+                        state.apply_update(assistant(format!(
+                            "추가 지시를 전달하지 못했어요. {reason}{}",
+                            kept_draft(Some(draft))
+                        )));
                     }
                 } else {
-                    self.start_task(prompt, fast, marks, display);
+                    self.start_task(prompt, fast, marks, display, Some(draft));
                 }
             }
             HudAction::ComposerGaze { target } => composer_gaze(&self.overlay, state, target),
             HudAction::ResumeRun => {
+                if state.phase != HudRunPhase::Paused {
+                    return;
+                }
                 let run_id = self.active_run_id.lock().unwrap().clone();
                 state.apply_local_action(&HudAction::ResumeRun);
                 let runtime_state = Arc::clone(&self.runtime_state);
                 let active_run_id = Arc::clone(&self.active_run_id);
-                let sender = self.sender.lock().unwrap().clone();
-                self.rt.spawn(async move {
+                let hand_back = Arc::clone(&self.hand_back);
+                let emit = self.emitter();
+                let launch = self.launches.begin();
+                self.rt.spawn_blocking(move || {
+                    hand_back();
                     let input = ResumeInput {
                         run_id,
-                        extra_turns: None,
-                        max_turns_hard: None,
-                        max_context_tokens: None,
-                        stagnation_limit: None,
-                        mode: None,
+                        ..ResumeInput::default()
                     };
-                    match runtime_state.resume_run(local_principal(), input).await {
-                        Ok(status) => *active_run_id.lock().unwrap() = Some(status.run_id),
-                        Err((_, body)) => {
-                            if let Some(tx) = sender {
-                                let _ = tx.send(HudUpdate::SetPhase {
-                                    phase: HudRunPhase::Paused,
-                                    detail: body.0.to_string(),
-                                });
-                                let _ = tx.send(HudUpdate::PushMessage(
-                                    HudChatMessage::assistant(format!(
-                                        "작업을 이어가지 못했어요: {}",
-                                        body.0
-                                    )),
-                                ));
-                            }
+                    let outcome = launch.admit(|| {
+                        let resumed = tokio::runtime::Handle::current()
+                            .block_on(runtime_state.resume_run(local_principal(), input));
+                        if let Ok(status) = &resumed {
+                            *active_run_id.lock().unwrap() = Some(status.run_id.clone());
                         }
+                        resumed
+                    });
+                    if let Some(Err((_, body))) = outcome {
+                        emit(HudUpdate::SetPhase {
+                            phase: HudRunPhase::Paused,
+                            detail: body.0.to_string(),
+                        });
+                        emit(assistant(format!("작업을 이어가지 못했어요: {}", body.0)));
                     }
                 });
             }
@@ -925,19 +1023,14 @@ fn sample_onboarding() -> OnboardingSnapshot {
         recommended_engine: Some("aether".into()),
         first_run_clicks_required: 1,
     };
-    onboarding::snapshot(
-        &report,
-        &sf_os::default_backend().capability_probes(),
-        None,
-    )
+    onboarding::snapshot(&report, &sf_os::default_backend().capability_probes(), None)
 }
 
 fn preview_config(flags: &Flags) -> HudLaunchConfig {
     let (display_bounds, displays) = display_layout(sf_os::default_backend().as_ref());
     let handoff = flags.preview_handoff.then(|| HudHandoff {
         request_id: "preview".into(),
-        prompt:
-            "Gmail 로그인/2FA를 직접 입력하신 뒤 '완료 · 계속하기'를 눌러주세요.".into(),
+        prompt: "Gmail 로그인/2FA를 직접 입력하신 뒤 '완료 · 계속하기'를 눌러주세요.".into(),
     });
     HudLaunchConfig {
         display_bounds,
@@ -988,16 +1081,9 @@ fn main() -> Result<()> {
     } else {
         "standalone"
     };
-    let _instance = match InstanceLock::acquire(&default_lock_path(mode)) {
-        Ok(Some(lock)) => Some(lock),
-        Ok(None) => {
-            eprintln!("Starfall HUD가 이미 실행 중이에요.");
-            return Ok(());
-        }
-        Err(err) => {
-            eprintln!("HUD 중복 실행을 확인하지 못했어요: {err}");
-            None
-        }
+    let Some(_instance) = claim_instance(&default_lock_path(mode))? else {
+        eprintln!("Starfall HUD가 이미 실행 중이에요.");
+        return Ok(());
     };
     if let Some(core_url) = flags.core_url {
         let link = CoreLinkConfig::new(core_url, flags.session, flags.bot)?
@@ -1027,40 +1113,6 @@ mod tests {
     use sf_protocol::{SafetyAction, SafetyVerdict};
     use std::cell::RefCell;
 
-    fn report(ready: &[&str], recommended: Option<&str>) -> DoctorReport {
-        DoctorReport {
-            os: "macos".into(),
-            arch: "aarch64".into(),
-            permissions: PermissionState {
-                accessibility: true,
-                screen_recording: true,
-                input_monitoring: true,
-                tier0_ax_ready: true,
-                note: String::new(),
-            },
-            engines: ["aether", "codex", "claude"]
-                .into_iter()
-                .map(|id| EngineStatus {
-                    id: id.into(),
-                    display_name: id.into(),
-                    binary: id.into(),
-                    transport: EngineTransport::JsonRpc,
-                    installed: true,
-                    auth_ready: ready.contains(&id),
-                    subscription_zero_token: true,
-                    resolved_path: None,
-                    priority: 1,
-                })
-                .collect(),
-            recommended_engine: recommended.map(str::to_string),
-            first_run_clicks_required: 1,
-        }
-    }
-
-    fn picked(engine: &str, model: Option<&str>) -> (Option<String>, Option<String>) {
-        (Some(engine.to_string()), model.map(str::to_string))
-    }
-
     #[test]
     fn the_keyboard_goes_back_to_the_topmost_foreign_app_window() {
         let window = |owner: &str, layer: i32, is_own: bool| WindowInfo {
@@ -1081,40 +1133,6 @@ mod tests {
         ];
         assert_eq!(app_behind_the_bar(&stack).unwrap().owner_name, "Mail");
         assert!(app_behind_the_bar(&stack[..3]).is_none());
-    }
-
-    #[test]
-    fn the_remembered_engine_wins_while_it_is_ready() {
-        let all = report(&["aether", "codex", "claude"], Some("codex"));
-        assert_eq!(
-            choose_engine(&all, Some("claude"), true),
-            picked("claude", None)
-        );
-        assert_eq!(
-            choose_engine(&all, Some("claude"), false),
-            picked("claude", None)
-        );
-        assert_eq!(
-            choose_engine(&all, Some("codex"), true),
-            picked("codex", Some("gpt-6.2-sol"))
-        );
-    }
-
-    #[test]
-    fn an_engine_that_stopped_being_ready_falls_back_to_the_automatic_choice() {
-        let without_claude = report(&["aether", "codex"], Some("codex"));
-        assert_eq!(
-            choose_engine(&without_claude, Some("claude"), true),
-            picked("aether", Some("gpt-6-luna"))
-        );
-        assert_eq!(
-            choose_engine(&without_claude, Some("claude"), false),
-            (None, None)
-        );
-        assert_eq!(
-            choose_engine(&report(&["codex"], Some("codex")), None, true),
-            picked("codex", Some("gpt-6.2-sol"))
-        );
     }
 
     #[test]
@@ -1269,5 +1287,195 @@ mod tests {
         setup.begin();
         setup.close(false).unwrap();
         assert!(setup.record.completed && !setup.record.skipped);
+    }
+
+    struct Live {
+        controller: Arc<LiveHudController>,
+        updates: mpsc::Receiver<HudUpdate>,
+        state: HudState,
+    }
+
+    impl Live {
+        fn new(memo: MemoStore, hand_back: Arc<dyn Fn() + Send + Sync>) -> Self {
+            let backend: Arc<dyn OsBackend> = Arc::new(sf_os::MockOsBackend::new());
+            let brain = StarfallBrain::new(
+                Arc::clone(&backend),
+                BrainConfig {
+                    engine: Some("demo".into()),
+                    ..BrainConfig::default()
+                },
+            );
+            let (sent, updates) = mpsc::channel();
+            let emit: Emit = Arc::new(move |update| {
+                let _ = sent.send(update);
+            });
+            let controller = Arc::new(LiveHudController {
+                rt: tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                backend,
+                runtime_state: Arc::new(RuntimeState::new(Arc::new(brain))),
+                memo,
+                overlay: OverlayHandle::noop(),
+                sender: Mutex::new(None),
+                emit: Mutex::new(Some(emit)),
+                active_run_id: Arc::default(),
+                setup: Arc::new(Mutex::new(Setup::default())),
+                shield: Arc::default(),
+                launches: Arc::default(),
+                hand_back,
+            });
+            Self {
+                controller,
+                updates,
+                state: HudState::default(),
+            }
+        }
+
+        fn act(&mut self, action: HudAction) {
+            self.controller.on_action(action, &mut self.state);
+        }
+
+        fn said(&self, part: &str) -> bool {
+            self.state.messages.iter().any(|m| m.text.contains(part))
+        }
+
+        fn drain(self) -> Vec<HudUpdate> {
+            self.controller.emit.lock().unwrap().take();
+            self.updates.iter().collect()
+        }
+    }
+
+    fn held() -> (
+        Arc<dyn Fn() + Send + Sync>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let (entered, inside) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let hand_back = Arc::new(move || {
+            let _ = entered.send(());
+            let _ = released.lock().unwrap().recv();
+        });
+        (hand_back, inside, release)
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_stop_before_the_launch_gate_keeps_the_run_from_starting() {
+        let (hand_back, inside, release) = held();
+        let mut live = Live::new(MemoStore::new(), hand_back);
+        let mut events = live.controller.runtime_state.brain.subscribe();
+        live.act(HudAction::RunTask {
+            task: "메일 열어 줘".into(),
+            fast: false,
+        });
+        inside.recv_timeout(WAIT).unwrap();
+        live.act(HudAction::Steer {
+            text: "먼저 받은편지함".into(),
+        });
+        assert!(live.said("시작하는 중"), "{:?}", live.state.messages);
+
+        live.act(HudAction::Stop);
+        assert_eq!(live.state.phase, HudRunPhase::Stopping);
+        let stopped = live.updates.recv_timeout(WAIT).unwrap();
+        assert_eq!(stopped, HudUpdate::StopConfirmed);
+        release.send(()).unwrap();
+        let controller = Arc::clone(&live.controller);
+        assert_eq!(live.drain(), Vec::new());
+        assert_eq!(*controller.active_run_id.lock().unwrap(), None);
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(event, SessionEvent::StatusChanged { .. }),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_before_the_launch_gate_keeps_the_run_from_resuming() {
+        for stops in [false, true] {
+            let (hand_back, inside, release) = held();
+            let mut live = Live::new(MemoStore::new(), hand_back);
+            live.state.phase = HudRunPhase::Paused;
+            live.act(HudAction::ResumeRun);
+            inside.recv_timeout(WAIT).unwrap();
+            if stops {
+                live.act(HudAction::Stop);
+                let stopped = live.updates.recv_timeout(WAIT).unwrap();
+                assert_eq!(stopped, HudUpdate::StopConfirmed);
+            }
+            release.send(()).unwrap();
+            assert_eq!(live.drain().is_empty(), stops);
+        }
+    }
+
+    #[test]
+    fn refused_steers_and_expired_approvals_are_admitted_and_the_drawing_is_kept() {
+        let mut live = Live::new(MemoStore::new(), Arc::new(|| {}));
+        live.state.phase = HudRunPhase::Acting;
+        *live.controller.active_run_id.lock().unwrap() = Some("run-gone".into());
+        live.act(HudAction::Steer {
+            text: "아카이브도".into(),
+        });
+        assert!(live.said("받지 않았어요"), "{:?}", live.state.messages);
+
+        let mark = AnnotationMark::point(1, 0.5, 0.5, "여기");
+        live.act(HudAction::SendAnnotation {
+            marks: vec![mark.clone()],
+            note: String::new(),
+        });
+        live.state.apply_local_action(&HudAction::OpenAnnotate);
+        live.state
+            .apply_update(HudUpdate::EnterAnnotate(HudFrame::live_backdrop(
+                live.state.display_bounds,
+            )));
+        assert_eq!(live.state.annotation.marks, vec![mark]);
+
+        live.state.apply_update(HudUpdate::SetConfirmation(Some(
+            sf_hud::state::HudConfirmation {
+                id: "cf-old".into(),
+                title: String::new(),
+                detail: String::new(),
+                risk_label: String::new(),
+            },
+        )));
+        live.act(HudAction::Confirm {
+            id: "cf-old".into(),
+            allow: true,
+        });
+        let answer = live.updates.recv_timeout(WAIT).unwrap();
+        assert!(
+            matches!(answer, HudUpdate::ConfirmFailed { .. }),
+            "{answer:?}"
+        );
+        live.state.apply_update(answer);
+        assert!(live.state.confirmation.is_some());
+        assert!(!live.said("허용했어요"));
+    }
+
+    #[test]
+    fn a_memo_that_cannot_be_written_is_reported_and_the_bubble_stays() {
+        let dir = std::env::temp_dir().join(format!("sf-hud-memo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memo.json");
+        let memo = MemoStore::with_path(path.clone()).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut live = Live::new(memo, Arc::new(|| {}));
+        live.state.apply_update(assistant("남길 답장"));
+        let id = live.state.messages[0].id.clone();
+        live.act(HudAction::TogglePinBubble { id: id.clone() });
+        assert!(live.said("저장하지 못했어요"), "{:?}", live.state.messages);
+        assert!(live.state.messages.iter().any(|m| m.id == id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_checked_refuses_to_start() {
+        assert!(claim_instance(&std::env::temp_dir()).is_err());
     }
 }

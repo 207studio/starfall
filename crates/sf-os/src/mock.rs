@@ -1,5 +1,6 @@
 use super::*;
 use ActionCommand::*;
+use sf_protocol::Key;
 
 #[derive(Default)]
 struct State {
@@ -12,6 +13,8 @@ struct State {
     keys: Vec<String>,
     mouse: Option<MouseButton>,
     pointer: Option<Point>,
+    positions_unknown: bool,
+    keyboard_focus: Option<WindowInfo>,
 }
 
 #[derive(Default)]
@@ -99,6 +102,12 @@ impl MockOsBackend {
     }
     pub fn set_occluder(&self, visible: bool) {
         self.state.lock().unwrap().occluded = visible;
+    }
+    pub fn set_window_positions_known(&self, known: bool) {
+        self.state.lock().unwrap().positions_unknown = !known;
+    }
+    pub fn set_keyboard_focus(&self, window: Option<WindowInfo>) {
+        self.state.lock().unwrap().keyboard_focus = window;
     }
     pub fn executed_actions(&self) -> Vec<ActionCommand> {
         self.state.lock().unwrap().history.clone()
@@ -235,7 +244,7 @@ impl OsBackend for MockOsBackend {
             }
         }
         let point = path.last().copied();
-        let hit = point.and_then(|p| FIELDS.iter().position(|(_, _, r)| contains(*r, p)));
+        let hit = point.and_then(|p| FIELDS.iter().position(|(_, _, r)| r.contains(p)));
         let via = match (mode, cmd) {
             (InputMode::Drive, _) => "hid",
             (
@@ -270,9 +279,9 @@ impl OsBackend for MockOsBackend {
             }
             Press { keys } if s.focused == Some(0) => {
                 for key in keys {
-                    match key.to_ascii_lowercase().as_str() {
-                        "enter" | "return" => s.searched = true,
-                        "backspace" => {
+                    match Key::parse(key) {
+                        Some(Key::Enter) => s.searched = true,
+                        Some(Key::Backspace) => {
                             s.query.pop();
                             s.searched = false;
                         }
@@ -307,6 +316,19 @@ impl OsBackend for MockOsBackend {
         s.mouse = None;
         Ok(())
     }
+    fn window_positions_are_known(&self) -> bool {
+        !self.state.lock().unwrap().positions_unknown
+    }
+    fn keyboard_focus(&self) -> Result<WindowInfo> {
+        let s = self.state.lock().unwrap();
+        s.keyboard_focus
+            .clone()
+            .or_else(|| s.windows(None).into_iter().find(|w| w.is_target))
+            .context("keyboard focus is unavailable")
+    }
+    fn cursor_point(&self) -> Result<Point> {
+        Ok(self.state.lock().unwrap().pointer.unwrap_or(APP.center()))
+    }
     fn fast_window_probe(&self, target_app: Option<&str>) -> Option<WindowProbe> {
         let windows = self.windows(target_app).ok()?;
         let mut visible = windows
@@ -331,7 +353,7 @@ impl OsBackend for MockOsBackend {
         let node = s
             .nodes()
             .into_iter()
-            .filter(|n| contains(n.bounds, point))
+            .filter(|n| n.bounds.contains(point))
             .min_by_key(|n| n.bounds.area())?;
         Some(inspect_summary(&node))
     }
@@ -347,6 +369,23 @@ mod tests {
             button: MouseButton::Left,
             count: 1,
         }
+    }
+
+    #[test]
+    fn live_destination_state_is_readable_and_configurable() -> Result<()> {
+        let os = MockOsBackend::new();
+        assert!(os.window_positions_are_known());
+        assert_eq!(os.keyboard_focus()?.owner_name, "Directory");
+        assert_eq!(os.cursor_point()?, APP.center());
+        os.execute(&ActionCommand::Move { x: 200, y: 300 }, Drive, None, None)?;
+        assert_eq!(os.cursor_point()?, Point { x: 200, y: 300 });
+        let mut thief = os.keyboard_focus()?;
+        thief.owner_name = "1Password".into();
+        os.set_keyboard_focus(Some(thief));
+        assert_eq!(os.keyboard_focus()?.owner_name, "1Password");
+        os.set_window_positions_known(false);
+        assert!(!os.window_positions_are_known());
+        Ok(())
     }
 
     #[test]
@@ -586,7 +625,9 @@ mod tests {
         assert_eq!(initial.frontmost_bounds, APP);
 
         os.set_occluder(true);
-        let occluded = os.fast_window_probe(Some("Directory")).expect("occluded probe");
+        let occluded = os
+            .fast_window_probe(Some("Directory"))
+            .expect("occluded probe");
         assert_ne!(occluded, initial);
         assert_eq!(occluded.frontmost_pid, 77);
         assert_eq!(occluded.visible_count, 2);

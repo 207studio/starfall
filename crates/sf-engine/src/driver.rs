@@ -1,8 +1,7 @@
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sf_protocol::{EngineStatus, EngineTransport};
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
 
@@ -21,120 +20,25 @@ pub struct EngineManifest {
     pub auth_hints: Vec<String>,
     #[serde(default)]
     pub supports_image: bool,
-    #[serde(default)]
-    pub supports_steer: bool,
     pub model_flag: Option<String>,
+    #[serde(default)]
+    pub wire: WireDialect,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireDialect {
+    #[default]
+    Standard,
+    Pi,
 }
 
 #[derive(Debug, Clone)]
 pub struct EngineRegistry(Vec<EngineManifest>);
 
-#[derive(Deserialize)]
-struct ConstellationManifest {
-    id: String,
-    display_name: String,
-    binary: String,
-    transport: EngineTransport,
-    #[serde(default)]
-    args: Vec<String>,
-    endpoint: Option<String>,
-    model_flag: Option<String>,
-    supports_steer: Option<bool>,
-    subscription_zero_token: Option<bool>,
-    priority: Option<u32>,
-    auth_hints: Option<Vec<String>>,
-    supports_image: Option<bool>,
-    #[serde(rename = "default_mode")]
-    _default_mode: Option<String>,
-    #[serde(rename = "wire")]
-    _wire: Option<String>,
-    #[serde(rename = "resume_flag")]
-    _resume_flag: Option<String>,
-    #[serde(rename = "supports_multi_session")]
-    _supports_multi_session: Option<bool>,
-}
-
-impl ConstellationManifest {
-    fn into_manifest(self, defaults: &EngineRegistry) -> Option<EngineManifest> {
-        let transport = self.transport;
-        let builtin = defaults.get(&self.id);
-        Some(EngineManifest {
-            id: self.id,
-            display_name: self.display_name,
-            binary: self.binary,
-            transport,
-            args: self.args,
-            endpoint: self.endpoint,
-            model_flag: self.model_flag.or_else(|| builtin?.model_flag.clone()),
-            supports_steer: self
-                .supports_steer
-                .unwrap_or_else(|| builtin.is_some_and(|m| m.supports_steer)),
-            subscription_zero_token: !matches!(
-                transport,
-                EngineTransport::DirectHttp | EngineTransport::AetherBridge
-            ) && self
-                .subscription_zero_token
-                .unwrap_or_else(|| builtin.is_some_and(|m| m.subscription_zero_token)),
-            priority: self
-                .priority
-                .or_else(|| builtin.map(|m| m.priority))
-                .unwrap_or_default(),
-            auth_hints: self
-                .auth_hints
-                .or_else(|| builtin.map(|m| m.auth_hints.clone()))
-                .unwrap_or_default(),
-            supports_image: self
-                .supports_image
-                .unwrap_or_else(|| builtin.is_some_and(|m| m.supports_image)),
-        })
-    }
-}
-
 impl EngineRegistry {
     pub fn from_manifests(manifests: Vec<EngineManifest>) -> Self {
         Self(manifests)
-    }
-
-    pub fn from_constellation_toml_sources(sources: &[&str]) -> Result<Self> {
-        let defaults = Self::builtin();
-        let mut manifests = Vec::new();
-        for (index, source) in sources.iter().enumerate() {
-            let parsed: ConstellationManifest = toml::from_str(source)
-                .with_context(|| format!("Invalid Constellation manifest #{}", index + 1))?;
-            if let Some(manifest) = parsed.into_manifest(&defaults) {
-                manifests.push(manifest);
-            }
-        }
-        Ok(Self::from_manifests(manifests))
-    }
-
-    pub fn load_constellation_dir(dir: &Path) -> Result<Self> {
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(dir).with_context(|| format!("Reading {}", dir.display()))? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "toml") && path.is_file() {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        let sources = paths
-            .iter()
-            .map(|path| {
-                fs::read_to_string(path).with_context(|| format!("Reading {}", path.display()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Self::from_constellation_toml_sources(
-            &sources.iter().map(String::as_str).collect::<Vec<_>>(),
-        )
-    }
-
-    pub fn subscription_only(&self) -> Self {
-        Self::from_manifests(
-            self.iter()
-                .filter(|m| m.subscription_zero_token && m.transport != EngineTransport::DirectHttp)
-                .cloned()
-                .collect(),
-        )
     }
 
     pub fn builtin() -> Self {
@@ -167,13 +71,8 @@ impl EngineRegistry {
     }
 
     pub fn discover_all(&self) -> Vec<EngineStatus> {
-        let paths = env::var_os("PATH")
-            .map(|p| env::split_paths(&p).collect::<Vec<_>>())
-            .unwrap_or_default();
-        let home = env::home_dir();
-        self.iter()
-            .map(|m| probe(m, &paths, home.as_deref()))
-            .collect()
+        let host = HostEnv::current();
+        self.iter().map(|m| probe(m, &host)).collect()
     }
 
     pub fn auto_select(&self) -> Option<&EngineManifest> {
@@ -196,6 +95,69 @@ impl EngineProbe {
     }
 }
 
+const FAST_MODELS: [(&str, &str); 2] = [("aether", "gpt-6-luna"), ("codex", "gpt-6.2-sol")];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineSelection<'a> {
+    pub engine: Option<&'a str>,
+    pub model: Option<&'static str>,
+}
+
+pub fn select_engine<'a>(
+    engines: &[EngineStatus],
+    recommended: Option<&'a str>,
+    preferred: Option<&'a str>,
+    fast: bool,
+) -> EngineSelection<'a> {
+    let ready = |id: &str| {
+        engines
+            .iter()
+            .any(|s| s.id == id && s.installed && s.auth_ready)
+    };
+    let automatic = || {
+        if !fast {
+            None
+        } else if ready("aether") {
+            Some("aether")
+        } else {
+            recommended.filter(|id| *id == "codex" && ready(id))
+        }
+    };
+    let engine = preferred.filter(|id| ready(id)).or_else(automatic);
+    let model = engine.filter(|_| fast).and_then(|engine| {
+        FAST_MODELS
+            .iter()
+            .find_map(|&(id, model)| (id == engine).then_some(model))
+    });
+    EngineSelection { engine, model }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct HostEnv {
+    pub paths: Vec<PathBuf>,
+    pub home: Option<PathBuf>,
+    pub exe_dir: Option<PathBuf>,
+    pub aether_bin: Option<PathBuf>,
+    pub aether_oauth_forced: bool,
+}
+
+impl HostEnv {
+    pub fn current() -> Self {
+        let var = |name| env::var_os(name).filter(|value| !value.is_empty());
+        Self {
+            paths: var("PATH")
+                .map(|p| env::split_paths(&p).collect())
+                .unwrap_or_default(),
+            home: env::home_dir(),
+            exe_dir: env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_owned)),
+            aether_bin: var("CONSTELLATION_AETHER_BIN").map(PathBuf::from),
+            aether_oauth_forced: var("AETHER_OAUTH_READY").is_some_and(|value| value == "1"),
+        }
+    }
+}
+
 fn executable(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
@@ -210,45 +172,44 @@ fn executable(path: &Path) -> bool {
     meta.is_file()
 }
 
-pub(crate) fn resolve_aether_binary() -> Option<PathBuf> {
-    if let Some(custom) = env::var_os("CONSTELLATION_AETHER_BIN").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(custom);
-        if executable(&p) {
-            return Some(p);
+fn runnable(path: PathBuf) -> Option<PathBuf> {
+    #[cfg(windows)]
+    for extension in ["exe", "cmd", "bat"] {
+        let mut candidate = path.clone().into_os_string();
+        candidate.push(".");
+        candidate.push(extension);
+        let candidate = PathBuf::from(candidate);
+        if executable(&candidate) {
+            return Some(candidate);
         }
     }
-    let bin_name = if cfg!(windows) {
-        "aether.exe"
-    } else {
-        "aether"
-    };
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(bin_name);
-        if executable(&sibling) {
-            return Some(sibling);
-        }
-        if let Some(parent) = dir.parent() {
-            let parent_sibling = parent.join(bin_name);
-            if executable(&parent_sibling) {
-                return Some(parent_sibling);
-            }
+    executable(&path).then_some(path)
+}
+
+pub(crate) fn resolve_binary(manifest: &EngineManifest, host: &HostEnv) -> Option<PathBuf> {
+    let binary = Path::new(&manifest.binary);
+    if binary.components().count() > 1 {
+        return runnable(binary.to_owned());
+    }
+    let aether = manifest.transport == EngineTransport::AetherBridge && manifest.binary == "aether";
+    let within = |dir: &Path| runnable(dir.join(binary));
+    if aether {
+        let bundled = host.aether_bin.clone().and_then(runnable).or_else(|| {
+            let dir = host.exe_dir.as_deref()?;
+            within(dir).or_else(|| dir.parent().and_then(within))
+        });
+        if bundled.is_some() {
+            return bundled;
         }
     }
-    let path_hit = env::var_os("PATH")
-        .map(|p| env::split_paths(&p).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
+    host.paths
+        .iter()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(bin_name))
-        .find(|p| executable(p));
-    if path_hit.is_some() {
-        return path_hit;
-    }
-    env::home_dir()
-        .map(|home| home.join(".local").join("bin").join(bin_name))
-        .filter(|p| executable(p))
+        .find_map(|dir| within(dir))
+        .or_else(|| {
+            let home = host.home.as_deref().filter(|_| aether)?;
+            within(&home.join(".local").join("bin"))
+        })
 }
 
 const AETHER_VAULT_PATHS: [&str; 2] = [
@@ -269,45 +230,17 @@ pub fn aether_oauth_ready(home: Option<&Path>) -> bool {
     })
 }
 
-fn aether_oauth_forced() -> bool {
-    env::var_os("AETHER_OAUTH_READY").is_some_and(|value| value == "1")
-}
-
-fn probe(manifest: &EngineManifest, paths: &[PathBuf], home: Option<&Path>) -> EngineStatus {
-    let oauth = manifest.transport == EngineTransport::AetherBridge
-        && (aether_oauth_forced() || aether_oauth_ready(home));
-    probe_with_oauth(manifest, paths, home, oauth)
-}
-
-pub(crate) fn probe_with_oauth(
-    manifest: &EngineManifest,
-    paths: &[PathBuf],
-    home: Option<&Path>,
-    oauth_ready: bool,
-) -> EngineStatus {
+fn probe(manifest: &EngineManifest, host: &HostEnv) -> EngineStatus {
+    let home = host.home.as_deref();
+    let oauth_backed = manifest.transport == EngineTransport::AetherBridge
+        && (host.aether_oauth_forced || aether_oauth_ready(home));
     let builtin = manifest.transport == EngineTransport::BuiltinDemo;
     let resolved_path = if builtin {
         None
-    } else if manifest.transport == EngineTransport::AetherBridge && manifest.binary == "aether" {
-        resolve_aether_binary()
     } else {
-        paths
-            .iter()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| dir.join(&manifest.binary))
-            .find_map(|p| {
-                #[cfg(windows)]
-                for ext in ["exe", "cmd", "bat"] {
-                    let path = p.with_extension(ext);
-                    if executable(&path) {
-                        return Some(path);
-                    }
-                }
-                executable(&p).then_some(p)
-            })
+        resolve_binary(manifest, host)
     };
     let installed = builtin || resolved_path.is_some();
-    let oauth_backed = oauth_ready && manifest.transport == EngineTransport::AetherBridge;
     let auth_ready = installed
         && (oauth_backed
             || manifest.auth_hints.is_empty()
@@ -334,123 +267,51 @@ pub(crate) fn probe_with_oauth(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
-    #[test]
-    fn constellation_sources_keep_native_arguments_and_enrich_known_engines() -> Result<()> {
-        let registry = EngineRegistry::from_constellation_toml_sources(&[
-            r#"id = "codex"
-display_name = "Local Codex"
-binary = "local-codex"
-transport = "json_rpc"
-args = ["app-server", "--local"]
-default_mode = "native"
-wire = "codex"
-supports_steer = true
-supports_multi_session = true"#,
-            r#"id = "unknown"
-display_name = "Unknown"
-binary = "unknown"
-transport = "stream_json"
-resume_flag = "--resume"
-model_flag = "--model""#,
-            r#"id = "aether-harness"
-display_name = "Aether Harness"
-binary = "aether"
-transport = "aether_bridge""#,
-            r#"id = "ollama"
-display_name = "Ollama"
-binary = "ollama"
-transport = "direct_http"
-subscription_zero_token = true
-endpoint = "http://localhost:11434/v1/chat/completions""#,
-            r#"id = "gemini"
-display_name = "Gemini"
-binary = "gemini"
-transport = "stream_json"
-subscription_zero_token = false"#,
-        ])?;
-        let codex = registry.get("codex").unwrap();
-        assert_eq!(codex.binary, "local-codex");
-        assert_eq!(codex.args, ["app-server", "--local"]);
-        assert_eq!(codex.priority, 100);
-        assert!(codex.supports_image && codex.supports_steer);
-        assert!(
-            codex
-                .auth_hints
-                .iter()
-                .any(|hint| hint == "~/.codex/auth.json")
-        );
-        assert_eq!(
-            registry.get("unknown").unwrap().model_flag.as_deref(),
-            Some("--model")
-        );
-        assert_eq!(
-            registry.get("aether-harness").unwrap().transport,
-            EngineTransport::AetherBridge
-        );
-        assert_eq!(
-            registry.get("ollama").unwrap().transport,
-            EngineTransport::DirectHttp
-        );
-        let subscriptions = registry.subscription_only();
-        assert_eq!(
-            subscriptions
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>(),
-            ["codex"]
-        );
-        let builtins = EngineRegistry::builtin();
-        let custom = EngineRegistry::from_manifests(vec![
-            builtins.get("ollama").unwrap().clone(),
-            codex.clone(),
-        ]);
-        assert_eq!(custom.subscription_only().iter().count(), 1);
-        assert!(EngineRegistry::from_constellation_toml_sources(&["id = 1"]).is_err());
-        let invalid = r#"id = "pi"
-display_name = "Pi"
-binary = "pi"
-transport = "json_rpc"
-wire = "pi"
-supports_multi_session = "yes""#;
-        assert!(EngineRegistry::from_constellation_toml_sources(&[invalid]).is_err());
-        Ok(())
+    fn builtin(id: &str) -> EngineManifest {
+        EngineRegistry::builtin().get(id).unwrap().clone()
     }
 
-    #[test]
-    fn constellation_directory_loads_real_manifests_when_available() -> Result<()> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../constellation-v2/crates/cst-exec/engines");
-        if !dir.try_exists()? {
-            return Ok(());
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        let registry = EngineRegistry::load_constellation_dir(&dir)?;
-        assert_eq!(registry.get("codex").unwrap().args, ["app-server"]);
-        assert_eq!(
-            registry.get("gemini").unwrap().transport,
-            EngineTransport::StreamJson
-        );
-        assert_eq!(
-            registry.get("pi").unwrap().model_flag.as_deref(),
-            Some("--model")
-        );
-        assert!(registry.get("ollama").unwrap().endpoint.is_some());
-        let subscriptions = registry.subscription_only();
-        for id in [
-            "codex",
-            "claude-code",
-            "gemini",
-            "antigravity",
-            "pi",
-            "opencode",
-        ] {
-            assert!(subscriptions.get(id).is_some(), "{id}");
-        }
-        for id in ["aider", "aether-harness", "ollama", "vllm"] {
-            assert!(subscriptions.get(id).is_none(), "{id}");
-        }
-        Ok(())
     }
+
+    impl Scratch {
+        fn new(tag: &str, files: &[&str]) -> Self {
+            let root = env::temp_dir().join(format!("sf-engine-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            for relative in files {
+                let path = root.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "{}").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            Self(root)
+        }
+
+        fn host(&self) -> HostEnv {
+            HostEnv {
+                home: Some(self.0.clone()),
+                ..Default::default()
+            }
+        }
+    }
+
+    const AETHER: &str = if cfg!(windows) {
+        ".local/bin/aether.exe"
+    } else {
+        ".local/bin/aether"
+    };
 
     #[test]
     fn manifests_are_unique_and_demo_needs_no_installation() {
@@ -460,7 +321,6 @@ supports_multi_session = "yes""#;
             .map(|m| m.id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(ids.len(), 10);
-        assert!(registry.get("aether").is_some());
         assert_eq!(
             registry.get("aether").unwrap().transport,
             EngineTransport::AetherBridge
@@ -468,12 +328,22 @@ supports_multi_session = "yes""#;
         assert!(
             registry
                 .iter()
-                .filter(|m| m.id != "aether")
-                .all(|m| m.subscription_zero_token)
+                .all(|m| m.subscription_zero_token == (m.id != "aether"))
         );
-        let statuses: Vec<_> = registry.iter().map(|m| probe(m, &[], None)).collect();
+        let statuses: Vec<_> = registry
+            .iter()
+            .map(|m| probe(m, &HostEnv::default()))
+            .collect();
         assert_eq!(EngineProbe::auto_select(&statuses).unwrap().id, "demo");
-        assert!(registry.get("codex").unwrap().supports_steer);
+        assert_eq!(
+            registry.get("codex").unwrap().args,
+            ["app-server", "-c", "notify=[]"]
+        );
+        assert!(
+            registry
+                .iter()
+                .all(|m| (m.wire == WireDialect::Pi) == (m.id == "pi"))
+        );
         assert_eq!(
             registry.get("claude-code").unwrap().args,
             [
@@ -493,22 +363,22 @@ supports_multi_session = "yes""#;
 
     #[test]
     fn detection_only_needs_executable_and_any_hint() {
-        let registry = EngineRegistry::builtin();
-        let mut m = registry.get("codex").unwrap().clone();
-        let exe = env::current_exe().unwrap();
-        let dir = exe.parent().unwrap();
-        m.binary = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let scratch = Scratch::new("detect", &["bin/codex", "bin/codex.exe"]);
+        let mut m = builtin("codex");
         m.auth_hints = vec!["~/missing-test-path".into()];
-        let paths = [dir.to_owned()];
-        let missing = probe(&m, &paths, Some(dir));
+        let host = HostEnv {
+            paths: vec![scratch.0.join("bin")],
+            ..scratch.host()
+        };
+        let missing = probe(&m, &host);
         assert!(missing.installed && !missing.auth_ready);
         m.auth_hints.push("~/.".into());
-        let ready = probe(&m, &paths, Some(dir));
+        let ready = probe(&m, &host);
         assert!(ready.auth_ready);
         let mut paid = ready.clone();
         paid.subscription_zero_token = false;
         paid.priority = 500;
-        let demo = probe(registry.get("demo").unwrap(), &[], None);
+        let demo = probe(&builtin("demo"), &HostEnv::default());
         assert_eq!(
             EngineProbe::auto_select(&[ready, paid, demo, missing])
                 .unwrap()
@@ -518,29 +388,64 @@ supports_multi_session = "yes""#;
         assert!(EngineProbe::auto_select(&[]).is_none());
     }
 
-    fn scratch_home(tag: &str, files: &[&str]) -> PathBuf {
-        let home = env::temp_dir().join(format!("sf-engine-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&home);
-        for relative in files {
-            let path = home.join(relative);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "{}").unwrap();
+    #[test]
+    fn aether_resolution_honors_each_override_in_order() {
+        let name = if cfg!(windows) {
+            "aether.exe"
+        } else {
+            "aether"
+        };
+        let file = |dir: &str| format!("{dir}/{name}");
+        let files = [
+            file("custom"),
+            file("app/deps"),
+            file("path"),
+            AETHER.to_owned(),
+        ];
+        let scratch = Scratch::new("resolve", &files.each_ref().map(String::as_str));
+        let aether = builtin("aether");
+        let mut host = HostEnv {
+            paths: vec![scratch.0.join("path")],
+            exe_dir: Some(scratch.0.join("app/deps")),
+            aether_bin: Some(scratch.0.join(&files[0])),
+            ..scratch.host()
+        };
+        let found = |host: &HostEnv| {
+            let resolved = resolve_binary(&aether, host);
+            assert_eq!(
+                probe(&aether, host).resolved_path,
+                resolved.as_ref().map(|p| p.to_string_lossy().into_owned())
+            );
+            resolved
+        };
+        for expected in &files {
+            assert_eq!(found(&host), Some(scratch.0.join(expected)));
+            fs::remove_file(scratch.0.join(expected)).unwrap();
         }
-        fs::create_dir_all(&home).unwrap();
-        home
+        assert_eq!(found(&host), None);
+        host.aether_bin = None;
+        assert!(!probe(&aether, &host).installed);
     }
 
-    fn local_aether() -> (EngineManifest, Vec<PathBuf>) {
-        let mut manifest = EngineRegistry::builtin().get("aether").unwrap().clone();
-        let exe = env::current_exe().unwrap();
-        manifest.binary = exe.file_name().unwrap().to_string_lossy().into_owned();
-        (manifest, vec![exe.parent().unwrap().to_owned()])
+    #[cfg(windows)]
+    #[test]
+    fn windows_shims_resolve_by_extension() {
+        for shim in ["pi.exe", "pi.cmd", "pi.bat"] {
+            let scratch = Scratch::new("shim", &["pi", shim]);
+            let host = HostEnv {
+                paths: vec![scratch.0.clone()],
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_binary(&builtin("pi"), &host),
+                Some(scratch.0.join(shim))
+            );
+        }
     }
 
     #[test]
     fn aether_manifest_lists_vault_and_oauth_session_hints() {
-        let registry = EngineRegistry::builtin();
-        let aether = registry.get("aether").unwrap();
+        let aether = builtin("aether");
         assert!(!aether.subscription_zero_token);
         for hint in [
             "~/Library/Application Support/aether/vault/vault.enc.json",
@@ -550,74 +455,111 @@ supports_multi_session = "yes""#;
         ] {
             assert!(aether.auth_hints.iter().any(|h| h == hint), "{hint}");
         }
-        assert!(registry.subscription_only().get("aether").is_none());
     }
 
     #[test]
     fn aether_oauth_requires_vault_and_oauth_marker() {
         let vault = AETHER_VAULT_PATHS[1];
         assert!(!aether_oauth_ready(None));
-        let empty = scratch_home("oauth-empty", &[]);
-        assert!(!aether_oauth_ready(Some(&empty)));
-        let vault_only = scratch_home("oauth-vault", &[vault]);
-        assert!(!aether_oauth_ready(Some(&vault_only)));
-        let marker_only = scratch_home("oauth-marker", &[".codex/auth.json"]);
-        assert!(!aether_oauth_ready(Some(&marker_only)));
+        let empty = Scratch::new("oauth-empty", &[]);
+        assert!(!aether_oauth_ready(Some(&empty.0)));
+        let vault_only = Scratch::new("oauth-vault", &[vault]);
+        assert!(!aether_oauth_ready(Some(&vault_only.0)));
+        let marker_only = Scratch::new("oauth-marker", &[".codex/auth.json"]);
+        assert!(!aether_oauth_ready(Some(&marker_only.0)));
         for marker in AETHER_OAUTH_MARKERS {
-            let home = scratch_home("oauth-both", &[vault, marker]);
-            assert!(aether_oauth_ready(Some(&home)), "{marker}");
-            let _ = fs::remove_dir_all(home);
+            let home = Scratch::new("oauth-both", &[vault, marker]);
+            assert!(aether_oauth_ready(Some(&home.0)), "{marker}");
         }
-        let mac = scratch_home(
+        let mac = Scratch::new(
             "oauth-mac",
             &[AETHER_VAULT_PATHS[0], ".claude/.credentials.json"],
         );
-        assert!(aether_oauth_ready(Some(&mac)));
-        for home in [empty, vault_only, marker_only, mac] {
-            let _ = fs::remove_dir_all(home);
-        }
+        assert!(aether_oauth_ready(Some(&mac.0)));
     }
 
     #[test]
     fn oauth_backed_aether_is_auto_selected_as_only_ready_engine() {
-        let (manifest, paths) = local_aether();
-        let home = scratch_home(
+        let scratch = Scratch::new(
             "aether-oauth-select",
-            &[AETHER_VAULT_PATHS[1], ".codex/auth.json"],
+            &[AETHER, AETHER_VAULT_PATHS[1], ".codex/auth.json"],
         );
-        let oauth = aether_oauth_ready(Some(&home));
-        let status = probe_with_oauth(&manifest, &paths, Some(&home), oauth);
+        let aether = builtin("aether");
+        let status = probe(&aether, &scratch.host());
         assert!(status.installed && status.auth_ready && status.subscription_zero_token);
-        assert!(!manifest.subscription_zero_token);
-        let demo = probe(EngineRegistry::builtin().get("demo").unwrap(), &[], None);
-        let statuses = [demo, status];
-        assert_eq!(EngineProbe::auto_select(&statuses).unwrap().id, "aether");
-        let forced = probe_with_oauth(&manifest, &paths, None, true);
+        let demo = probe(&builtin("demo"), &HostEnv::default());
+        assert_eq!(
+            EngineProbe::auto_select(&[demo, status]).unwrap().id,
+            "aether"
+        );
+        let bare = Scratch::new("aether-forced", &[AETHER]);
+        let forced = probe(
+            &aether,
+            &HostEnv {
+                aether_oauth_forced: true,
+                ..bare.host()
+            },
+        );
         assert!(forced.auth_ready && forced.subscription_zero_token);
-        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
     fn api_key_only_aether_is_not_a_subscription_engine() {
-        let (manifest, paths) = local_aether();
-        let home = scratch_home("aether-api-key", &[AETHER_VAULT_PATHS[1]]);
-        let oauth = aether_oauth_ready(Some(&home));
-        assert!(!oauth);
-        let status = probe_with_oauth(&manifest, &paths, Some(&home), oauth);
+        let scratch = Scratch::new("aether-api-key", &[AETHER, AETHER_VAULT_PATHS[1]]);
+        let status = probe(&builtin("aether"), &scratch.host());
         assert!(status.installed && status.auth_ready);
         assert!(!status.subscription_zero_token);
         assert!(EngineProbe::auto_select(std::slice::from_ref(&status)).is_none());
-        let mut codex = EngineRegistry::builtin().get("codex").unwrap().clone();
-        codex.binary = manifest.binary.clone();
-        let codex_status = probe_with_oauth(&codex, &paths, Some(&home), true);
-        assert!(!codex_status.auth_ready);
-        let missing = probe_with_oauth(
-            EngineRegistry::builtin().get("aether").unwrap(),
-            &[],
-            None,
-            false,
+        let missing = probe(&builtin("aether"), &HostEnv::default());
+        assert!(!missing.installed && !missing.subscription_zero_token);
+    }
+
+    #[test]
+    fn fast_mode_selects_only_ready_engines_and_owns_their_models() {
+        let status = |id: &str, installed, auth_ready| EngineStatus {
+            installed,
+            auth_ready,
+            ..probe(&builtin(id), &HostEnv::default())
+        };
+        let all = [
+            status("aether", true, true),
+            status("codex", true, true),
+            status("claude-code", true, true),
+        ];
+        let pick = |engines: &[EngineStatus], recommended, preferred, fast| {
+            let choice = select_engine(engines, recommended, preferred, fast);
+            (choice.engine.map(str::to_owned), choice.model)
+        };
+        let chosen = |id: &str, model| (Some(id.to_owned()), model);
+        let codex = Some("codex");
+        assert_eq!(
+            pick(&all, codex, None, true),
+            chosen("aether", Some("gpt-6-luna"))
         );
-        assert!(!missing.subscription_zero_token);
-        let _ = fs::remove_dir_all(home);
+        assert_eq!(
+            pick(&all, codex, codex, true),
+            chosen("codex", Some("gpt-6.2-sol"))
+        );
+        assert_eq!(
+            pick(&all, codex, Some("claude-code"), true),
+            chosen("claude-code", None)
+        );
+        assert_eq!(pick(&all, codex, codex, false), chosen("codex", None));
+        assert_eq!(pick(&all, codex, None, false), (None, None));
+        for (installed, auth_ready) in [(false, true), (true, false)] {
+            let engines = [
+                status("aether", installed, auth_ready),
+                status("codex", true, true),
+            ];
+            assert_eq!(
+                pick(&engines, codex, Some("aether"), true),
+                chosen("codex", Some("gpt-6.2-sol"))
+            );
+            assert_eq!(pick(&engines[..1], codex, None, true), (None, None));
+        }
+        assert_eq!(
+            pick(&all[2..], Some("claude-code"), None, true),
+            (None, None)
+        );
     }
 }

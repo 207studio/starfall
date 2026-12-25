@@ -1,10 +1,3 @@
-use super::*;
-use sf_protocol::{
-    ActionCommand, DisplayInfo, InputMode, PermissionState, Point, UiTreeSnapshot,
-};
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
 pub const NEEDS_FRONT_CODE: &str = "needs_front";
 pub const AX_ENHANCED_ATTR: &str = "AXEnhancedUserInterface";
 pub const AX_MANUAL_ATTR: &str = "AXManualAccessibility";
@@ -28,7 +21,6 @@ pub struct AxEnhanceGuard<'a, T: AxFlagTarget> {
     target: &'a T,
     status: AxEnhanceStatus,
     manual_enabled: bool,
-    restored_ok: Option<bool>,
 }
 
 impl<'a, T: AxFlagTarget> AxEnhanceGuard<'a, T> {
@@ -47,7 +39,6 @@ impl<'a, T: AxFlagTarget> AxEnhanceGuard<'a, T> {
             target,
             status,
             manual_enabled,
-            restored_ok: None,
         }
     }
 
@@ -59,13 +50,9 @@ impl<'a, T: AxFlagTarget> AxEnhanceGuard<'a, T> {
         self.manual_enabled || self.status == AxEnhanceStatus::SetAndPendingRestore
     }
 
-    pub fn restored_ok(&self) -> Option<bool> {
-        self.restored_ok
-    }
-
     pub fn put_back(&mut self) {
         if self.status == AxEnhanceStatus::SetAndPendingRestore {
-            self.restored_ok = Some(self.target.set_flag(AX_ENHANCED_ATTR, false));
+            self.target.set_flag(AX_ENHANCED_ATTR, false);
             self.status = AxEnhanceStatus::Restored;
         }
     }
@@ -74,109 +61,6 @@ impl<'a, T: AxFlagTarget> AxEnhanceGuard<'a, T> {
 impl<T: AxFlagTarget> Drop for AxEnhanceGuard<'_, T> {
     fn drop(&mut self) {
         self.put_back();
-    }
-}
-
-pub fn behind_refusal_for(cmd: &ActionCommand, mode: InputMode) -> Option<&'static str> {
-    if mode == InputMode::Drive {
-        return Some("drive mode");
-    }
-    if mode == InputMode::DryRun {
-        return None;
-    }
-    match cmd {
-        ActionCommand::FocusApp { .. } => Some("focusing an app"),
-        ActionCommand::Click { .. } | ActionCommand::DoubleClick { .. } => Some("a coordinate click"),
-        ActionCommand::Move { .. } => Some("pointer movement"),
-        ActionCommand::Drag { .. } => Some("a drag"),
-        ActionCommand::Scroll { .. } => Some("a scroll"),
-        ActionCommand::Hold { .. }
-        | ActionCommand::Release { .. }
-        | ActionCommand::HoldMouse { .. }
-        | ActionCommand::ReleaseMouse => Some("holding input"),
-        ActionCommand::Paste { .. } | ActionCommand::PasteRef { .. } | ActionCommand::PasteTarget { .. } => {
-            Some("clipboard paste")
-        }
-        ActionCommand::Type { .. } | ActionCommand::Press { .. } => Some("untargeted keyboard input"),
-        _ => None,
-    }
-}
-
-pub struct BehindBackend {
-    inner: Arc<dyn OsBackend>,
-}
-
-impl BehindBackend {
-    pub fn new(inner: Arc<dyn OsBackend>) -> Self {
-        Self { inner }
-    }
-}
-
-impl OsBackend for BehindBackend {
-    fn os_name(&self) -> &'static str {
-        self.inner.os_name()
-    }
-
-    fn check_permissions(&self, prompt: bool) -> PermissionState {
-        self.inner.check_permissions(prompt)
-    }
-
-    fn displays(&self) -> Result<Vec<DisplayInfo>> {
-        self.inner.displays()
-    }
-
-    fn windows(&self, target_app: Option<&str>) -> Result<Vec<WindowInfo>> {
-        self.inner.windows(target_app)
-    }
-
-    fn capture_tree(&self, target_app: Option<&str>, max_nodes: usize) -> Result<UiTreeSnapshot> {
-        self.inner.capture_tree(target_app, max_nodes)
-    }
-
-    fn capture_screen(
-        &self,
-        display_id: Option<u32>,
-        exclude_bundle_ids: &[String],
-    ) -> Result<RawFrame> {
-        self.inner.capture_screen(display_id, exclude_bundle_ids)
-    }
-
-    fn execute(
-        &self,
-        cmd: &ActionCommand,
-        mode: InputMode,
-        tree: Option<&UiTreeSnapshot>,
-        target_app: Option<&str>,
-    ) -> Result<ExecOutcome> {
-        if let Some(what) = behind_refusal_for(cmd, mode) {
-            return Ok(ExecOutcome::needs_front(what));
-        }
-        let safe_mode = if mode == InputMode::DryRun {
-            InputMode::DryRun
-        } else {
-            InputMode::Background
-        };
-        self.inner.execute(cmd, safe_mode, tree, target_app)
-    }
-
-    fn release_all(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn capability_probes(&self) -> Vec<CapabilityProbe> {
-        self.inner.capability_probes()
-    }
-
-    fn fast_window_probe(&self, target_app: Option<&str>) -> Option<WindowProbe> {
-        self.inner.fast_window_probe(target_app)
-    }
-
-    fn inspect_point(
-        &self,
-        point: Point,
-        target_app: Option<&str>,
-    ) -> Option<BTreeMap<String, String>> {
-        self.inner.inspect_point(point, target_app)
     }
 }
 
@@ -203,7 +87,9 @@ mod tests {
 
     impl AxFlagTarget for FakeAx {
         fn flag(&self, attr: &str) -> Option<bool> {
-            (attr == AX_ENHANCED_ATTR).then(|| *self.enhanced.borrow()).flatten()
+            (attr == AX_ENHANCED_ATTR)
+                .then(|| *self.enhanced.borrow())
+                .flatten()
         }
 
         fn set_flag(&self, attr: &str, value: bool) -> bool {
@@ -257,71 +143,5 @@ mod tests {
                 (AX_ENHANCED_ATTR.to_owned(), false),
             ]
         );
-    }
-
-    #[test]
-    fn behind_backend_refuses_foreground_actions_with_needs_front_and_never_escalates() {
-        let mock = Arc::new(MockOsBackend::new());
-        let behind = BehindBackend::new(mock.clone());
-        let tree = behind.capture_tree(None, 0).unwrap();
-
-        for cmd in [
-            ActionCommand::FocusApp {
-                app: "Directory".into(),
-            },
-            ActionCommand::Click {
-                x: 100,
-                y: 100,
-                button: MouseButton::Left,
-                count: 1,
-            },
-            ActionCommand::Scroll {
-                x: 100,
-                y: 100,
-                dx: 0,
-                dy: 10,
-            },
-            ActionCommand::Paste {
-                text: "hello".into(),
-            },
-        ] {
-            let out = behind
-                .execute(&cmd, InputMode::Background, Some(&tree), None)
-                .unwrap();
-            assert!(!out.ok);
-            assert_eq!(out.via, NEEDS_FRONT_CODE);
-            assert!(out.error.as_deref().is_some_and(|e| e.contains(NEEDS_FRONT_CODE)));
-        }
-
-        let drive_refused = behind
-            .execute(
-                &ActionCommand::ClickRef {
-                    target_ref: "@e2".into(),
-                    button: MouseButton::Left,
-                    count: 1,
-                },
-                InputMode::Drive,
-                Some(&tree),
-                None,
-            )
-            .unwrap();
-        assert!(!drive_refused.ok);
-        assert_eq!(drive_refused.via, NEEDS_FRONT_CODE);
-        assert!(mock.executed_actions().is_empty());
-
-        let bg_ok = behind
-            .execute(
-                &ActionCommand::ClickRef {
-                    target_ref: "@e2".into(),
-                    button: MouseButton::Left,
-                    count: 1,
-                },
-                InputMode::Background,
-                Some(&tree),
-                None,
-            )
-            .unwrap();
-        assert!(bg_ok.ok);
-        assert_eq!(mock.executed_actions().len(), 1);
     }
 }

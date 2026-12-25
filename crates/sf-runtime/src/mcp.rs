@@ -30,7 +30,8 @@ fn tools() -> Value {
             "max_turns_hard":{"type":"integer","minimum":1},
             "max_context_tokens":{"type":"integer","minimum":256},
             "stagnation_limit":{"type":"integer","minimum":1},
-            "resume_run_id":text
+            "resume_run_id":text,
+            "step_profile":{"type":"string","enum":["gui","browser","shell"]}
         }), &["task"]),
         tool("starfall_act", "Perform one safety-checked action, such as a click_ref with target_ref @e1.", json!({
             "command":{"type":"object","properties":{"op":{"type":"string"}},"required":["op"]},"mode":mode,"target_app":text

@@ -1,9 +1,11 @@
 pub use crate::desktop::Desktop as LinuxBackend;
 
-use crate::{CapabilityProbe, excluded};
+use crate::{CapabilityProbe, OpenableUrl, TextEntry, excluded};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
-use sf_protocol::{ActionCommand, DisplayInfo, MouseButton, PermissionState, Point, Rect};
+use sf_protocol::{
+    ActionCommand, DisplayInfo, Key, MouseButton, PermissionState, Platform, Point, Rect,
+};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
@@ -680,99 +682,124 @@ fn screen(host: &Host, request: &Value) -> Result<Vec<u8>> {
     }))
 }
 
-struct KeyDef {
-    names: &'static [&'static str],
-    xkb: &'static str,
-    legacy: &'static str,
-    code: u16,
-    modifier: Option<&'static str>,
+fn keysym(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::Control => "Control_L",
+        Key::Shift => "Shift_L",
+        Key::Alt => "Alt_L",
+        Key::Super | Key::Command => "Super_L",
+        Key::Enter => "Return",
+        Key::KeypadEnter => "KP_Enter",
+        Key::Escape => "Escape",
+        Key::Tab => "Tab",
+        Key::Space => "space",
+        Key::Backspace => "BackSpace",
+        Key::Delete => "Delete",
+        Key::Insert => "Insert",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "Prior",
+        Key::PageDown => "Next",
+        Key::Up => "Up",
+        Key::Down => "Down",
+        Key::Left => "Left",
+        Key::Right => "Right",
+        Key::CapsLock => "Caps_Lock",
+        Key::PrintScreen => "Print",
+        Key::Menu => "Menu",
+        Key::Clear => "Clear",
+        Key::KeypadAdd => "KP_Add",
+        Key::KeypadSubtract => "KP_Subtract",
+        Key::KeypadMultiply => "KP_Multiply",
+        Key::KeypadDivide => "KP_Divide",
+        Key::KeypadEqual => "KP_Equal",
+        Key::Function | Key::F(_) | Key::KeypadDigit(_) | Key::Char(_) => return None,
+    })
 }
 
-macro_rules! keys {
-    ($([$($name:literal),+] $xkb:literal $legacy:literal $code:literal $modifier:expr;)+) => {
-        const KEYS: &[KeyDef] = &[$(KeyDef {
-            names: &[$($name),+],
-            xkb: $xkb,
-            legacy: $legacy,
-            code: $code,
-            modifier: $modifier,
-        }),+];
-    };
+fn evdev(key: Key) -> Option<(&'static str, u16)> {
+    const FUNCTION: [(&str, u16); 12] = [
+        ("f1", 59),
+        ("f2", 60),
+        ("f3", 61),
+        ("f4", 62),
+        ("f5", 63),
+        ("f6", 64),
+        ("f7", 65),
+        ("f8", 66),
+        ("f9", 67),
+        ("f10", 68),
+        ("f11", 87),
+        ("f12", 88),
+    ];
+    Some(match key {
+        Key::Control => ("ctrl", 29),
+        Key::Shift => ("shift", 42),
+        Key::Alt => ("alt", 56),
+        Key::Super => ("super", 125),
+        Key::Enter => ("enter", 28),
+        Key::Escape => ("esc", 1),
+        Key::Tab => ("tab", 15),
+        Key::Space => (" ", 57),
+        Key::Backspace => ("backspace", 14),
+        Key::Delete => ("delete", 111),
+        Key::Insert => ("insert", 110),
+        Key::Home => ("home", 102),
+        Key::End => ("end", 107),
+        Key::PageUp => ("pageup", 104),
+        Key::PageDown => ("pagedown", 109),
+        Key::Up => ("up", 103),
+        Key::Down => ("down", 108),
+        Key::Left => ("left", 105),
+        Key::Right => ("right", 106),
+        Key::F(n) => return FUNCTION.get(usize::from(n).wrapping_sub(1)).copied(),
+        _ => return None,
+    })
 }
 
-keys! {
-    ["ctrl", "control", "control_l"] "Control_L" "ctrl" 29 Some("ctrl");
-    ["shift", "shift_l"] "Shift_L" "shift" 42 Some("shift");
-    ["alt", "option", "alt_l"] "Alt_L" "alt" 56 Some("alt");
-    ["meta", "super", "win", "cmd", "command", "super_l"] "Super_L" "super" 125 Some("logo");
-    ["enter", "return"] "Return" "enter" 28 None;
-    ["esc", "escape"] "Escape" "esc" 1 None;
-    ["tab"] "Tab" "tab" 15 None;
-    ["backspace"] "BackSpace" "backspace" 14 None;
-    ["delete", "del"] "Delete" "delete" 111 None;
-    ["insert"] "Insert" "insert" 110 None;
-    ["home"] "Home" "home" 102 None;
-    ["end"] "End" "end" 107 None;
-    ["pageup", "page_up", "prior"] "Prior" "pageup" 104 None;
-    ["pagedown", "page_down", "next"] "Next" "pagedown" 109 None;
-    ["up"] "Up" "up" 103 None;
-    ["down"] "Down" "down" 108 None;
-    ["left"] "Left" "left" 105 None;
-    ["right"] "Right" "right" 106 None;
-    ["space"] "space" " " 57 None;
-    ["f1"] "F1" "f1" 59 None;
-    ["f2"] "F2" "f2" 60 None;
-    ["f3"] "F3" "f3" 61 None;
-    ["f4"] "F4" "f4" 62 None;
-    ["f5"] "F5" "f5" 63 None;
-    ["f6"] "F6" "f6" 64 None;
-    ["f7"] "F7" "f7" 65 None;
-    ["f8"] "F8" "f8" 66 None;
-    ["f9"] "F9" "f9" 67 None;
-    ["f10"] "F10" "f10" 68 None;
-    ["f11"] "F11" "f11" 87 None;
-    ["f12"] "F12" "f12" 88 None;
-}
-
-enum Key<'a> {
-    Named(&'static KeyDef),
-    Char(char),
+#[derive(Clone, Copy)]
+enum XKey<'a> {
+    Known(Key),
     Keysym(&'a str),
 }
 
-impl<'a> Key<'a> {
+impl<'a> XKey<'a> {
     fn parse(name: &'a str) -> Result<Self> {
-        let lower = name.to_ascii_lowercase();
-        if let Some(key) = KEYS.iter().find(|k| k.names.contains(&lower.as_str())) {
-            return Ok(Self::Named(key));
-        }
         let mut chars = name.chars();
-        match (chars.next(), chars.next()) {
-            (Some(only), None) if !only.is_control() => Ok(Self::Char(only)),
-            (Some(_), Some(_)) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+        let literal = chars.next().filter(|_| chars.next().is_none());
+        match Key::parse(name) {
+            Some(Key::Char(folded)) => Ok(Self::Known(Key::Char(literal.unwrap_or(folded)))),
+            Some(key) => Ok(Self::Known(key.on(Platform::Linux))),
+            None if literal.is_none()
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+            {
                 Ok(Self::Keysym(name))
             }
-            _ => bail!("알 수 없는 키 이름이에요"),
+            None => bail!("알 수 없는 키 이름이에요"),
         }
     }
 
-    fn xkb(&self) -> String {
-        match self {
-            Self::Named(key) => key.xkb.into(),
-            Self::Char(c) if c.is_ascii_alphanumeric() => c.to_string(),
-            Self::Char(c) => format!("U{:04X}", u32::from(*c)),
-            Self::Keysym(name) => (*name).into(),
-        }
+    fn xkb(&self) -> Result<String> {
+        Ok(match *self {
+            Self::Keysym(name) => name.into(),
+            Self::Known(Key::Char(c)) if c.is_ascii_alphanumeric() => c.to_string(),
+            Self::Known(Key::Char(c)) => format!("U{:04X}", u32::from(c)),
+            Self::Known(Key::F(n)) => format!("F{n}"),
+            Self::Known(Key::KeypadDigit(n)) => format!("KP_{n}"),
+            Self::Known(key) => keysym(key).context("누를 수 없는 키예요")?.into(),
+        })
     }
 
     fn legacy(&self) -> Result<String> {
-        match self {
-            Self::Named(key) => Ok(key.legacy.into()),
-            Self::Char(c) if c.is_ascii_graphic() && *c != '+' => {
-                Ok(c.to_ascii_lowercase().to_string())
+        match *self {
+            Self::Known(Key::Char(c)) if c.is_ascii_graphic() && c != '+' => {
+                Some(c.to_ascii_lowercase().to_string())
             }
-            _ => bail!("ydotool로는 누를 수 없는 키예요"),
+            Self::Known(key) => evdev(key).map(|(name, _)| name.into()),
+            Self::Keysym(_) => None,
         }
+        .context("ydotool로는 누를 수 없는 키예요")
     }
 
     fn code(&self) -> Result<u16> {
@@ -782,14 +809,24 @@ impl<'a> Key<'a> {
             ("asdfghjkl;'`", 30),
             ("\\zxcvbnm,./", 43),
         ];
-        match self {
-            Self::Named(key) => Some(key.code),
-            Self::Char(c) => ROWS.iter().find_map(|(row, start)| {
+        match *self {
+            Self::Known(Key::Char(c)) => ROWS.iter().find_map(|(row, start)| {
                 row.find(c.to_ascii_lowercase()).map(|at| start + at as u16)
             }),
+            Self::Known(key) => evdev(key).map(|(_, code)| code),
             Self::Keysym(_) => None,
         }
         .context("ydotool로는 누를 수 없는 키예요")
+    }
+
+    fn modifier(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::Known(Key::Control) => "ctrl",
+            Self::Known(Key::Shift) => "shift",
+            Self::Known(Key::Alt) => "alt",
+            Self::Known(Key::Super) => "logo",
+            _ => return None,
+        })
     }
 }
 
@@ -841,10 +878,7 @@ fn steps(action: &ActionCommand, point: Option<Point>, released: MouseButton) ->
         ClickRef { button, count, .. } => vec![at(point)?, Step::Click(button, count)],
         DoubleClick { x, y } => vec![Step::Move(x, y), Step::Click(MouseButton::Left, 2)],
         Move { x, y } => vec![Step::Move(x, y)],
-        Scroll { x, y, dx, dy } => vec![
-            Step::Move(x, y),
-            Step::Wheel(notches(dx), notches(dy)),
-        ],
+        Scroll { x, y, dx, dy } => vec![Step::Move(x, y), Step::Wheel(notches(dx), notches(dy))],
         Drag { x1, y1, x2, y2 } => vec![
             Step::Move(x1, y1),
             Step::Down(MouseButton::Left),
@@ -933,7 +967,7 @@ fn key_plan(driver: Driver, action: &ActionCommand) -> Result<Vec<String>> {
     };
     let keys = names
         .into_iter()
-        .map(Key::parse)
+        .map(XKey::parse)
         .collect::<Result<Vec<_>>>()?;
     let mut args = Vec::new();
     match driver {
@@ -946,28 +980,25 @@ fn key_plan(driver: Driver, action: &ActionCommand) -> Result<Vec<String>> {
                 }
                 .into(),
             );
-            args.push(keys.iter().map(Key::xkb).collect::<Vec<_>>().join("+"));
+            let chord = keys.iter().map(XKey::xkb).collect::<Result<Vec<_>>>()?;
+            args.push(chord.join("+"));
         }
         Driver::Wtype => {
             ensure!(verb.is_none(), "키를 누르고 있으려면 ydotool이 필요해요");
-            let modifier = |key: &Key| match key {
-                Key::Named(key) => key.modifier,
-                _ => None,
-            };
-            for name in keys.iter().filter_map(modifier) {
+            for name in keys.iter().filter_map(XKey::modifier) {
                 args.extend(["-M".into(), name.into()]);
             }
-            for key in keys.iter().filter(|k| modifier(k).is_none()) {
-                args.extend(["-k".into(), key.xkb()]);
+            for key in keys.iter().filter(|k| k.modifier().is_none()) {
+                args.extend(["-k".into(), key.xkb()?]);
             }
-            for name in keys.iter().rev().filter_map(modifier) {
+            for name in keys.iter().rev().filter_map(XKey::modifier) {
                 args.extend(["-m".into(), name.into()]);
             }
             args.extend(WTYPE_PADDING.map(String::from));
         }
         Driver::Ydotool => {
             args.push("key".into());
-            let codes = keys.iter().map(Key::code).collect::<Result<Vec<_>>>()?;
+            let codes = keys.iter().map(XKey::code).collect::<Result<Vec<_>>>()?;
             if verb != Some(false) {
                 args.extend(codes.iter().map(|c| format!("{c}:1")));
             }
@@ -980,7 +1011,7 @@ fn key_plan(driver: Driver, action: &ActionCommand) -> Result<Vec<String>> {
                 verb.is_none(),
                 "키를 누르고 있으려면 ydotool 1.0 이상이 필요해요"
             );
-            let chord = keys.iter().map(Key::legacy).collect::<Result<Vec<_>>>()?;
+            let chord = keys.iter().map(XKey::legacy).collect::<Result<Vec<_>>>()?;
             args.extend(["key".into(), chord.join("+")]);
         }
     }
@@ -1115,7 +1146,7 @@ fn type_with_wtype(wtype: &Path, text: &str, patience: Duration) -> Result<()> {
     Ok(())
 }
 
-fn type_text(host: &Host, text: &str) -> Result<&'static str> {
+fn type_text(host: &Host, text: &str, entry: TextEntry) -> Result<&'static str> {
     let patience = TOOL_TIMEOUT + Duration::from_millis(50) * text.chars().count() as u32;
     match host.session {
         Session::X11 if types_faithfully(text) => {
@@ -1133,9 +1164,9 @@ fn type_text(host: &Host, text: &str) -> Result<&'static str> {
                 type_with_wtype(&wtype, text, patience)?;
                 Ok("wtype")
             }
-            None => paste(host, text),
+            None => paste(host, text, entry),
         },
-        _ => paste(host, text),
+        _ => paste(host, text, entry),
     }
 }
 
@@ -1206,7 +1237,11 @@ fn paste_chord(surface: Surface) -> Result<ActionCommand> {
     })
 }
 
-fn paste(host: &Host, text: &str) -> Result<&'static str> {
+fn paste(host: &Host, text: &str, entry: TextEntry) -> Result<&'static str> {
+    ensure!(
+        entry == TextEntry::MayPaste,
+        "보안 입력란에는 클립보드를 쓸 수 없고, 이 환경에서는 이 글자를 키로 칠 수 없어요"
+    );
     let clipboard = Clipboard::find(host)?;
     let names: Vec<String> = bridge(host, json!({"op":"active_class"}))
         .ok()
@@ -1412,6 +1447,8 @@ fn input(host: &Host, request: Value) -> Result<Vec<u8>> {
     let released =
         serde_json::from_value(request["action"]["button"].clone()).unwrap_or(MouseButton::Left);
     let wayland = host.session == Session::Wayland;
+    let entry =
+        serde_json::from_value(request["entry"].clone()).unwrap_or(TextEntry::KeystrokesOnly);
     let via = match &action {
         ActionCommand::FocusRef { target_ref }
         | ActionCommand::TypeRef { target_ref, .. }
@@ -1429,8 +1466,8 @@ fn input(host: &Host, request: Value) -> Result<Vec<u8>> {
             };
             thread::sleep(FOCUS_SETTLE);
             match &action {
-                ActionCommand::TypeRef { text, .. } => type_text(host, text)?,
-                ActionCommand::PasteRef { text, .. } => paste(host, text)?,
+                ActionCommand::TypeRef { text, .. } => type_text(host, text, entry)?,
+                ActionCommand::PasteRef { text, .. } => paste(host, text, entry)?,
                 _ => focused,
             }
         }
@@ -1441,8 +1478,8 @@ fn input(host: &Host, request: Value) -> Result<Vec<u8>> {
             );
             return semantic(host, request, action);
         }
-        ActionCommand::Type { text } => type_text(host, text)?,
-        ActionCommand::Paste { text } => paste(host, text)?,
+        ActionCommand::Type { text } => type_text(host, text, entry)?,
+        ActionCommand::Paste { text } => paste(host, text, entry)?,
         ActionCommand::Press { .. }
         | ActionCommand::Hold { .. }
         | ActionCommand::Release { .. } => keys_with(host, &action)?,
@@ -1640,18 +1677,15 @@ fn command_for(host: &Host, entries: &[Entry], app: &str) -> Result<(PathBuf, Ve
             host.which(program)
         }
     };
-    if let Some(entry) = find_entry(entries, app) {
-        let mut words = entry.exec.clone();
-        if entry.terminal {
-            words.splice(0..0, ["x-terminal-emulator".into(), "-e".into()]);
-        }
-        let program = words.remove(0);
-        let program =
-            resolve(&program).with_context(|| format!("{program} 프로그램을 찾지 못했어요"))?;
-        return Ok((program, words));
+    let entry = find_entry(entries, app).with_context(|| format!("{app} 앱을 찾지 못했어요"))?;
+    let mut words = entry.exec.clone();
+    if entry.terminal {
+        words.splice(0..0, ["x-terminal-emulator".into(), "-e".into()]);
     }
-    let program = resolve(app.trim()).with_context(|| format!("{app} 앱을 찾지 못했어요"))?;
-    Ok((program, Vec::new()))
+    let program = words.remove(0);
+    let program =
+        resolve(&program).with_context(|| format!("{program} 프로그램을 찾지 못했어요"))?;
+    Ok((program, words))
 }
 
 pub(super) fn launch_app(app: &str) -> Result<()> {
@@ -1663,27 +1697,14 @@ pub(super) fn launch_app(app: &str) -> Result<()> {
     Ok(())
 }
 
-fn allowed_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once(':') else {
-        return false;
-    };
-    !url.chars().any(|c| c.is_whitespace() || c.is_control())
-        && match scheme.to_ascii_lowercase().as_str() {
-            "http" | "https" => rest.strip_prefix("//").is_some_and(|r| !r.is_empty()),
-            "mailto" => !rest.is_empty(),
-            _ => false,
-        }
-}
-
-pub(super) fn open_url(url: &str) -> Result<()> {
-    ensure!(allowed_url(url), "http, https, mailto 주소만 열 수 있어요");
+pub(super) fn open_url(url: &OpenableUrl) -> Result<()> {
     let host = Host::current();
     let (program, mut args) = host
         .which("xdg-open")
         .map(|p| (p, Vec::new()))
         .or_else(|| host.which("gio").map(|p| (p, vec!["open".to_string()])))
         .context("주소를 열 xdg-open이 없어요")?;
-    args.push(url.to_string());
+    args.push(url.as_str().to_string());
     let mut child = detached(&program, &args)?;
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
@@ -2108,7 +2129,7 @@ def tree():
     kind=action['op']
     if kind=='focus_ref':
         success=A.Component.grab_focus(element)
-    elif kind=='type_ref' or (kind=='paste_ref' and node['secure']):
+    elif kind=='type_ref':
         success=A.EditableText.set_text_contents(element,action['text'])
     elif kind=='paste_ref':
         success=insert(A,element,action['text'])
@@ -2328,9 +2349,125 @@ exit 0
         fs::read_to_string(dir.join("log")).unwrap_or_default()
     }
 
+    fn act_as(host: &Host, action: ActionCommand, entry: TextEntry) -> Result<String> {
+        let request = json!({
+            "op": "input",
+            "action": action,
+            "mode": "drive",
+            "point": {"x": 5, "y": 6},
+            "entry": entry,
+        });
+        Ok(serde_json::from_slice(&input(host, request)?)?)
+    }
+
     fn act(host: &Host, action: ActionCommand) -> Result<String> {
-        let raw = input(host, json!({"op":"input","action":action,"mode":"drive"}))?;
-        Ok(serde_json::from_slice(&raw)?)
+        act_as(host, action, TextEntry::MayPaste)
+    }
+
+    #[test]
+    fn a_secure_node_on_x11_never_reaches_the_clipboard() {
+        let (dir, host) = desk();
+        holding(&dir.0, "UTF8_STRING", b"mine");
+        let secret = "비밀번호123";
+        for action in [
+            ActionCommand::TypeRef {
+                target_ref: "@e1".into(),
+                text: secret.into(),
+            },
+            ActionCommand::PasteRef {
+                target_ref: "@e1".into(),
+                text: "ascii".into(),
+            },
+            ActionCommand::Type {
+                text: secret.into(),
+            },
+        ] {
+            let error = act_as(&host, action, TextEntry::KeystrokesOnly).unwrap_err();
+            assert!(!format!("{error:#}").contains(secret));
+        }
+        let unmarked = json!({"op":"input","action":{"op":"type","text":secret},"mode":"drive"});
+        assert!(input(&host, unmarked).is_err());
+        assert_eq!(held(&dir.0), ("UTF8_STRING".into(), b"mine".to_vec()));
+        assert!(!dir.0.join("pasted").exists());
+        let via = act_as(
+            &host,
+            ActionCommand::Type {
+                text: "hunter2".into(),
+            },
+            TextEntry::KeystrokesOnly,
+        )
+        .unwrap();
+        assert_eq!(via, "xdotool");
+        assert_eq!(fs::read(dir.0.join("typed")).unwrap(), b"hunter2");
+    }
+
+    #[test]
+    fn a_secure_node_on_wayland_without_a_working_wtype_never_reaches_the_clipboard() {
+        for wtype in [None, Some("#!/bin/sh\nexit 1\n")] {
+            let dir = Scratch::new().unwrap();
+            for tool in ["wl-copy", "wl-paste"] {
+                script(
+                    &dir.0,
+                    tool,
+                    "#!/bin/sh\n: > \"$(dirname \"$0\")/clipboard-used\"\n",
+                );
+            }
+            if let Some(body) = wtype {
+                script(&dir.0, "wtype", body);
+            }
+            let host = host(Session::Wayland, &dir.0);
+            for action in [
+                ActionCommand::Type {
+                    text: "hunter2".into(),
+                },
+                ActionCommand::Paste {
+                    text: "hunter2".into(),
+                },
+            ] {
+                assert!(act_as(&host, action, TextEntry::KeystrokesOnly).is_err());
+            }
+            assert!(!dir.0.join("clipboard-used").exists());
+        }
+    }
+
+    #[test]
+    fn only_a_secure_node_demands_keystrokes() {
+        let mut node: sf_protocol::UiNode = serde_json::from_value(json!({
+            "ref_id":"@e1","role":"text_field","name":"Password","value":null,
+            "bounds":{"x":0,"y":0,"w":1,"h":1},"secure":true,"actions":[],
+            "enabled":true,"focused":false,"children_count":0,
+        }))
+        .unwrap();
+        assert_eq!(TextEntry::for_node(Some(&node)), TextEntry::KeystrokesOnly);
+        node.secure = false;
+        assert_eq!(TextEntry::for_node(Some(&node)), TextEntry::MayPaste);
+        assert_eq!(TextEntry::for_node(None), TextEntry::MayPaste);
+    }
+
+    #[test]
+    fn only_installed_applications_can_be_launched() {
+        let dir = Scratch::new().unwrap();
+        let loose: Vec<PathBuf> = ["editor", "poweroff", "x.sh", "x.bat"]
+            .into_iter()
+            .map(|name| script(&dir.0, name, "#!/bin/sh\n"))
+            .collect();
+        let host = host(Session::X11, &dir.0);
+        let entries = [entry(
+            "org.test.Notes",
+            "Name=Notes\nExec=editor --new %f\n",
+        )];
+        for app in loose.iter().map(|path| path.to_str().unwrap()).chain([
+            "/home/u/x.sh",
+            "poweroff",
+            r"\\server\share\x.exe",
+            "x.bat",
+        ]) {
+            assert!(command_for(&host, &entries, app).is_err(), "{app}");
+        }
+        assert_eq!(
+            command_for(&host, &entries, "Notes").unwrap(),
+            (dir.0.join("editor"), vec!["--new".to_string()])
+        );
     }
 
     fn words(plan: &[Vec<String>]) -> Vec<String> {
@@ -2409,6 +2546,17 @@ exit 0
         assert_eq!(plan(Driver::Xdotool, &hold), "keydown a");
         assert_eq!(plan(Driver::Ydotool, &hold), "key 30:1");
         assert_eq!(plan(Driver::Ydotool, &release), "key 30:0");
+        assert_eq!(
+            plan(
+                Driver::Xdotool,
+                &press(&["cmd", "A", "page_up", "F5", "KP_0", "Menu"])
+            ),
+            "key Super_L+A+Prior+F5+KP_0+Menu"
+        );
+        assert_eq!(
+            plan(Driver::Ydotool, &press(&["win", "f12", "right"])),
+            "key 125:1 88:1 106:1 106:0 88:0 125:0"
+        );
         assert!(key_plan(Driver::Wtype, &hold).is_err());
         assert!(key_plan(Driver::YdotoolLegacy, &hold).is_err());
         assert!(key_plan(Driver::Xdotool, &press(&["a; rm"])).is_err());
@@ -2773,23 +2921,6 @@ exit 0
         while proc.exists() {
             assert!(Instant::now() < deadline, "child was never reaped");
             thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn only_web_and_mail_addresses_are_opened() {
-        for url in ["http://a.test", "HTTPS://a.test/x?y=1", "mailto:a@b.test"] {
-            assert!(allowed_url(url), "{url}");
-        }
-        for url in [
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "--help",
-            "https:",
-            "https://a.test/ b",
-            "ssh://host",
-        ] {
-            assert!(!allowed_url(url), "{url}");
         }
     }
 

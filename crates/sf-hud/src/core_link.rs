@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sf_protocol::{
     ActionCommand, DoctorReport, InputMode, Rect, RunState, SessionEvent, StepProfile,
+    TaskRunStatus,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -27,6 +29,9 @@ const POINT_REGION_SIZE_PX: u32 = 36;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_RETRY_MIN: Duration = Duration::from_millis(500);
 const WS_RETRY_MAX: Duration = Duration::from_secs(3);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
+const WS_RECEIVE_DEADLINE: Duration = Duration::from_secs(30);
+const UNREADABLE_STATUS: &str = "작업 상태를 해석하지 못했어요";
 const DISPLAY_MISMATCH: &str = "session_computer_mismatch";
 const SESSION_MISSING: &str = "Starfall session not found";
 
@@ -431,50 +436,49 @@ pub fn ws_resume_human_input_payload(request_id: &str, completed: bool) -> Strin
     .to_string()
 }
 
-fn parse_memory_item(entry: &Value) -> Option<HudMemoItem> {
-    let id = entry.get("id")?.as_str()?.to_string();
-    let text = entry.get("text")?.as_str()?.to_string();
-    let kind = match entry.get("kind").and_then(Value::as_str).unwrap_or("note") {
-        "pinned" => HudMemoKind::Pinned,
-        "finding" | "discovery" => HudMemoKind::Discovery,
-        "annotation" => HudMemoKind::Annotation,
-        "steer" => HudMemoKind::Steer,
-        _ => HudMemoKind::Note,
-    };
-    let timestamp = ["author", "actor"]
-        .iter()
-        .find_map(|key| entry.get(key).and_then(Value::as_str))
-        .unwrap_or("동기화됨")
-        .to_string();
-    Some(HudMemoItem {
-        id,
-        kind,
-        text,
-        pinned: matches!(kind, HudMemoKind::Pinned),
-        timestamp,
-    })
+#[derive(Deserialize)]
+struct CoreMemo {
+    id: String,
+    text: String,
+    kind: Option<String>,
+    author: Option<String>,
+    created_at_ms: Option<i64>,
+}
+
+impl From<CoreMemo> for HudMemoItem {
+    fn from(memo: CoreMemo) -> Self {
+        let kind = match memo.kind.as_deref() {
+            Some("pinned") => HudMemoKind::Pinned,
+            Some("finding") => HudMemoKind::Discovery,
+            Some("annotation") => HudMemoKind::Annotation,
+            Some("steer") => HudMemoKind::Steer,
+            _ => HudMemoKind::Note,
+        };
+        Self {
+            id: memo.id,
+            kind,
+            text: memo.text,
+            pinned: kind == HudMemoKind::Pinned,
+            timestamp: memo.author.unwrap_or_else(|| "동기화됨".to_string()),
+        }
+    }
 }
 
 fn memory_entries(body: &Value) -> Option<&Vec<Value>> {
-    ["memory", "entries"]
-        .iter()
-        .find_map(|key| body.get(key).and_then(Value::as_array))
+    body.get("memory").and_then(Value::as_array)
 }
 
 pub fn parse_memory_items(body: &Value) -> Vec<HudMemoItem> {
-    let mut entries: Vec<&Value> = memory_entries(body).into_iter().flatten().collect();
-    entries.sort_by_key(|entry| {
-        std::cmp::Reverse(
-            entry
-                .get("created_at_ms")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-        )
-    });
-    entries.into_iter().filter_map(parse_memory_item).collect()
+    let mut memos: Vec<CoreMemo> = memory_entries(body)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| CoreMemo::deserialize(entry).ok())
+        .collect();
+    memos.sort_by_key(|memo| std::cmp::Reverse(memo.created_at_ms.unwrap_or(0)));
+    memos.into_iter().map(HudMemoItem::from).collect()
 }
 
-pub fn parse_run_snapshot(body: &Value) -> HudRunSnapshot {
+pub fn parse_run_snapshot(body: &Value) -> serde_json::Result<HudRunSnapshot> {
     let field = |key: &str| {
         [body.get(key), body.pointer(&format!("/session/{key}"))]
             .into_iter()
@@ -507,13 +511,13 @@ pub fn parse_run_snapshot(body: &Value) -> HudRunSnapshot {
             prompt: text(pending, "prompt"),
         })
     });
-    HudRunSnapshot {
-        run: field("run").and_then(|run| serde_json::from_value(run.clone()).ok()),
+    Ok(HudRunSnapshot {
+        run: field("run").map(TaskRunStatus::deserialize).transpose()?,
         confirmation,
         handoff,
         handoff_known: body.get("pending_human_input").is_some()
             || body.pointer("/session/pending_human_input").is_some(),
-    }
+    })
 }
 
 pub fn run_id_of(body: &Value) -> Option<String> {
@@ -539,6 +543,10 @@ impl CoreError {
             body: Value::Null,
             context,
         }
+    }
+
+    pub fn is_unreadable_status(&self) -> bool {
+        self.status.is_none() && self.code.starts_with(UNREADABLE_STATUS)
     }
 
     pub fn needs_auth(&self) -> bool {
@@ -615,6 +623,8 @@ pub struct CoreClient {
     agent: ureq::Agent,
     route: Arc<Mutex<Route>>,
     route_changed: watch::Sender<u64>,
+    ping_interval: Duration,
+    receive_deadline: Duration,
 }
 
 impl CoreClient {
@@ -634,6 +644,8 @@ impl CoreClient {
                 bound_display: None,
             })),
             route_changed: watch::Sender::new(0),
+            ping_interval: WS_PING_INTERVAL,
+            receive_deadline: WS_RECEIVE_DEADLINE,
         }
     }
 
@@ -795,7 +807,14 @@ impl CoreClient {
     }
 
     pub fn fetch_snapshot(&self) -> CoreResult<HudRunSnapshot> {
-        self.fetch_status().map(|body| parse_run_snapshot(&body))
+        self.fetch_status().and_then(|body| {
+            parse_run_snapshot(&body).map_err(|err| {
+                CoreError::new(
+                    "Core 상태 조회 실패",
+                    format!("{UNREADABLE_STATUS} ({err})"),
+                )
+            })
+        })
     }
 
     pub fn fetch_doctor(&self) -> CoreResult<DoctorReport> {
@@ -915,7 +934,8 @@ impl CoreClient {
             CONTEXT,
         )?;
         body.get("entry")
-            .and_then(parse_memory_item)
+            .and_then(|entry| CoreMemo::deserialize(entry).ok())
+            .map(HudMemoItem::from)
             .ok_or_else(|| CoreError::new(CONTEXT, "저장된 메모를 확인하지 못했어요"))
     }
 }
@@ -926,20 +946,29 @@ pub enum CoreLinkEvent {
     Snapshot(HudRunSnapshot),
     Session(SessionEvent),
     Rejected(String),
+    Unreadable(String),
 }
 
-fn parse_ws_message(text: &str) -> Option<CoreLinkEvent> {
-    let body: Value = serde_json::from_str(text).ok()?;
+fn parse_ws_message(text: &str) -> serde_json::Result<CoreLinkEvent> {
+    let body: Value = serde_json::from_str(text)?;
     if body.get("event").and_then(Value::as_str) == Some("rejected") {
         let reason = body
             .get("reason")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        return Some(CoreLinkEvent::Rejected(reason.to_string()));
+        return Ok(CoreLinkEvent::Rejected(reason.to_string()));
     }
-    serde_json::from_value(body)
-        .ok()
-        .map(CoreLinkEvent::Session)
+    serde_json::from_value(body).map(CoreLinkEvent::Session)
+}
+
+async fn refresh_snapshot(client: &CoreClient, on_event: &mut impl FnMut(CoreLinkEvent)) {
+    match blocking(client, CoreClient::fetch_snapshot).await {
+        Ok(snapshot) => on_event(CoreLinkEvent::Snapshot(snapshot)),
+        Err(err) if err.is_unreadable_status() => {
+            on_event(CoreLinkEvent::Unreadable(err.to_string()));
+        }
+        Err(_) => {}
+    }
 }
 
 fn failed_connection(err: &WsError) -> Option<HudConnection> {
@@ -1003,10 +1032,15 @@ pub async fn run_ws_loop(
             ever_connected = true;
             shown = HudConnection::Connected;
             on_event(CoreLinkEvent::Connection(shown));
-            if let Ok(snapshot) = blocking(&client, CoreClient::fetch_snapshot).await {
-                on_event(CoreLinkEvent::Snapshot(snapshot));
-            }
+            refresh_snapshot(&client, &mut on_event).await;
             let (mut write, mut read) = socket.split();
+            let mut ping = tokio::time::interval_at(
+                Instant::now() + client.ping_interval,
+                client.ping_interval,
+            );
+            ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let silence = tokio::time::sleep(client.receive_deadline);
+            tokio::pin!(silence);
             'connected: loop {
                 while let Some(payload) = unsent.pop_front() {
                     if write
@@ -1019,20 +1053,33 @@ pub async fn run_ws_loop(
                     }
                 }
                 tokio::select! {
-                    incoming = read.next() => match incoming {
-                        Some(Ok(Message::Text(text))) => {
-                            if let Some(event) = parse_ws_message(text.as_str()) {
-                                on_event(event);
+                    incoming = read.next() => {
+                        match incoming {
+                            Some(Ok(Message::Text(text))) => match parse_ws_message(text.as_str()) {
+                                Ok(event) => on_event(event),
+                                Err(err) => {
+                                    on_event(CoreLinkEvent::Unreadable(format!(
+                                        "Core 이벤트를 해석하지 못했어요 ({err})"
+                                    )));
+                                    refresh_snapshot(&client, &mut on_event).await;
+                                }
+                            },
+                            Some(Ok(Message::Ping(payload))) => {
+                                if write.send(Message::Pong(payload)).await.is_err() {
+                                    break;
+                                }
                             }
+                            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                            _ => {}
                         }
-                        Some(Ok(Message::Ping(payload))) => {
-                            if write.send(Message::Pong(payload)).await.is_err() {
-                                break;
-                            }
+                        silence.as_mut().reset(Instant::now() + client.receive_deadline);
+                    }
+                    _ = ping.tick() => {
+                        if write.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
                         }
-                        Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                        _ => {}
-                    },
+                    }
+                    () = &mut silence => break,
                     outbound = commands.recv() => match outbound {
                         Some(payload) => unsent.push_back(payload),
                         None => return,
@@ -1158,24 +1205,21 @@ mod tests {
     }
 
     #[test]
-    fn core_memory_uses_memory_and_author_with_the_old_names_as_fallback() {
+    fn core_memory_is_read_from_memory_author_and_finding_newest_first() {
         let items = parse_memory_items(&json!({"memory": [
-            {"id": "a", "author": "키위", "kind": "note", "text": "먼저", "created_at_ms": 1},
+            {"id": "a", "author": "키위", "kind": "finding", "text": "먼저", "created_at_ms": 1},
             {"id": "b", "author": "owner", "kind": "pinned", "text": "나중", "created_at_ms": 2},
         ]}));
         assert_eq!(
             items
                 .iter()
-                .map(|m| (m.id.as_str(), m.timestamp.as_str(), m.pinned))
+                .map(|m| (m.id.as_str(), m.kind, m.timestamp.as_str(), m.pinned))
                 .collect::<Vec<_>>(),
-            [("b", "owner", true), ("a", "키위", false)]
+            [
+                ("b", HudMemoKind::Pinned, "owner", true),
+                ("a", HudMemoKind::Discovery, "키위", false),
+            ]
         );
-
-        let old = parse_memory_items(&json!({"entries": [
-            {"id": "c", "actor": "bot", "kind": "finding", "text": "발견"},
-        ]}));
-        assert_eq!(old[0].timestamp, "bot");
-        assert_eq!(old[0].kind, HudMemoKind::Discovery);
     }
 
     fn run_json(state: &str) -> Value {
@@ -1188,7 +1232,8 @@ mod tests {
 
     #[test]
     fn the_status_snapshot_carries_run_confirmation_and_handoff() {
-        let live = parse_run_snapshot(&json!({
+        let parsed = |body: Value| parse_run_snapshot(&body).unwrap();
+        let live = parsed(json!({
             "run": run_json("needs_confirmation"),
             "pending_confirmation": {
                 "confirmation_id": "cf-1", "command": "click \"삭제\"", "reason": "되돌릴 수 없어요",
@@ -1199,7 +1244,7 @@ mod tests {
         assert_eq!(live.confirmation.unwrap().id, "cf-1");
         assert!(!live.handoff_known);
 
-        let waiting = parse_run_snapshot(&json!({
+        let waiting = parsed(json!({
             "run": run_json("needs_human_input"),
             "pending_confirmation": null,
             "session": {"pending_human_input": {
@@ -1208,11 +1253,11 @@ mod tests {
         }));
         assert_eq!(waiting.handoff.unwrap().request_id, "human-1");
 
-        let paused = parse_run_snapshot(&json!({"run": run_json("paused")}));
+        let paused = parsed(json!({"run": run_json("paused")}));
         assert!(!paused.is_live());
         assert_eq!(paused.controllable_run_id().as_deref(), Some("run-1"));
 
-        let done = parse_run_snapshot(&json!({"run": run_json("done")}));
+        let done = parsed(json!({"run": run_json("done")}));
         assert!(done.controllable_run_id().is_none());
     }
 
@@ -1449,6 +1494,10 @@ mod tests {
         }
     }
 
+    async fn is_websocket(stream: &tokio::net::TcpStream) -> bool {
+        peek_line(stream).await.contains("/v1/starfall/ws")
+    }
+
     async fn answer_http(stream: tokio::net::TcpStream, status: u16, body: Value) {
         let mut stream = stream.into_std().unwrap();
         stream.set_nonblocking(false).unwrap();
@@ -1601,5 +1650,86 @@ mod tests {
         })
         .await;
         assert!(!shown.iter().any(connected));
+    }
+
+    #[test]
+    fn only_a_null_or_absent_run_means_there_is_no_run() {
+        for body in [json!({}), json!({"run": null})] {
+            assert!(parse_run_snapshot(&body).unwrap().run.is_none(), "{body}");
+        }
+        let mut unknown = run_json("running");
+        unknown["mode"] = json!("guide");
+        assert!(parse_run_snapshot(&json!({"run": unknown})).is_err());
+
+        let (url, _) = serve(move |_| (200, json!({"run": unknown.clone()})));
+        let failed = signed_in(&url, None).fetch_snapshot().unwrap_err();
+        assert!(failed.is_unreadable_status(), "{failed}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_event_is_reported_and_the_status_is_read_again() {
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    if is_websocket(&stream).await {
+                        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                        socket
+                            .send(Message::Text(r#"{"event":"from_the_future"}"#.into()))
+                            .await
+                            .unwrap();
+                        while socket.next().await.is_some() {}
+                    } else {
+                        answer_http(stream, 200, json!({"run": null})).await;
+                    }
+                });
+            }
+        });
+        let client = CoreClient::new(CoreLinkConfig::new(url, None, None).unwrap());
+        let (_commands, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(run_ws_loop(client, incoming, move |event| {
+            let _ = seen.send(event);
+        }));
+        next_event(&mut events, |event| {
+            matches!(event, CoreLinkEvent::Unreadable(_))
+        })
+        .await;
+        next_event(&mut events, |event| {
+            matches!(event, CoreLinkEvent::Snapshot(_))
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_socket_is_given_up_on_and_reconnected() {
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                if is_websocket(&stream).await {
+                    held.push(tokio_tungstenite::accept_async(stream).await.unwrap());
+                } else {
+                    answer_http(stream, 200, json!({})).await;
+                }
+            }
+        });
+        let mut client = CoreClient::new(CoreLinkConfig::new(url, None, None).unwrap());
+        client.ping_interval = Duration::from_millis(50);
+        client.receive_deadline = Duration::from_millis(200);
+        let (_commands, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(run_ws_loop(client, incoming, move |event| {
+            let _ = seen.send(event);
+        }));
+        next_event(&mut events, |event| {
+            *event == CoreLinkEvent::Connection(HudConnection::Reconnecting)
+        })
+        .await;
+        next_event(&mut events, connected).await;
     }
 }

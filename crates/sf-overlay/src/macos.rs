@@ -1,7 +1,7 @@
-use crate::{OverlayCommand, OverlayPhase};
+use crate::{OverlayCommand, OverlayPhase, read_commands};
 use sf_protocol::{Point, Rect};
-use std::ffi::{CString, c_char, c_int};
-use std::io::{self, BufRead, ErrorKind, Write};
+use std::ffi::c_int;
+use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -34,27 +34,12 @@ impl From<Rect> for SfOverlayRect {
     }
 }
 
-impl SfOverlayRect {
-    const ZERO: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        w: 0.0,
-        h: 0.0,
-    };
-}
-
 unsafe extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn sf_overlay_run();
     fn sf_overlay_update(
         display: SfOverlayRect,
-        has_window: u8,
-        window: SfOverlayRect,
-        has_target: u8,
-        target: SfOverlayRect,
         phase: u8,
-        label_utf8: *const c_char,
-        elapsed_ms: u64,
         has_cursor: u8,
         cursor_x: f64,
         cursor_y: f64,
@@ -226,47 +211,25 @@ pub(crate) fn run() -> i32 {
 }
 
 fn read_stdin_loop() {
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(raw) = line else {
-            break;
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<OverlayCommand>(trimmed) {
-            Ok(OverlayCommand::Show {
+    for command in read_commands(io::stdin().lock()) {
+        match command {
+            OverlayCommand::Show {
                 display,
-                window,
-                target,
                 cursor,
                 click_ripple,
                 gaze,
                 phase,
-                label,
-                elapsed_ms,
-            }) => dispatch_show(ShowPayload {
+            } => dispatch_show(ShowPayload {
                 display,
-                window,
-                target,
                 cursor,
                 click_ripple,
                 gaze,
                 phase,
-                label: &label,
-                elapsed_ms,
             }),
-            Ok(OverlayCommand::Hide) => unsafe {
+            OverlayCommand::Hide => unsafe {
                 sf_overlay_hide();
             },
-            Ok(OverlayCommand::Quit) => {
-                unsafe {
-                    sf_overlay_quit();
-                }
-                return;
-            }
-            Err(_) => {}
+            OverlayCommand::Quit => break,
         }
     }
     unsafe {
@@ -274,29 +237,15 @@ fn read_stdin_loop() {
     }
 }
 
-struct ShowPayload<'a> {
+struct ShowPayload {
     display: Rect,
-    window: Option<Rect>,
-    target: Option<Rect>,
     cursor: Option<Point>,
     click_ripple: bool,
     gaze: Option<Point>,
     phase: OverlayPhase,
-    label: &'a str,
-    elapsed_ms: u64,
 }
 
-fn dispatch_show(payload: ShowPayload<'_>) {
-    let clean = payload.label.replace('\0', " ");
-    let c_label = CString::new(clean).unwrap_or_default();
-    let (has_window, win_rect) = match payload.window {
-        Some(rect) => (1, SfOverlayRect::from(rect)),
-        None => (0, SfOverlayRect::ZERO),
-    };
-    let (has_target, tgt_rect) = match payload.target {
-        Some(rect) => (1, SfOverlayRect::from(rect)),
-        None => (0, SfOverlayRect::ZERO),
-    };
+fn dispatch_show(payload: ShowPayload) {
     let (has_cursor, cursor_x, cursor_y) = match payload.cursor {
         Some(point) => (1, f64::from(point.x), f64::from(point.y)),
         None => (0, 0.0, 0.0),
@@ -313,13 +262,7 @@ fn dispatch_show(payload: ShowPayload<'_>) {
     unsafe {
         sf_overlay_update(
             SfOverlayRect::from(payload.display),
-            has_window,
-            win_rect,
-            has_target,
-            tgt_rect,
             payload.phase.code(),
-            c_label.as_ptr(),
-            payload.elapsed_ms,
             has_cursor,
             cursor_x,
             cursor_y,

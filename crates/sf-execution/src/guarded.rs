@@ -1,103 +1,58 @@
 use crate::{
-    frame::mask_rects,
     latch::{LatchAdmit, LatchStore},
     lease::{DesktopLease, is_main_computer},
-    policy::{AllowAllSurfacePolicy, SurfacePolicy, SurfaceVerdict},
+    policy::{AllowAllSurfacePolicy, PolicyBackend, SurfacePolicy},
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use sf_os::{CapabilityProbe, ExecOutcome, OsBackend, RawFrame, WindowInfo, WindowProbe};
 use sf_protocol::{
-    ActionCommand, DisplayInfo, InputMode, PermissionState, Point, Rect, UiTreeSnapshot, new_id,
+    ActionCommand, DispatchOutcome, DisplayInfo, InputMode, MouseButton, PermissionState, Point,
+    UiTreeSnapshot,
 };
-use sf_safety::{KillReason, KillSwitch};
+use sf_safety::{HeldState, KillSwitch};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 const REMOTE_BRIDGE_UNAVAILABLE: &str = "remote_computer_bridge_unavailable";
-const POINTER_TAKEOVER_SQ_PX: f64 = 36.0;
 
-pub fn pointer_taken_over(left_at: Option<(f64, f64)>, now: (f64, f64), escape: bool) -> bool {
-    if escape {
-        return true;
-    }
-    let Some((lx, ly)) = left_at else {
-        return false;
-    };
-    let dx = now.0 - lx;
-    let dy = now.1 - ly;
-    dx * dx + dy * dy > POINTER_TAKEOVER_SQ_PX
-}
-
-pub struct TakeoverMonitor {
-    killswitch: Arc<KillSwitch>,
-    latch: Option<(Arc<dyn LatchStore>, String)>,
-    left_at: Mutex<Option<(f64, f64)>>,
-}
-
-impl TakeoverMonitor {
-    pub fn new(killswitch: Arc<KillSwitch>) -> Self {
-        Self {
-            killswitch,
-            latch: None,
-            left_at: Mutex::new(None),
-        }
-    }
-
-    pub fn with_latch(mut self, store: Arc<dyn LatchStore>, actor_id: impl Into<String>) -> Self {
-        self.latch = Some((store, actor_id.into()));
-        self
-    }
-
-    pub fn note_cursor(&self, pos: (f64, f64)) {
-        *self.left_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
-    }
-
-    pub fn clear_cursor(&self) {
-        *self.left_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    pub fn poll_takeover(
-        &self,
-        mode: InputMode,
-        cursor: (f64, f64),
-        escape: bool,
-        now_ms: i64,
-    ) -> bool {
-        let left_at = *self.left_at.lock().unwrap_or_else(|e| e.into_inner());
-        if !pointer_taken_over(left_at, cursor, escape) {
-            return false;
-        }
-        let tripped = if escape {
-            self.killswitch.record_escape(now_ms);
-            if mode == InputMode::Drive {
-                self.killswitch.trip(KillReason::HumanInput);
-                true
-            } else {
-                self.killswitch.is_tripped()
+fn retrack(held: &mut HeldState, releases: Vec<ActionCommand>, button: Option<MouseButton>) {
+    for release in releases.into_iter().rev() {
+        match (release, button) {
+            (ActionCommand::Release { key }, _) => held.track(&ActionCommand::Hold { key }),
+            (ActionCommand::ReleaseMouse, Some(button)) => {
+                held.track(&ActionCommand::HoldMouse { button });
             }
-        } else {
-            self.killswitch.record_human_input(mode)
-        };
-        if tripped
-            && let Some((store, actor_id)) = &self.latch
-        {
-            let latch_id = new_id();
-            let _ = store.pause(actor_id, &latch_id, now_ms);
+            _ => {}
         }
-        tripped
+    }
+}
+
+fn holds_input(held: &mut HeldState, cmd: &ActionCommand) -> bool {
+    match cmd {
+        ActionCommand::ReleaseMouse => held.held_mouse().is_some(),
+        ActionCommand::Release { key } => {
+            let button = held.held_mouse();
+            let releases = held.drain_release_commands();
+            let found = releases.iter().any(
+                |own| matches!(own, ActionCommand::Release { key: k } if k.eq_ignore_ascii_case(key)),
+            );
+            retrack(held, releases, button);
+            found
+        }
+        _ => false,
     }
 }
 
 pub struct ScopedOsBackend {
     session_id: String,
     computer_id: String,
-    inner: Arc<dyn OsBackend>,
+    guard: PolicyBackend,
     lease: DesktopLease,
-    surface_policy: Arc<dyn SurfacePolicy>,
     killswitch: Option<Arc<KillSwitch>>,
     latch: Option<(Arc<dyn LatchStore>, String)>,
+    held: Mutex<HeldState>,
 }
 
 impl ScopedOsBackend {
@@ -110,16 +65,16 @@ impl ScopedOsBackend {
         Self {
             session_id: session_id.into(),
             computer_id: computer_id.into(),
-            inner,
+            guard: PolicyBackend::new(inner, Arc::new(AllowAllSurfacePolicy)),
             lease,
-            surface_policy: Arc::new(AllowAllSurfacePolicy),
             killswitch: None,
             latch: None,
+            held: Mutex::default(),
         }
     }
 
     pub fn with_surface_policy(mut self, policy: Arc<dyn SurfacePolicy>) -> Self {
-        self.surface_policy = policy;
+        self.guard.policy = policy;
         self
     }
 
@@ -133,8 +88,8 @@ impl ScopedOsBackend {
         self
     }
 
-    fn holds_lease(&self) -> bool {
-        self.lease.holds(&self.computer_id, &self.session_id)
+    fn held(&self) -> MutexGuard<'_, HeldState> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn ensure_local(&self) -> Result<()> {
@@ -145,127 +100,7 @@ impl ScopedOsBackend {
         }
     }
 
-    fn check_app_allowed(&self, app: &str) -> Result<()> {
-        match self.surface_policy.check_app(app) {
-            SurfaceVerdict::Allow => Ok(()),
-            SurfaceVerdict::Deny { code, reason } => bail!("surface_denied:{code}: {reason}"),
-        }
-    }
-
-    fn check_url_allowed(&self, url: &str) -> Result<()> {
-        match self.surface_policy.check_url(url) {
-            SurfaceVerdict::Allow => Ok(()),
-            SurfaceVerdict::Deny { code, reason } => bail!("surface_denied:{code}: {reason}"),
-        }
-    }
-
-    fn point_on_denied_window(&self, pt: Point) -> Option<String> {
-        let windows = self.inner.windows(None).ok()?;
-        for win in windows {
-            if win.bounds.contains(pt) {
-                return match self.surface_policy.check_window(&win) {
-                    SurfaceVerdict::Allow => None,
-                    SurfaceVerdict::Deny { code, reason } => {
-                        Some(format!("surface_denied:{code}: {reason}"))
-                    }
-                };
-            }
-        }
-        None
-    }
-
-    fn action_points(cmd: &ActionCommand, tree: Option<&UiTreeSnapshot>) -> Vec<Point> {
-        if let Some(ref_id) = cmd.target_ref()
-            && let Some(node) = tree.and_then(|t| t.nodes.iter().find(|n| n.ref_id == ref_id))
-        {
-            return vec![node.bounds.center()];
-        }
-        match *cmd {
-            ActionCommand::Click { x, y, .. }
-            | ActionCommand::DoubleClick { x, y }
-            | ActionCommand::Move { x, y }
-            | ActionCommand::Scroll { x, y, .. } => vec![Point { x, y }],
-            ActionCommand::Drag { x1, y1, x2, y2 } => {
-                vec![Point { x: x1, y: y1 }, Point { x: x2, y: y2 }]
-            }
-            ActionCommand::Inspect { rect } => vec![rect.center()],
-            _ => Vec::new(),
-        }
-    }
-}
-
-impl OsBackend for ScopedOsBackend {
-    fn os_name(&self) -> &'static str {
-        self.inner.os_name()
-    }
-
-    fn check_permissions(&self, prompt: bool) -> PermissionState {
-        self.inner.check_permissions(prompt)
-    }
-
-    fn displays(&self) -> Result<Vec<DisplayInfo>> {
-        self.inner.displays()
-    }
-
-    fn windows(&self, target_app: Option<&str>) -> Result<Vec<WindowInfo>> {
-        self.ensure_local()?;
-        if let Some(app) = target_app {
-            self.check_app_allowed(app)?;
-        }
-        let all = self.inner.windows(target_app)?;
-        Ok(all
-            .into_iter()
-            .filter(|w| self.surface_policy.check_window(w).is_allowed())
-            .collect())
-    }
-
-    fn capture_tree(
-        &self,
-        target_app: Option<&str>,
-        max_nodes: usize,
-    ) -> Result<UiTreeSnapshot> {
-        self.ensure_local()?;
-        if let Some(app) = target_app {
-            self.check_app_allowed(app)?;
-        }
-        let tree = self.inner.capture_tree(target_app, max_nodes)?;
-        self.check_app_allowed(&tree.app_name)?;
-        Ok(tree)
-    }
-
-    fn capture_screen(
-        &self,
-        display_id: Option<u32>,
-        exclude_bundle_ids: &[String],
-    ) -> Result<RawFrame> {
-        self.ensure_local()?;
-        let mut merged = self.surface_policy.excluded_bundle_ids();
-        for id in exclude_bundle_ids {
-            if !merged.iter().any(|e| e.eq_ignore_ascii_case(id)) {
-                merged.push(id.clone());
-            }
-        }
-        let mut frame = self.inner.capture_screen(display_id, &merged)?;
-        if let Ok(windows) = self.inner.windows(None) {
-            let denied: Vec<Rect> = windows
-                .iter()
-                .filter(|w| !self.surface_policy.check_window(w).is_allowed())
-                .map(|w| w.bounds)
-                .collect();
-            if !denied.is_empty() {
-                mask_rects(&mut frame, &denied)?;
-            }
-        }
-        Ok(frame)
-    }
-
-    fn execute(
-        &self,
-        cmd: &ActionCommand,
-        mode: InputMode,
-        tree: Option<&UiTreeSnapshot>,
-        target_app: Option<&str>,
-    ) -> Result<ExecOutcome> {
+    fn admit(&self, mode: InputMode) -> Result<()> {
         if let Some(ks) = &self.killswitch
             && ks.is_tripped()
         {
@@ -280,55 +115,124 @@ impl OsBackend for ScopedOsBackend {
                 LatchAdmit::Allow | LatchAdmit::Cleared => {}
             }
         }
-        if mode == InputMode::Drive && !self.holds_lease() {
+        if mode == InputMode::Drive && !self.lease.holds(&self.computer_id, &self.session_id) {
             bail!("desktop_drive_lease_not_held");
         }
+        self.ensure_local()
+    }
+}
+
+impl OsBackend for ScopedOsBackend {
+    fn os_name(&self) -> &'static str {
+        self.guard.os_name()
+    }
+
+    fn check_permissions(&self, prompt: bool) -> PermissionState {
+        self.guard.check_permissions(prompt)
+    }
+
+    fn displays(&self) -> Result<Vec<DisplayInfo>> {
+        self.guard.displays()
+    }
+
+    fn windows(&self, target_app: Option<&str>) -> Result<Vec<WindowInfo>> {
         self.ensure_local()?;
-        if let Some(app) = target_app {
-            self.check_app_allowed(app)?;
-        }
-        if let Some(t) = tree {
-            self.check_app_allowed(&t.app_name)?;
-        }
-        match cmd {
-            ActionCommand::OpenApp { app } | ActionCommand::FocusApp { app } => {
-                self.check_app_allowed(app)?;
+        self.guard.windows(target_app)
+    }
+
+    fn capture_tree(&self, target_app: Option<&str>, max_nodes: usize) -> Result<UiTreeSnapshot> {
+        self.ensure_local()?;
+        self.guard.capture_tree(target_app, max_nodes)
+    }
+
+    fn capture_screen(
+        &self,
+        display_id: Option<u32>,
+        exclude_bundle_ids: &[String],
+    ) -> Result<RawFrame> {
+        self.ensure_local()?;
+        self.guard.capture_screen(display_id, exclude_bundle_ids)
+    }
+
+    fn execute(
+        &self,
+        cmd: &ActionCommand,
+        mode: InputMode,
+        tree: Option<&UiTreeSnapshot>,
+        target_app: Option<&str>,
+    ) -> Result<ExecOutcome> {
+        let changes_held = mode != InputMode::DryRun
+            && matches!(
+                cmd,
+                ActionCommand::Hold { .. }
+                    | ActionCommand::HoldMouse { .. }
+                    | ActionCommand::Release { .. }
+                    | ActionCommand::ReleaseMouse
+            );
+        let mut held = changes_held.then(|| self.held());
+        if let Some(held) = held.as_mut()
+            && holds_input(held, cmd)
+        {
+            let out = self.guard.inner.execute(cmd, mode, tree, target_app)?;
+            if out.ok {
+                held.track(cmd);
             }
-            ActionCommand::OpenUrl { url } => {
-                self.check_url_allowed(url)?;
-            }
-            _ => {}
+            return Ok(out);
         }
-        if mode != InputMode::DryRun {
-            for pt in Self::action_points(cmd, tree) {
-                if let Some(err) = self.point_on_denied_window(pt) {
-                    bail!("{err}");
-                }
-            }
+        self.admit(mode)?;
+        let out = self.guard.execute(cmd, mode, tree, target_app)?;
+        if let Some(held) = held.as_mut()
+            && !matches!(out.outcome, DispatchOutcome::NotDispatched { .. })
+        {
+            held.track(cmd);
         }
-        self.inner.execute(cmd, mode, tree, target_app)
+        Ok(out)
     }
 
     fn release_all(&self) -> Result<()> {
-        if is_main_computer(&self.computer_id) && self.holds_lease() {
-            self.inner.release_all()
-        } else {
-            Ok(())
+        let mut held = self.held();
+        let button = held.held_mouse();
+        let mut failed = Vec::new();
+        let mut result = Ok(());
+        for release in held.drain_release_commands() {
+            let sent = self
+                .guard
+                .inner
+                .execute(&release, InputMode::Background, None, None)
+                .and_then(|out| {
+                    ensure!(out.ok, "release_refused: {}", out.error.unwrap_or_default());
+                    Ok(())
+                });
+            if sent.is_err() {
+                failed.push(release);
+                result = result.and(sent);
+            }
         }
+        retrack(&mut held, failed, button);
+        result
+    }
+
+    fn window_positions_are_known(&self) -> bool {
+        self.guard.window_positions_are_known()
+    }
+
+    fn keyboard_focus(&self) -> Result<WindowInfo> {
+        self.ensure_local()?;
+        self.guard.keyboard_focus()
+    }
+
+    fn cursor_point(&self) -> Result<Point> {
+        self.ensure_local()?;
+        self.guard.cursor_point()
     }
 
     fn capability_probes(&self) -> Vec<CapabilityProbe> {
-        self.inner.capability_probes()
+        self.guard.capability_probes()
     }
 
     fn fast_window_probe(&self, target_app: Option<&str>) -> Option<WindowProbe> {
         self.ensure_local().ok()?;
-        if let Some(app) = target_app
-            && !self.surface_policy.check_app(app).is_allowed()
-        {
-            return None;
-        }
-        self.inner.fast_window_probe(target_app)
+        self.guard.fast_window_probe(target_app)
     }
 
     fn inspect_point(
@@ -337,24 +241,16 @@ impl OsBackend for ScopedOsBackend {
         target_app: Option<&str>,
     ) -> Option<BTreeMap<String, String>> {
         self.ensure_local().ok()?;
-        if let Some(app) = target_app
-            && !self.surface_policy.check_app(app).is_allowed()
-        {
-            return None;
-        }
-        if self.point_on_denied_window(point).is_some() {
-            return None;
-        }
-        self.inner.inspect_point(point, target_app)
+        self.guard.inspect_point(point, target_app)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{latch::MemoryLatchStore, lease::LeaseKind};
+    use crate::{latch::MemoryLatchStore, lease::LeaseKind, policy::SurfaceVerdict};
     use sf_os::MockOsBackend;
-    use sf_protocol::MouseButton;
+    use sf_protocol::{Rect, UiNode};
 
     struct OwnPolicy;
     impl SurfacePolicy for OwnPolicy {
@@ -368,8 +264,16 @@ mod tests {
             }
         }
 
+        fn check_window(&self, window: &WindowInfo) -> SurfaceVerdict {
+            if window.is_own {
+                SurfaceVerdict::deny("own_window", "cannot operate on host window")
+            } else {
+                self.check_app(&window.owner_name)
+            }
+        }
+
         fn check_url(&self, url: &str) -> SurfaceVerdict {
-            if url.contains("127.0.0.1:4207") || url.contains("constellation.207studio.dev") {
+            if url.contains("127.0.0.1:4207") {
                 SurfaceVerdict::deny("own_page", "cannot open host page")
             } else {
                 SurfaceVerdict::Allow
@@ -377,39 +281,36 @@ mod tests {
         }
     }
 
-    struct RenamedMock {
-        app_name: String,
-        inner: MockOsBackend,
+    #[derive(Default)]
+    struct Desktop {
+        mock: MockOsBackend,
+        front: Vec<WindowInfo>,
+        enumeration_fails: bool,
     }
 
-    impl OsBackend for RenamedMock {
+    impl OsBackend for Desktop {
         fn os_name(&self) -> &'static str {
-            self.inner.os_name()
+            self.mock.os_name()
         }
         fn check_permissions(&self, prompt: bool) -> PermissionState {
-            self.inner.check_permissions(prompt)
+            self.mock.check_permissions(prompt)
         }
         fn displays(&self) -> Result<Vec<DisplayInfo>> {
-            self.inner.displays()
+            self.mock.displays()
         }
         fn windows(&self, target_app: Option<&str>) -> Result<Vec<WindowInfo>> {
-            let mut list = self.inner.windows(target_app)?;
-            for w in &mut list {
-                w.owner_name = self.app_name.clone();
+            if self.enumeration_fails {
+                bail!("window enumeration failed");
             }
-            Ok(list)
+            let mut windows = self.front.clone();
+            windows.extend(self.mock.windows(target_app)?);
+            Ok(windows)
         }
-        fn capture_tree(&self, target_app: Option<&str>, max_nodes: usize) -> Result<UiTreeSnapshot> {
-            let mut t = self.inner.capture_tree(target_app, max_nodes)?;
-            t.app_name = self.app_name.clone();
-            Ok(t)
+        fn capture_tree(&self, target_app: Option<&str>, max: usize) -> Result<UiTreeSnapshot> {
+            self.mock.capture_tree(target_app, max)
         }
-        fn capture_screen(
-            &self,
-            display_id: Option<u32>,
-            exclude_bundle_ids: &[String],
-        ) -> Result<RawFrame> {
-            self.inner.capture_screen(display_id, exclude_bundle_ids)
+        fn capture_screen(&self, display_id: Option<u32>, ids: &[String]) -> Result<RawFrame> {
+            self.mock.capture_screen(display_id, ids)
         }
         fn execute(
             &self,
@@ -418,119 +319,306 @@ mod tests {
             tree: Option<&UiTreeSnapshot>,
             target_app: Option<&str>,
         ) -> Result<ExecOutcome> {
-            self.inner.execute(cmd, mode, tree, target_app)
+            self.mock.execute(cmd, mode, tree, target_app)
         }
         fn release_all(&self) -> Result<()> {
-            self.inner.release_all()
+            self.mock.release_all()
+        }
+        fn window_positions_are_known(&self) -> bool {
+            self.mock.window_positions_are_known()
+        }
+        fn keyboard_focus(&self) -> Result<WindowInfo> {
+            self.mock.keyboard_focus()
+        }
+        fn cursor_point(&self) -> Result<Point> {
+            self.mock.cursor_point()
+        }
+        fn inspect_point(
+            &self,
+            point: Point,
+            target_app: Option<&str>,
+        ) -> Option<BTreeMap<String, String>> {
+            self.mock.inspect_point(point, target_app)
         }
     }
 
-    fn sample_mock(app_name: &str) -> Arc<dyn OsBackend> {
-        Arc::new(RenamedMock {
-            app_name: app_name.into(),
-            inner: MockOsBackend::new(),
-        })
+    fn window(owner: &str, pid: u32, bounds: Rect, is_own: bool) -> WindowInfo {
+        WindowInfo {
+            pid,
+            owner_name: owner.into(),
+            title: owner.into(),
+            bounds,
+            layer: 0,
+            is_target: false,
+            is_own,
+        }
+    }
+
+    const SCREEN: Rect = Rect::new(0, 0, 1280, 800);
+    const CORNER: Rect = Rect::new(1200, 700, 80, 100);
+
+    fn policed(desktop: Arc<Desktop>) -> PolicyBackend {
+        PolicyBackend::new(desktop, Arc::new(OwnPolicy))
+    }
+
+    fn click(x: i32, y: i32) -> ActionCommand {
+        ActionCommand::Click {
+            x,
+            y,
+            button: MouseButton::Left,
+            count: 1,
+        }
+    }
+
+    fn click_ref(node: &UiNode) -> ActionCommand {
+        ActionCommand::ClickRef {
+            target_ref: node.ref_id.clone(),
+            button: MouseButton::Left,
+            count: 1,
+        }
+    }
+
+    fn started(session: &str) -> DesktopLease {
+        let lease = DesktopLease::new();
+        lease
+            .try_acquire_start("main", session, LeaseKind::UserDelegate)
+            .unwrap()
+            .commit("r1".into());
+        lease
     }
 
     #[test]
     fn scoped_backend_blocks_own_app_own_url_and_takeover_latch() {
-        let lease = DesktopLease::new();
-        let mut start = lease
-            .try_acquire_start("main", "s1", LeaseKind::UserDelegate)
-            .unwrap();
-        start.commit("r1".into());
+        let desktop = Arc::new(Desktop::default());
         let ks = Arc::new(KillSwitch::new());
         let latch = Arc::new(MemoryLatchStore::new());
-
-        let own = ScopedOsBackend::new("s1", "main", sample_mock("Constellation"), lease.clone())
-            .with_surface_policy(Arc::new(OwnPolicy));
-        assert!(own.capture_tree(None, 100).is_err());
-        assert!(own.capture_tree(Some("dev.207studio.harness"), 100).is_err());
-        assert!(
-            own.execute(
-                &ActionCommand::Click {
-                    x: 40,
-                    y: 30,
-                    button: MouseButton::Left,
-                    count: 1,
-                },
-                InputMode::Drive,
-                None,
-                Some("Constellation"),
-            )
-            .is_err()
-        );
-        assert!(
-            own.execute(
-                &ActionCommand::OpenUrl {
-                    url: "http://127.0.0.1:4207/v1/cards".into(),
-                },
-                InputMode::Drive,
-                None,
-                None,
-            )
-            .is_err()
-        );
-
-        let calc = ScopedOsBackend::new("s1", "main", sample_mock("Calculator"), lease)
+        let scoped = ScopedOsBackend::new("s1", "main", desktop.clone(), started("s1"))
             .with_surface_policy(Arc::new(OwnPolicy))
             .with_killswitch(ks.clone())
             .with_latch(latch.clone(), "bot-1");
-        assert!(calc.capture_tree(None, 100).is_ok());
 
-        let monitor = TakeoverMonitor::new(ks.clone()).with_latch(latch.clone(), "bot-1");
-        monitor.note_cursor((100.0, 100.0));
-        assert!(!monitor.poll_takeover(InputMode::Drive, (103.0, 103.0), false, 10));
-        assert!(monitor.poll_takeover(InputMode::Drive, (110.0, 100.0), false, 20));
-        assert!(ks.is_tripped());
-        assert!(matches!(
-            latch.admit("bot-1", Some(i64::MAX)).unwrap(),
-            LatchAdmit::Paused { .. }
-        ));
         assert!(
-            calc.execute(
-                &ActionCommand::Click {
-                    x: 40,
-                    y: 30,
-                    button: MouseButton::Left,
-                    count: 1,
-                },
-                InputMode::Drive,
-                None,
-                None,
-            )
-            .is_err()
+            scoped
+                .capture_tree(Some("dev.207studio.harness"), 100)
+                .is_err()
         );
+        assert!(
+            scoped
+                .execute(
+                    &click(200, 300),
+                    InputMode::Drive,
+                    None,
+                    Some("Constellation")
+                )
+                .is_err()
+        );
+        let own_page = ActionCommand::OpenUrl {
+            url: "http://127.0.0.1:4207/v1/cards".into(),
+        };
+        assert!(
+            scoped
+                .execute(&own_page, InputMode::Drive, None, None)
+                .is_err()
+        );
+        let run = || scoped.execute(&click(200, 300), InputMode::Drive, None, None);
+        assert!(run().unwrap().ok);
+        ks.trip(sf_safety::KillReason::Manual);
+        assert!(run().is_err());
         ks.reset();
-        assert!(
-            calc.execute(
-                &ActionCommand::Click {
-                    x: 40,
-                    y: 30,
-                    button: MouseButton::Left,
-                    count: 1,
-                },
-                InputMode::Drive,
-                None,
-                None,
-            )
-            .is_err(),
-            "persistent pause latch still blocks after killswitch reset until hand-back"
-        );
+        latch.pause("bot-1", "abc", 10).unwrap();
+        assert!(run().is_err());
         latch.clear("bot-1").unwrap();
+        assert!(run().unwrap().ok);
+        assert_eq!(desktop.mock.executed_actions().len(), 2);
+    }
+
+    #[test]
+    fn enumeration_failure_refuses_actions_and_capture() {
+        let desktop = Arc::new(Desktop {
+            enumeration_fails: true,
+            ..Desktop::default()
+        });
+        let guard = policed(desktop.clone());
         assert!(
-            calc.execute(
-                &ActionCommand::Click {
-                    x: 40,
-                    y: 30,
-                    button: MouseButton::Left,
-                    count: 1,
-                },
+            guard
+                .execute(&click(200, 300), InputMode::Drive, None, None)
+                .is_err()
+        );
+        assert!(guard.capture_screen(None, &[]).is_err());
+        assert!(guard.windows(None).is_err());
+        assert!(
+            guard
+                .inspect_point(Point { x: 200, y: 300 }, None)
+                .is_none()
+        );
+        assert!(desktop.mock.executed_actions().is_empty());
+    }
+
+    #[test]
+    fn overlay_does_not_hide_a_denied_window_below_it() {
+        let desktop = Arc::new(Desktop {
+            front: vec![
+                window("starfall-overlay", 1, SCREEN, false),
+                window("Constellation", 2, SCREEN, false),
+            ],
+            ..Desktop::default()
+        });
+        let err = policed(desktop.clone())
+            .execute(&click(200, 300), InputMode::Drive, None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("surface_denied:own_app"));
+        assert!(desktop.mock.executed_actions().is_empty());
+
+        let own = Arc::new(Desktop {
+            front: vec![window("starfall-overlay", 1, SCREEN, true)],
+            ..Desktop::default()
+        });
+        assert!(
+            policed(own)
+                .execute(&click(200, 300), InputMode::Drive, None, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn semantic_background_reference_does_not_need_the_front_window() {
+        let desktop = Arc::new(Desktop {
+            front: vec![window("Constellation", 2, SCREEN, false)],
+            ..Desktop::default()
+        });
+        let guard = policed(desktop.clone());
+        let tree = desktop.mock.capture_tree(None, 0).unwrap();
+        let cmd = click_ref(&tree.nodes[1]);
+        assert!(
+            guard
+                .execute(&cmd, InputMode::Drive, Some(&tree), None)
+                .is_err()
+        );
+        assert!(
+            guard
+                .execute(&cmd, InputMode::Background, Some(&tree), None)
+                .unwrap()
+                .ok
+        );
+        assert!(
+            guard
+                .execute(&cmd, InputMode::Background, None, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn keyboard_and_cursor_actions_check_the_live_destination() {
+        let desktop = Arc::new(Desktop::default());
+        let guard = policed(desktop.clone());
+        desktop
+            .mock
+            .set_keyboard_focus(Some(window("Constellation", 2, SCREEN, false)));
+        let key = || "shift".to_owned();
+        for cmd in [
+            ActionCommand::Type { text: "x".into() },
+            ActionCommand::Paste { text: "x".into() },
+            ActionCommand::Press { keys: vec![key()] },
+            ActionCommand::Hold { key: key() },
+        ] {
+            for mode in [InputMode::Drive, InputMode::Background] {
+                assert!(guard.execute(&cmd, mode, None, None).is_err(), "{cmd:?}");
+            }
+        }
+        assert!(desktop.mock.executed_actions().is_empty());
+
+        let covered = Arc::new(Desktop {
+            front: vec![window("Constellation", 2, SCREEN, false)],
+            ..Desktop::default()
+        });
+        let hold = ActionCommand::HoldMouse {
+            button: MouseButton::Left,
+        };
+        assert!(
+            policed(covered.clone())
+                .execute(&hold, InputMode::Drive, None, None)
+                .is_err()
+        );
+        assert!(covered.mock.executed_actions().is_empty());
+    }
+
+    #[test]
+    fn unknown_window_positions_black_out_and_refuse_coordinates() {
+        let secure_only = Arc::new(Desktop::default());
+        secure_only.mock.set_window_positions_known(false);
+        let tree = secure_only.mock.capture_tree(None, 0).unwrap();
+        let frame = policed(secure_only)
+            .capture(None, &[], Some(&tree))
+            .unwrap();
+        assert!(frame.bgra.iter().all(|b| *b == 0));
+
+        let denied = Arc::new(Desktop {
+            front: vec![window("Constellation", 2, CORNER, false)],
+            ..Desktop::default()
+        });
+        denied.mock.set_window_positions_known(false);
+        let guard = policed(denied.clone());
+        let frame = guard.capture_screen(None, &[]).unwrap();
+        assert!(frame.bgra.iter().all(|b| *b == 0));
+        assert!(
+            guard
+                .execute(&click(200, 300), InputMode::Drive, None, None)
+                .is_err()
+        );
+        assert!(denied.mock.executed_actions().is_empty());
+        assert!(
+            guard
+                .execute(
+                    &click_ref(&tree.nodes[1]),
+                    InputMode::Background,
+                    Some(&tree),
+                    None
+                )
+                .unwrap()
+                .ok
+        );
+    }
+
+    #[test]
+    fn a_session_can_always_release_only_its_own_held_inputs() {
+        let desktop = Arc::new(Desktop::default());
+        let ks = Arc::new(KillSwitch::new());
+        let latch = Arc::new(MemoryLatchStore::new());
+        let scoped = |session: &str| {
+            ScopedOsBackend::new(session, "main", desktop.clone(), DesktopLease::new())
+                .with_killswitch(ks.clone())
+                .with_latch(latch.clone(), "bot-1")
+        };
+        let (mine, other) = (scoped("s1"), scoped("s2"));
+        let hold = |backend: &ScopedOsBackend, key: &str| {
+            let cmd = ActionCommand::Hold { key: key.into() };
+            assert!(
+                backend
+                    .execute(&cmd, InputMode::Background, None, None)
+                    .unwrap()
+                    .ok
+            );
+        };
+        let release = |key: &str| {
+            mine.execute(
+                &ActionCommand::Release { key: key.into() },
                 InputMode::Drive,
                 None,
                 None,
             )
-            .is_ok()
-        );
+        };
+        hold(&other, "alt");
+        hold(&mine, "shift");
+        hold(&mine, "ctrl");
+        hold(&mine, "meta");
+        ks.trip(sf_safety::KillReason::Manual);
+        latch.pause("bot-1", "abc", 10).unwrap();
+
+        assert!(release("shift").unwrap().ok);
+        assert!(release("alt").is_err());
+        assert!(release("shift").is_err());
+        assert_eq!(desktop.mock.held_inputs().0, ["alt", "ctrl", "meta"]);
+        mine.release_all().unwrap();
+        assert_eq!(desktop.mock.held_inputs().0, ["alt"]);
     }
 }

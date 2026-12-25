@@ -15,6 +15,7 @@ use core_graphics::{
     geometry::{CGPoint, CGRect, CGSize},
     window,
 };
+use sf_protocol::{Key, Platform};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::{c_char, c_void},
@@ -40,12 +41,8 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(element: Ref, action: Ref) -> i32;
     fn AXUIElementSetAttributeValue(element: Ref, attribute: Ref, value: Ref) -> i32;
     fn AXUIElementIsAttributeSettable(element: Ref, attribute: Ref, settable: *mut bool) -> i32;
-    fn AXUIElementCopyElementAtPosition(
-        application: Ref,
-        x: f32,
-        y: f32,
-        element: *mut Ref,
-    ) -> i32;
+    fn AXUIElementCopyElementAtPosition(application: Ref, x: f32, y: f32, element: *mut Ref)
+    -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: Ref, kind: u32, dest: *mut c_void) -> bool;
 }
@@ -190,7 +187,11 @@ struct Pasteboard(Id);
 impl Pasteboard {
     fn general() -> Result<Self> {
         let board = unsafe {
-            msg!(Id, objc_getClass(c"NSPasteboard".as_ptr()), c"generalPasteboard")
+            msg!(
+                Id,
+                objc_getClass(c"NSPasteboard".as_ptr()),
+                c"generalPasteboard"
+            )
         };
         ensure!(!board.is_null(), "clipboard is unavailable");
         Ok(Self(board))
@@ -264,9 +265,8 @@ impl Clipboard for Pasteboard {
             owned_items.push(item);
         }
         let array = CFArray::from_CFTypes(&owned_items);
-        let written = unsafe {
-            msg!(bool, self.0, c"writeObjects:", array.as_CFTypeRef().cast_mut() => Id)
-        };
+        let written =
+            unsafe { msg!(bool, self.0, c"writeObjects:", array.as_CFTypeRef().cast_mut() => Id) };
         ensure!(written, "clipboard write failed");
         Ok(())
     }
@@ -455,9 +455,7 @@ fn mark_manual_ax_seen(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let mut seen = enhanced_ax_pids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut seen = enhanced_ax_pids().lock().unwrap_or_else(|e| e.into_inner());
     if seen.contains(&pid) {
         return false;
     }
@@ -469,9 +467,6 @@ fn mark_manual_ax_seen(pid: u32) -> bool {
 
 fn launch_behind_macos(raw: &str) -> ExecOutcome {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return ExecOutcome::refused("application name is empty");
-    }
     let canonical = canonical_app_name(trimmed);
     if let Ok(Some((pid, _, _))) = find_running_app(trimmed) {
         let mut out = ExecOutcome::success("open_app", None);
@@ -685,9 +680,11 @@ fn activate_pid(pid: u32) -> bool {
             .args(["-a", &stem])
             .status();
     }
-    let focused = poll_until(Duration::from_millis(400), Duration::from_millis(20), || {
-        focused_pid() == Some(pid)
-    });
+    let focused = poll_until(
+        Duration::from_millis(400),
+        Duration::from_millis(20),
+        || focused_pid() == Some(pid),
+    );
     if focused && let Some(app) = &ax_app {
         unminimize_and_raise(app);
     }
@@ -711,19 +708,23 @@ fn launch_app_cmd(args: &[&str]) -> std::result::Result<(), String> {
     }
 }
 
+fn names_an_app(raw: &str) -> bool {
+    let name = raw.trim();
+    !name.is_empty() && !name.starts_with('-') && !name.contains('/')
+}
+
 fn open_app_macos(raw: &str) -> ExecOutcome {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return ExecOutcome::refused("application name is empty");
-    }
     let canonical = canonical_app_name(trimmed);
 
     if let Ok(Some((pid, _, onscreen))) = find_running_app(trimmed) {
         let _ = activate_pid(pid);
         let ready = onscreen
-            || poll_until(Duration::from_millis(300), Duration::from_millis(20), || {
-                has_visible_layer0_window(pid)
-            });
+            || poll_until(
+                Duration::from_millis(300),
+                Duration::from_millis(20),
+                || has_visible_layer0_window(pid),
+            );
         if ready {
             let mut out = ExecOutcome::success("open_app", None);
             out.observed.insert("app".into(), canonical.to_owned());
@@ -833,9 +834,11 @@ fn focus_app_macos(raw: &str) -> Result<ExecOutcome> {
     };
     let focused = activate_pid(pid);
     let visible = onscreen
-        || poll_until(Duration::from_millis(400), Duration::from_millis(20), || {
-            has_visible_layer0_window(pid)
-        });
+        || poll_until(
+            Duration::from_millis(400),
+            Duration::from_millis(20),
+            || has_visible_layer0_window(pid),
+        );
     if !visible && !focused {
         return Ok(ExecOutcome::refused(format!(
             "application {trimmed:?} has no visible window; use open_app to launch it"
@@ -848,15 +851,18 @@ fn focus_app_macos(raw: &str) -> Result<ExecOutcome> {
 }
 
 fn open_url_macos(raw: &str) -> ExecOutcome {
-    let trimmed = raw.trim();
-    match launch_app_cmd(&[trimmed]) {
+    let Some(url) = OpenableUrl::parse(raw) else {
+        return ExecOutcome::refused("only http, https and mailto addresses can be opened");
+    };
+    let url = url.as_str();
+    match launch_app_cmd(&["--", url]) {
         Ok(()) => {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let mut out = ExecOutcome::success("open_url", None);
-            out.observed.insert("url".into(), trimmed.to_owned());
+            out.observed.insert("url".into(), url.to_owned());
             out
         }
-        Err(e) => ExecOutcome::refused(format!("could not open url {trimmed:?}: {e}")),
+        Err(e) => ExecOutcome::refused(format!("could not open url {url:?}: {e}")),
     }
 }
 
@@ -1002,7 +1008,11 @@ impl Element {
             .filter_map(|k| self.text(k))
             .find(|s| !s.is_empty())
             .unwrap_or_default();
-        let value = if secure { None } else { self.value_text("AXValue") };
+        let value = if secure {
+            None
+        } else {
+            self.value_text("AXValue")
+        };
         UiNode {
             ref_id: format!("@e{index}"),
             role,
@@ -1124,7 +1134,8 @@ fn walk(pid: u32, budget: usize) -> Result<Vec<(UiNode, Element)>> {
         .and_then(Element::from)
         .context("AX application unavailable")?;
     let ax_target = MacAxTarget(&app);
-    let _enhance_guard = AxEnhanceGuard::acquire(&ax_target, mark_manual_ax_seen(pid), voiceover_on());
+    let _enhance_guard =
+        AxEnhanceGuard::acquire(&ax_target, mark_manual_ax_seen(pid), voiceover_on());
     if _enhance_guard.enabled_now() {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1493,7 +1504,7 @@ impl OsBackend for MacOsBackend {
         let d = self
             .displays()?
             .into_iter()
-            .find(|d| contains(display_rect(d), center(w.bounds)))
+            .find(|d| display_rect(d).contains(w.bounds.center()))
             .unwrap_or_else(|| display(CGDisplay::main().id));
         snapshot(
             &w,
@@ -1536,6 +1547,11 @@ impl OsBackend for MacOsBackend {
         let cmd = keystrokes_for_secure_fields(cmd, node);
         let cmd = cmd.as_ref();
         match cmd {
+            ActionCommand::OpenApp { app: target_name } if !names_an_app(target_name) => {
+                return Ok(ExecOutcome::refused(format!(
+                    "{target_name:?} is not an application name"
+                )));
+            }
             ActionCommand::OpenApp { app: target_name } if mode == InputMode::Background => {
                 return Ok(launch_behind_macos(target_name));
             }
@@ -1607,15 +1623,17 @@ impl OsBackend for MacOsBackend {
                         "stale UI reference; re-observe the updated window or use coordinates",
                     ));
                 };
-                let (live, element) =
-                    walked.into_iter().nth(pos).context("missing live element")?;
+                let (live, element) = walked
+                    .into_iter()
+                    .nth(pos)
+                    .context("missing live element")?;
                 if mode == InputMode::Background
                     && let Some(via) = element.action(cmd)
                 {
                     return Ok(ExecOutcome::success(via, path.last().copied()));
                 }
                 if live.bounds.area() > 0 {
-                    path = vec![center(live.bounds)];
+                    path = vec![live.bounds.center()];
                 } else if let Some(via) = element.action(cmd) {
                     return Ok(ExecOutcome::success(via, None));
                 } else {
@@ -1636,7 +1654,7 @@ impl OsBackend for MacOsBackend {
                     let fallback_center = self
                         .windows(app)
                         .ok()
-                        .and_then(|ws| target(&ws).ok().map(|w| center(w.bounds)))
+                        .and_then(|ws| target(&ws).ok().map(|w| w.bounds.center()))
                         .unwrap_or(Point { x: 0, y: 0 });
                     inputs
                         .pointer
@@ -1716,6 +1734,20 @@ impl OsBackend for MacOsBackend {
     fn release_all(&self) -> Result<()> {
         self.inputs.lock().unwrap().release_all()
     }
+    fn window_positions_are_known(&self) -> bool {
+        true
+    }
+    fn keyboard_focus(&self) -> Result<WindowInfo> {
+        let pid = focused_pid().context("keyboard focus is unavailable")?;
+        window_stack(None)?
+            .into_iter()
+            .filter(|w| w.pid == pid && w.bounds.area() > 0)
+            .min_by_key(|w| w.layer != 0)
+            .context("keyboard focus owner has no visible window")
+    }
+    fn cursor_point(&self) -> Result<Point> {
+        cursor()
+    }
     fn fast_window_probe(&self, _target_app: Option<&str>) -> Option<WindowProbe> {
         let windows = window_stack(Some("")).ok()?;
         let mut visible = windows
@@ -1789,158 +1821,159 @@ fn cursor() -> Result<Point> {
     })
 }
 
-fn key_code(key: &str) -> Result<u16> {
+fn key_code(name: &str) -> Result<u16> {
     use core_graphics::event::KeyCode as K;
-    Ok(match key.to_ascii_lowercase().as_str() {
-        "cmd" | "command" | "meta" | "super" => K::COMMAND,
-        "shift" => K::SHIFT,
-        "option" | "alt" => K::OPTION,
-        "control" | "ctrl" => K::CONTROL,
-        "return" | "enter" => K::RETURN,
-        "kp_enter" => 76,
-        "tab" => K::TAB,
-        "space" | "spacebar" | " " => K::SPACE,
-        "backspace" => K::DELETE,
-        "esc" | "escape" => K::ESCAPE,
-        "left" | "arrowleft" => K::LEFT_ARROW,
-        "right" | "arrowright" => K::RIGHT_ARROW,
-        "up" | "arrowup" => K::UP_ARROW,
-        "down" | "arrowdown" => K::DOWN_ARROW,
-        "delete" | "del" => K::FORWARD_DELETE,
-        "clear" | "kp_clear" => 71,
-        "home" => K::HOME,
-        "end" => K::END,
-        "pageup" => K::PAGE_UP,
-        "pagedown" => K::PAGE_DOWN,
-        "f1" => K::F1,
-        "f2" => K::F2,
-        "f3" => K::F3,
-        "f4" => K::F4,
-        "f5" => K::F5,
-        "f6" => K::F6,
-        "f7" => K::F7,
-        "f8" => K::F8,
-        "f9" => K::F9,
-        "f10" => K::F10,
-        "f11" => K::F11,
-        "f12" => K::F12,
-        "a" => K::ANSI_A,
-        "b" => K::ANSI_B,
-        "c" => K::ANSI_C,
-        "d" => K::ANSI_D,
-        "e" => K::ANSI_E,
-        "f" => K::ANSI_F,
-        "g" => K::ANSI_G,
-        "h" => K::ANSI_H,
-        "i" => K::ANSI_I,
-        "j" => K::ANSI_J,
-        "k" => K::ANSI_K,
-        "l" => K::ANSI_L,
-        "m" => K::ANSI_M,
-        "n" => K::ANSI_N,
-        "o" => K::ANSI_O,
-        "p" => K::ANSI_P,
-        "q" => K::ANSI_Q,
-        "r" => K::ANSI_R,
-        "s" => K::ANSI_S,
-        "t" => K::ANSI_T,
-        "u" => K::ANSI_U,
-        "v" => K::ANSI_V,
-        "w" => K::ANSI_W,
-        "x" => K::ANSI_X,
-        "y" => K::ANSI_Y,
-        "z" => K::ANSI_Z,
-        "0" => K::ANSI_0,
-        "1" => K::ANSI_1,
-        "2" => K::ANSI_2,
-        "3" => K::ANSI_3,
-        "4" => K::ANSI_4,
-        "5" => K::ANSI_5,
-        "6" => K::ANSI_6,
-        "7" => K::ANSI_7,
-        "8" => K::ANSI_8,
-        "9" => K::ANSI_9,
-        "=" | "equal" | "equals" | "kp_equal" => K::ANSI_EQUAL,
-        "-" | "minus" | "kp_sub" | "kp_minus" | "kp_subtract" => K::ANSI_MINUS,
-        "+" | "plus" | "kp_add" | "kp_plus" => 69,
-        "*" | "×" | "multiply" | "times" | "asterisk" | "kp_mul" | "kp_multiply" => 67,
-        "÷" | "divide" | "kp_div" | "kp_divide" => 75,
-        "numpad0" => 82,
-        "numpad1" => 83,
-        "numpad2" => 84,
-        "numpad3" => 85,
-        "numpad4" => 86,
-        "numpad5" => 87,
-        "numpad6" => 88,
-        "numpad7" => 89,
-        "numpad8" => 91,
-        "numpad9" => 92,
-        "]" => K::ANSI_RIGHT_BRACKET,
-        "[" => K::ANSI_LEFT_BRACKET,
-        "'" => K::ANSI_QUOTE,
-        ";" => K::ANSI_SEMICOLON,
-        "\\" | "backslash" => K::ANSI_BACKSLASH,
-        "," | "comma" => K::ANSI_COMMA,
-        "/" | "slash" => K::ANSI_SLASH,
-        "." | "period" => K::ANSI_PERIOD,
-        "`" => K::ANSI_GRAVE,
-        _ => bail!("unknown key: {key}"),
-    })
+    let code = Key::parse(name).and_then(|key| match key.on(Platform::MacOs) {
+        Key::Command | Key::Super => Some(K::COMMAND),
+        Key::Shift => Some(K::SHIFT),
+        Key::Alt => Some(K::OPTION),
+        Key::Control => Some(K::CONTROL),
+        Key::Enter => Some(K::RETURN),
+        Key::KeypadEnter => Some(76),
+        Key::Tab => Some(K::TAB),
+        Key::Space => Some(K::SPACE),
+        Key::Backspace => Some(K::DELETE),
+        Key::Escape => Some(K::ESCAPE),
+        Key::Left => Some(K::LEFT_ARROW),
+        Key::Right => Some(K::RIGHT_ARROW),
+        Key::Up => Some(K::UP_ARROW),
+        Key::Down => Some(K::DOWN_ARROW),
+        Key::Delete => Some(K::FORWARD_DELETE),
+        Key::Clear => Some(71),
+        Key::Home => Some(K::HOME),
+        Key::End => Some(K::END),
+        Key::PageUp => Some(K::PAGE_UP),
+        Key::PageDown => Some(K::PAGE_DOWN),
+        Key::F(n) => [
+            K::F1,
+            K::F2,
+            K::F3,
+            K::F4,
+            K::F5,
+            K::F6,
+            K::F7,
+            K::F8,
+            K::F9,
+            K::F10,
+            K::F11,
+            K::F12,
+        ]
+        .get(usize::from(n).wrapping_sub(1))
+        .copied(),
+        Key::KeypadEqual => Some(K::ANSI_EQUAL),
+        Key::KeypadSubtract => Some(K::ANSI_MINUS),
+        Key::KeypadAdd => Some(69),
+        Key::KeypadMultiply => Some(67),
+        Key::KeypadDivide => Some(75),
+        Key::KeypadDigit(n) => [82, 83, 84, 85, 86, 87, 88, 89, 91, 92]
+            .get(usize::from(n))
+            .copied(),
+        Key::Char(c) => ascii_key_code(c)
+            .filter(|&(_, flags)| flags == 0)
+            .map(|(code, _)| code),
+        Key::Function | Key::Insert | Key::CapsLock | Key::PrintScreen | Key::Menu => None,
+    });
+    code.with_context(|| format!("unknown key: {name}"))
 }
 
 fn ascii_key_code(ch: char) -> Option<(u16, u64)> {
     use core_graphics::event::{CGEventFlags as Flags, KeyCode as K};
     let shift = Flags::CGEventFlagShift.bits();
     let (code, shifted) = match ch {
-        'a' => (K::ANSI_A, false), 'A' => (K::ANSI_A, true),
-        'b' => (K::ANSI_B, false), 'B' => (K::ANSI_B, true),
-        'c' => (K::ANSI_C, false), 'C' => (K::ANSI_C, true),
-        'd' => (K::ANSI_D, false), 'D' => (K::ANSI_D, true),
-        'e' => (K::ANSI_E, false), 'E' => (K::ANSI_E, true),
-        'f' => (K::ANSI_F, false), 'F' => (K::ANSI_F, true),
-        'g' => (K::ANSI_G, false), 'G' => (K::ANSI_G, true),
-        'h' => (K::ANSI_H, false), 'H' => (K::ANSI_H, true),
-        'i' => (K::ANSI_I, false), 'I' => (K::ANSI_I, true),
-        'j' => (K::ANSI_J, false), 'J' => (K::ANSI_J, true),
-        'k' => (K::ANSI_K, false), 'K' => (K::ANSI_K, true),
-        'l' => (K::ANSI_L, false), 'L' => (K::ANSI_L, true),
-        'm' => (K::ANSI_M, false), 'M' => (K::ANSI_M, true),
-        'n' => (K::ANSI_N, false), 'N' => (K::ANSI_N, true),
-        'o' => (K::ANSI_O, false), 'O' => (K::ANSI_O, true),
-        'p' => (K::ANSI_P, false), 'P' => (K::ANSI_P, true),
-        'q' => (K::ANSI_Q, false), 'Q' => (K::ANSI_Q, true),
-        'r' => (K::ANSI_R, false), 'R' => (K::ANSI_R, true),
-        's' => (K::ANSI_S, false), 'S' => (K::ANSI_S, true),
-        't' => (K::ANSI_T, false), 'T' => (K::ANSI_T, true),
-        'u' => (K::ANSI_U, false), 'U' => (K::ANSI_U, true),
-        'v' => (K::ANSI_V, false), 'V' => (K::ANSI_V, true),
-        'w' => (K::ANSI_W, false), 'W' => (K::ANSI_W, true),
-        'x' => (K::ANSI_X, false), 'X' => (K::ANSI_X, true),
-        'y' => (K::ANSI_Y, false), 'Y' => (K::ANSI_Y, true),
-        'z' => (K::ANSI_Z, false), 'Z' => (K::ANSI_Z, true),
-        '0' => (K::ANSI_0, false), ')' => (K::ANSI_0, true),
-        '1' => (K::ANSI_1, false), '!' => (K::ANSI_1, true),
-        '2' => (K::ANSI_2, false), '@' => (K::ANSI_2, true),
-        '3' => (K::ANSI_3, false), '#' => (K::ANSI_3, true),
-        '4' => (K::ANSI_4, false), '$' => (K::ANSI_4, true),
-        '5' => (K::ANSI_5, false), '%' => (K::ANSI_5, true),
-        '6' => (K::ANSI_6, false), '^' => (K::ANSI_6, true),
-        '7' => (K::ANSI_7, false), '&' => (K::ANSI_7, true),
+        'a' => (K::ANSI_A, false),
+        'A' => (K::ANSI_A, true),
+        'b' => (K::ANSI_B, false),
+        'B' => (K::ANSI_B, true),
+        'c' => (K::ANSI_C, false),
+        'C' => (K::ANSI_C, true),
+        'd' => (K::ANSI_D, false),
+        'D' => (K::ANSI_D, true),
+        'e' => (K::ANSI_E, false),
+        'E' => (K::ANSI_E, true),
+        'f' => (K::ANSI_F, false),
+        'F' => (K::ANSI_F, true),
+        'g' => (K::ANSI_G, false),
+        'G' => (K::ANSI_G, true),
+        'h' => (K::ANSI_H, false),
+        'H' => (K::ANSI_H, true),
+        'i' => (K::ANSI_I, false),
+        'I' => (K::ANSI_I, true),
+        'j' => (K::ANSI_J, false),
+        'J' => (K::ANSI_J, true),
+        'k' => (K::ANSI_K, false),
+        'K' => (K::ANSI_K, true),
+        'l' => (K::ANSI_L, false),
+        'L' => (K::ANSI_L, true),
+        'm' => (K::ANSI_M, false),
+        'M' => (K::ANSI_M, true),
+        'n' => (K::ANSI_N, false),
+        'N' => (K::ANSI_N, true),
+        'o' => (K::ANSI_O, false),
+        'O' => (K::ANSI_O, true),
+        'p' => (K::ANSI_P, false),
+        'P' => (K::ANSI_P, true),
+        'q' => (K::ANSI_Q, false),
+        'Q' => (K::ANSI_Q, true),
+        'r' => (K::ANSI_R, false),
+        'R' => (K::ANSI_R, true),
+        's' => (K::ANSI_S, false),
+        'S' => (K::ANSI_S, true),
+        't' => (K::ANSI_T, false),
+        'T' => (K::ANSI_T, true),
+        'u' => (K::ANSI_U, false),
+        'U' => (K::ANSI_U, true),
+        'v' => (K::ANSI_V, false),
+        'V' => (K::ANSI_V, true),
+        'w' => (K::ANSI_W, false),
+        'W' => (K::ANSI_W, true),
+        'x' => (K::ANSI_X, false),
+        'X' => (K::ANSI_X, true),
+        'y' => (K::ANSI_Y, false),
+        'Y' => (K::ANSI_Y, true),
+        'z' => (K::ANSI_Z, false),
+        'Z' => (K::ANSI_Z, true),
+        '0' => (K::ANSI_0, false),
+        ')' => (K::ANSI_0, true),
+        '1' => (K::ANSI_1, false),
+        '!' => (K::ANSI_1, true),
+        '2' => (K::ANSI_2, false),
+        '@' => (K::ANSI_2, true),
+        '3' => (K::ANSI_3, false),
+        '#' => (K::ANSI_3, true),
+        '4' => (K::ANSI_4, false),
+        '$' => (K::ANSI_4, true),
+        '5' => (K::ANSI_5, false),
+        '%' => (K::ANSI_5, true),
+        '6' => (K::ANSI_6, false),
+        '^' => (K::ANSI_6, true),
+        '7' => (K::ANSI_7, false),
+        '&' => (K::ANSI_7, true),
         '8' => (K::ANSI_8, false),
-        '9' => (K::ANSI_9, false), '(' => (K::ANSI_9, true),
+        '9' => (K::ANSI_9, false),
+        '(' => (K::ANSI_9, true),
         '*' => (67, false),
         '+' => (69, false),
-        '-' => (K::ANSI_MINUS, false), '_' => (K::ANSI_MINUS, true),
+        '-' => (K::ANSI_MINUS, false),
+        '_' => (K::ANSI_MINUS, true),
         '=' => (K::ANSI_EQUAL, false),
-        '/' => (K::ANSI_SLASH, false), '?' => (K::ANSI_SLASH, true),
-        '.' => (K::ANSI_PERIOD, false), '>' => (K::ANSI_PERIOD, true),
-        ',' => (K::ANSI_COMMA, false), '<' => (K::ANSI_COMMA, true),
-        ';' => (K::ANSI_SEMICOLON, false), ':' => (K::ANSI_SEMICOLON, true),
-        '\'' => (K::ANSI_QUOTE, false), '"' => (K::ANSI_QUOTE, true),
-        '[' => (K::ANSI_LEFT_BRACKET, false), '{' => (K::ANSI_LEFT_BRACKET, true),
-        ']' => (K::ANSI_RIGHT_BRACKET, false), '}' => (K::ANSI_RIGHT_BRACKET, true),
-        '\\' => (K::ANSI_BACKSLASH, false), '|' => (K::ANSI_BACKSLASH, true),
-        '`' => (K::ANSI_GRAVE, false), '~' => (K::ANSI_GRAVE, true),
+        '/' => (K::ANSI_SLASH, false),
+        '?' => (K::ANSI_SLASH, true),
+        '.' => (K::ANSI_PERIOD, false),
+        '>' => (K::ANSI_PERIOD, true),
+        ',' => (K::ANSI_COMMA, false),
+        '<' => (K::ANSI_COMMA, true),
+        ';' => (K::ANSI_SEMICOLON, false),
+        ':' => (K::ANSI_SEMICOLON, true),
+        '\'' => (K::ANSI_QUOTE, false),
+        '"' => (K::ANSI_QUOTE, true),
+        '[' => (K::ANSI_LEFT_BRACKET, false),
+        '{' => (K::ANSI_LEFT_BRACKET, true),
+        ']' => (K::ANSI_RIGHT_BRACKET, false),
+        '}' => (K::ANSI_RIGHT_BRACKET, true),
+        '\\' => (K::ANSI_BACKSLASH, false),
+        '|' => (K::ANSI_BACKSLASH, true),
+        '`' => (K::ANSI_GRAVE, false),
+        '~' => (K::ANSI_GRAVE, true),
         ' ' => (K::SPACE, false),
         '\n' | '\r' => (K::RETURN, false),
         '\t' => (K::TAB, false),
@@ -2177,9 +2210,17 @@ impl Inputs {
                 if !r.background {
                     r.post(&mouse(p, MouseButton::Left, Motion::Move, 0)?, flags);
                 }
-                let event =
-                    unsafe { owned(CGEventCreateScrollWheelEvent2(null(), 0, 2, *dy, dx.saturating_neg(), 0)) }
-                        .context("cannot create scroll event")?;
+                let event = unsafe {
+                    owned(CGEventCreateScrollWheelEvent2(
+                        null(),
+                        0,
+                        2,
+                        *dy,
+                        dx.saturating_neg(),
+                        0,
+                    ))
+                }
+                .context("cannot create scroll event")?;
                 unsafe {
                     CGEventSetLocation(event.as_CFTypeRef(), CGPoint::new(p.x.into(), p.y.into()))
                 };
@@ -2262,6 +2303,70 @@ impl Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_app_and_open_url_refuse_paths_options_and_other_schemes() -> Result<()> {
+        for name in ["/home/u/x.sh", "../x.app", "-aTerminal", " --args", ""] {
+            assert!(!names_an_app(name), "{name:?}");
+            let out = MacOsBackend::new().execute(
+                &ActionCommand::OpenApp { app: name.into() },
+                InputMode::Drive,
+                None,
+                None,
+            )?;
+            assert!(!out.ok && out.via == "blocked", "{name:?}");
+        }
+        for name in ["Safari", "com.apple.Safari", "Visual Studio Code"] {
+            assert!(names_an_app(name), "{name:?}");
+        }
+        for url in ["file:///etc/hosts", "-aTerminal", "x-custom://y", "/bin/ls"] {
+            let out = open_url_macos(url);
+            assert!(!out.ok && out.via == "blocked", "{url:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn named_keys_keep_their_virtual_keycodes() {
+        for (name, code) in [
+            ("cmd", 55),
+            ("META", 55),
+            ("shift", 56),
+            ("option", 58),
+            ("ctrl", 59),
+            ("Return", 36),
+            ("kp_enter", 76),
+            ("space", 49),
+            (" ", 49),
+            ("backspace", 51),
+            ("del", 117),
+            ("kp_clear", 71),
+            ("pagedown", 121),
+            ("f1", 122),
+            ("f12", 111),
+            ("a", 0),
+            ("A", 0),
+            ("9", 25),
+            ("=", 24),
+            ("kp_equal", 24),
+            ("minus", 27),
+            ("kp_sub", 27),
+            ("+", 69),
+            ("kp_add", 69),
+            ("*", 67),
+            ("multiply", 67),
+            ("divide", 75),
+            ("numpad8", 91),
+            ("[", 33),
+            ("`", 50),
+        ] {
+            assert_eq!(key_code(name).ok(), Some(code), "{name:?}");
+        }
+        for name in ["f13", "fn", "insert", "_", "!", "hyper", ""] {
+            assert!(key_code(name).is_err(), "{name:?}");
+        }
+    }
+
     #[derive(Default)]
     struct FakeClipboard {
         count: std::cell::Cell<isize>,
@@ -2290,7 +2395,10 @@ mod tests {
             self.items.borrow_mut().clear();
         }
         fn write(&self, items: &[ClipboardItem]) -> Result<()> {
-            let ours = items.iter().flatten().any(|(kind, _)| kind == PRIVACY_MARKERS[0]);
+            let ours = items
+                .iter()
+                .flatten()
+                .any(|(kind, _)| kind == PRIVACY_MARKERS[0]);
             ensure!(!(self.reject_text && ours), "rejected");
             self.items.borrow_mut().extend_from_slice(items);
             Ok(())
@@ -2328,7 +2436,10 @@ mod tests {
             (TEXT_TYPE.to_owned(), "붙여넣기 🚀".as_bytes().to_vec())
         );
         for marker in PRIVACY_MARKERS {
-            assert!(offered[0].iter().any(|(kind, _)| kind == marker), "{marker}");
+            assert!(
+                offered[0].iter().any(|(kind, _)| kind == marker),
+                "{marker}"
+            );
         }
         assert_eq!(clipboard.items(), user_items());
         Ok(())
@@ -2385,7 +2496,11 @@ mod tests {
     #[test]
     fn private_pasteboard_round_trips_items_and_types() -> Result<()> {
         let board = unsafe {
-            msg!(Id, objc_getClass(c"NSPasteboard".as_ptr()), c"pasteboardWithUniqueName")
+            msg!(
+                Id,
+                objc_getClass(c"NSPasteboard".as_ptr()),
+                c"pasteboardWithUniqueName"
+            )
         };
         if board.is_null() {
             return Ok(());
@@ -2466,7 +2581,7 @@ mod tests {
             assert!(tree.nodes.len() <= 16);
             assert!(tree.nodes.iter().all(|n| !n.secure || n.value.is_none()));
             if let Some(w) = windows.iter().find(|w| w.is_target && w.bounds.area() > 0)
-                && let Some(info) = os.inspect_point(center(w.bounds), None)
+                && let Some(info) = os.inspect_point(w.bounds.center(), None)
             {
                 assert!(info.contains_key("role"));
                 assert!(info.contains_key("bounds"));

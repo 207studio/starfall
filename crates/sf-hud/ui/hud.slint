@@ -1,11 +1,11 @@
 import { SfTheme } from "@sf-ui-theme/theme.slint";
-import { BubbleRow, MarkRow, HudMetrics } from "types.slint";
+import { BubbleRow, MarkRow, HudMetrics, CardMetrics } from "types.slint";
 import { ConversationBar } from "bar.slint";
 import { BubbleStack, ConfirmCard, HandoffCard } from "bubbles.slint";
 import { AnnotationOverlay } from "annotate.slint";
 import { OnboardingCard, OnboardingItemRow, OnboardingEngineRow } from "onboarding.slint";
 
-export { BubbleRow, MarkRow, HudMetrics, OnboardingItemRow, OnboardingEngineRow }
+export { BubbleRow, MarkRow, HudMetrics, CardMetrics, OnboardingItemRow, OnboardingEngineRow }
 
 export component HudWindow inherits Window {
     in-out property <bool> dark-theme <=> SfTheme.dark;
@@ -50,6 +50,8 @@ export component HudWindow inherits Window {
     in property <image> annotate-frame;
     in property <[MarkRow]> annotate-marks;
     in property <int> annotate-panel-corner: 0;
+    in property <length> annotate-panel-width;
+    in property <length> annotate-panel-height;
     in property <bool> annotate-folded: false;
     in property <bool> annotate-can-undo: false;
     in property <bool> annotate-confirm-close: false;
@@ -257,6 +259,8 @@ export component HudWindow inherits Window {
             frame: root.annotate-frame;
             marks: root.annotate-marks;
             panel-corner: root.annotate-panel-corner;
+            panel-width: root.annotate-panel-width;
+            panel-height: root.annotate-panel-height;
             folded: root.annotate-folded;
             can-undo: root.annotate-can-undo;
             confirm-close: root.annotate-confirm-close;

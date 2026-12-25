@@ -74,7 +74,10 @@ async fn start(state: &RuntimeState, owner: Principal, input: RunInput) -> Resul
         .map_err(|(code, body)| anyhow::anyhow!("{code}: {}", body.0))
 }
 
-async fn wait_for(state: &RuntimeState, wanted: impl Fn(&TaskRunStatus) -> bool) -> Result<TaskRunStatus> {
+async fn wait_for(
+    state: &RuntimeState,
+    wanted: impl Fn(&TaskRunStatus) -> bool,
+) -> Result<TaskRunStatus> {
     Ok(timeout(Duration::from_secs(5), async {
         loop {
             if let Some(status) = state.latest_status().filter(|status| wanted(status)) {
@@ -121,7 +124,7 @@ async fn only_the_clean_human_instruction_can_waive_a_confirmation() -> Result<(
     for (brief, instruction, bot_authored, allowed) in [
         (old_deploy, None, false, true),
         (old_deploy, Some("화면을 살펴봐"), false, false),
-        (old_check, None, false, false),
+        (old_check, None, false, true),
         (old_check, Some("배포 시작 눌러 줘"), false, true),
         (old_check, Some("배포 시작 눌러 줘"), true, false),
     ] {
@@ -158,7 +161,10 @@ fn run_input_provenance_is_optional_on_the_wire() -> Result<()> {
 fn profiles_parse_ask_user_and_ignore_blank_reasons() {
     for profile in [StepProfile::Browser, StepProfile::Shell] {
         assert_eq!(
-            parse_profile_steps(profile, "ask_user \"Solve the CAPTCHA\"\nask_user \" \"\nask_user"),
+            parse_profile_steps(
+                profile,
+                "ask_user \"Solve the CAPTCHA\"\nask_user \" \"\nask_user"
+            ),
             [ProfileStep::AskUser {
                 prompt: "Solve the CAPTCHA".into()
             }]
@@ -328,7 +334,10 @@ async fn auto_refuses_the_demo_engine_when_fallback_is_off() -> Result<()> {
     for engine in [None, Some("auto")] {
         let refused = brain(false).run_task(run(engine), None).await.unwrap_err();
         assert_eq!(refused.to_string(), "engine_not_ready");
-        assert_eq!(brain(true).run_task(run(engine), None).await?.engine, "demo");
+        assert_eq!(
+            brain(true).run_task(run(engine), None).await?.engine,
+            "demo"
+        );
     }
     let explicit = brain(false).run_task(run(Some("demo")), None).await?;
     assert_eq!(explicit.engine, "demo");
@@ -360,7 +369,10 @@ async fn only_a_newer_human_message_clears_an_ended_takeover() -> Result<()> {
         let started = start(&state, bot(), run).await;
         assert_eq!(started.is_ok(), cleared, "{sent_at:?} bot={bot_authored}");
         if let Err(error) = started {
-            assert!(error.to_string().contains("human_takeover_ended"), "{error}");
+            assert!(
+                error.to_string().contains("human_takeover_ended"),
+                "{error}"
+            );
         }
     }
     Ok(())
@@ -380,7 +392,9 @@ async fn reconnecting_and_lagging_supervisors_recover_the_pending_handoff() -> R
     let script = Script::new(ASK)?;
     let (_, brain) = script.mock_brain();
     let state = Arc::new(RuntimeState::new(brain.clone()));
-    let run_id = start(&state, bot(), input("Search Directory")).await?.run_id;
+    let run_id = start(&state, bot(), input("Search Directory"))
+        .await?
+        .run_id;
     let id = question(&state).await?;
 
     let watcher = supervised(state.clone(), supervisor(), false);

@@ -92,10 +92,7 @@ fn apply_on_ui(window: &HudWindow, state: &mut HudState, update: HudUpdate) {
     {
         apply_frame_image(window, frame);
     }
-    let replaces_marks = matches!(
-        update,
-        HudUpdate::EnterAnnotate(_) | HudUpdate::ExitAnnotate
-    );
+    let replaces_marks = matches!(update, HudUpdate::EnterAnnotate(_));
     state.apply_update(update);
     sync_window(window, state, replaces_marks);
 }
@@ -180,6 +177,7 @@ pub fn create_hud_window(
     controller: Arc<dyn HudController>,
 ) -> anyhow::Result<(HudWindow, HudEventSender)> {
     let window = HudWindow::new().context("failed to initialize Slint HudWindow")?;
+    apply_card_metrics(&window);
     let state = Arc::new(Mutex::new(HudState::from_config(&config)));
 
     {
@@ -202,6 +200,21 @@ pub fn run_hud(config: HudLaunchConfig, controller: Arc<dyn HudController>) -> a
     window
         .run()
         .map_err(|err| anyhow::anyhow!("Slint HUD event loop failed: {err}"))
+}
+
+fn apply_card_metrics(window: &HudWindow) {
+    let metrics = window.global::<CardMetrics>();
+    metrics.set_width(annotate::CORNER_PANEL_WIDTH_PX);
+    metrics.set_edge_margin(annotate::CORNER_PANEL_EDGE_MARGIN_PX);
+    metrics.set_padding(annotate::CARD_PADDING_PX);
+    metrics.set_header_height(annotate::CARD_HEADER_HEIGHT_PX);
+    metrics.set_section_gap(annotate::CARD_SECTION_GAP_PX);
+    metrics.set_row_height(annotate::CARD_ROW_HEIGHT_PX);
+    metrics.set_row_gap(annotate::CARD_ROW_GAP_PX);
+    metrics.set_visible_rows(annotate::CARD_VISIBLE_ROWS as i32);
+    metrics.set_summary_height(annotate::CARD_SUMMARY_HEIGHT_PX);
+    metrics.set_footer_height(annotate::CARD_FOOTER_HEIGHT_PX);
+    metrics.set_badge_radius(annotate::POINT_BADGE_RADIUS_PX);
 }
 
 fn apply_frame_image(window: &HudWindow, frame: &HudFrame) {
@@ -519,7 +532,7 @@ fn wire_callbacks(
         let state = Arc::clone(&state);
         window.on_annotate_discard_close(move || {
             let mut guard = state.lock().expect("hud state poisoned");
-            guard.annotation = annotate::AnnotationSession::new(guard.annotation.pointer_x_norm);
+            guard.annotation = annotate::AnnotationSession::new();
             guard.surface = HudSurfaceMode::Dock;
             if let Some(win) = weak.upgrade() {
                 win.set_annotate_summary_note(SharedString::default());
@@ -710,6 +723,8 @@ fn sync_window(window: &HudWindow, state: &mut HudState, sync_marks_model: bool)
     }
 
     window.set_annotate_panel_corner(state.annotation.corner.as_index());
+    window.set_annotate_panel_width(state.annotation.estimated_panel_width());
+    window.set_annotate_panel_height(state.annotation.estimated_panel_height());
     window.set_annotate_folded(state.annotation.folded);
     window.set_annotate_can_undo(state.annotation.can_undo());
     window.set_annotate_confirm_close(state.annotation.confirm_close);

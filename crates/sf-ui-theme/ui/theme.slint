@@ -1,11 +1,7 @@
 export global SfTheme {
     in-out property <bool> dark: true;
 
-    out property <color> bg: dark ? #0f1b30 : #fdfcf8;
-    out property <color> sky: dark ? #12203a : #f6f3ea;
-    out property <color> side: sky;
     out property <color> panel: dark ? #1b2a46 : #ffffff;
-    out property <color> raised: panel;
     out property <color> ink: dark ? #f4ecd8 : #1b1838;
     out property <color> muted: dark ? #aeb6c8 : #5b5672;
     out property <color> gold: #e9c46a;
@@ -17,7 +13,6 @@ export global SfTheme {
     out property <color> ok: dark ? #a8bda0 : #2c5a45;
     out property <color> danger: dark ? #cd7c5c : #c2412d;
     out property <color> on-danger: dark ? #12213a : #ffffff;
-    out property <color> code-mark: #606bd4;
     out property <color> line: ink.with-alpha(dark ? 0.16 : 0.13);
 
     out property <color> hover: ink.with-alpha(dark ? 0.08 : 0.06);
@@ -29,7 +24,6 @@ export global SfTheme {
     out property <color> tint: gold.with-alpha(dark ? 0.18 : 0.15);
     out property <color> ok-tint: ok.with-alpha(dark ? 0.18 : 0.13);
     out property <color> danger-tint: danger.with-alpha(dark ? 0.16 : 0.11);
-    out property <color> code-tint: code-mark.with-alpha(dark ? 0.24 : 0.14);
     out property <color> pen-fill: pen.with-alpha(dark ? 0.16 : 0.12);
     out property <color> pen-fill-active: pen.with-alpha(dark ? 0.24 : 0.18);
 
@@ -41,22 +35,6 @@ export global SfTheme {
     out property <length> curve-panel: 22px;
     out property <length> curve-card: 14px;
     out property <length> curve-pill: 16px;
-}
-
-export component SfCard inherits Rectangle {
-    in property <bool> pinned: false;
-    in property <bool> highlight: false;
-    in property <color> fill: SfTheme.panel;
-
-    background: root.fill;
-    border-radius: SfTheme.curve-card;
-    border-width: 1px;
-    border-color: root.pinned || root.highlight ? SfTheme.gold : SfTheme.line;
-    drop-shadow-blur: 14px;
-    drop-shadow-offset-y: 4px;
-    drop-shadow-color: SfTheme.shade.with-alpha(SfTheme.dark ? 0.26 : 0.10);
-
-    @children
 }
 
 export component SfPill inherits Rectangle {
@@ -190,7 +168,7 @@ export component SfField inherits Rectangle {
     border-width: 1px;
     border-color: input.has-focus ? SfTheme.field-focus : SfTheme.line;
 
-    if root.value == "" : Text {
+    if root.value == "" && input.preedit-text == "" : Text {
         x: 12px;
         width: max(0px, parent.width - 24px);
         height: parent.height;
@@ -201,21 +179,36 @@ export component SfField inherits Rectangle {
         overflow: elide;
     }
 
-    input := TextInput {
+    Rectangle {
         x: 12px;
         width: max(0px, parent.width - 24px);
         height: parent.height;
-        color: SfTheme.ink;
-        font-size: root.font-size;
-        vertical-alignment: center;
-        single-line: true;
-        enabled: root.enabled;
-        accessible-label: root.hint;
-        accepted => {
-            root.accepted();
-        }
-        edited => {
-            root.edited(self.text);
+        clip: true;
+
+        input := TextInput {
+            property <length> scroll;
+            x: min(0px, max(parent.width - self.width - 2px, self.scroll));
+            width: max(parent.width - 2px, self.preferred-width);
+            height: parent.height;
+            color: SfTheme.ink;
+            font-size: root.font-size;
+            vertical-alignment: center;
+            single-line: true;
+            enabled: root.enabled;
+            accessible-label: root.hint;
+            cursor-position-changed(cursor) => {
+                if (cursor.x + self.scroll < 0px) {
+                    self.scroll = -cursor.x;
+                } else if (cursor.x + self.scroll > parent.width - 2px) {
+                    self.scroll = parent.width - 2px - cursor.x;
+                }
+            }
+            accepted => {
+                root.accepted();
+            }
+            edited => {
+                root.edited(self.text);
+            }
         }
     }
 }

@@ -124,8 +124,7 @@ impl AdaptiveBudget {
     }
 
     pub fn should_compact_history(&self) -> bool {
-        self.context_tokens_used.saturating_mul(100)
-            >= self.max_context_tokens.saturating_mul(80)
+        self.context_tokens_used.saturating_mul(100) >= self.max_context_tokens.saturating_mul(80)
     }
 
     pub fn evaluate_turn_end(
@@ -253,7 +252,11 @@ pub fn format_step_detail(cmd: &ActionCommand) -> String {
         ActionCommand::FocusApp { app } => format!("focus_app {app:?}"),
         ActionCommand::OpenUrl { url } => format!("open_url {url:?}"),
         ActionCommand::Shell { command } => format!("shell ({} chars)", command.chars().count()),
-        ActionCommand::FillSecret { target, slot, origin } => {
+        ActionCommand::FillSecret {
+            target,
+            slot,
+            origin,
+        } => {
             format!("fill_secret {target:?} {} {origin:?}", slot.as_str())
         }
         ActionCommand::ClickTarget { target, count, .. } if *count > 1 => {
@@ -264,7 +267,9 @@ pub fn format_step_detail(cmd: &ActionCommand) -> String {
             format!("type_at {target:?} ({} chars)", text.chars().count())
         }
         ActionCommand::FocusTarget { target } => format!("focus {target:?}"),
-        ActionCommand::ClickRef { target_ref, count, .. } if *count > 1 => {
+        ActionCommand::ClickRef {
+            target_ref, count, ..
+        } if *count > 1 => {
             format!("click {target_ref} x{count}")
         }
         ActionCommand::ClickRef { target_ref, .. } => format!("click {target_ref}"),
@@ -321,7 +326,11 @@ pub fn command_signature(cmd: &ActionCommand) -> String {
             count,
         } => format!("click_ref:{target_ref}:{button:?}:{count}"),
         ActionCommand::TypeRef { target_ref, text } => {
-            format!("type_ref:{target_ref}:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
+            format!(
+                "type_ref:{target_ref}:{:016x}:{}",
+                fnv1a64(text.as_bytes()),
+                text.len()
+            )
         }
         ActionCommand::FocusRef { target_ref } => format!("focus_ref:{target_ref}"),
         ActionCommand::ClickTarget {
@@ -330,10 +339,19 @@ pub fn command_signature(cmd: &ActionCommand) -> String {
             count,
         } => format!("click_target:{target}:{button:?}:{count}"),
         ActionCommand::TypeTarget { target, text } => {
-            format!("type_target:{target}:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
+            format!(
+                "type_target:{target}:{:016x}:{}",
+                fnv1a64(text.as_bytes()),
+                text.len()
+            )
         }
         ActionCommand::FocusTarget { target } => format!("focus_target:{target}"),
-        ActionCommand::Click { x, y, button, count } => format!("click:{x},{y}:{button:?}:{count}"),
+        ActionCommand::Click {
+            x,
+            y,
+            button,
+            count,
+        } => format!("click:{x},{y}:{button:?}:{count}"),
         ActionCommand::DoubleClick { x, y } => format!("double:{x},{y}"),
         ActionCommand::Move { x, y } => format!("move:{x},{y}"),
         ActionCommand::Drag { x1, y1, x2, y2 } => format!("drag:{x1},{y1}->{x2},{y2}"),
@@ -345,13 +363,25 @@ pub fn command_signature(cmd: &ActionCommand) -> String {
             format!("paste:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
         }
         ActionCommand::PasteRef { target_ref, text } => {
-            format!("paste_ref:{target_ref}:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
+            format!(
+                "paste_ref:{target_ref}:{:016x}:{}",
+                fnv1a64(text.as_bytes()),
+                text.len()
+            )
         }
         ActionCommand::PasteTarget { target, text } => {
-            format!("paste_target:{target}:{:016x}:{}", fnv1a64(text.as_bytes()), text.len())
+            format!(
+                "paste_target:{target}:{:016x}:{}",
+                fnv1a64(text.as_bytes()),
+                text.len()
+            )
         }
         ActionCommand::AskUser { prompt } => {
-            format!("ask_user:{:016x}:{}", fnv1a64(prompt.as_bytes()), prompt.len())
+            format!(
+                "ask_user:{:016x}:{}",
+                fnv1a64(prompt.as_bytes()),
+                prompt.len()
+            )
         }
         ActionCommand::Press { keys } => format!("press:{}", keys.join("+")),
         ActionCommand::Hold { key } => format!("hold:{key}"),
@@ -366,9 +396,17 @@ pub fn command_signature(cmd: &ActionCommand) -> String {
         ActionCommand::FocusApp { app } => format!("focus_app:{app}"),
         ActionCommand::OpenUrl { url } => format!("open_url:{url}"),
         ActionCommand::Shell { command } => {
-            format!("shell:{:016x}:{}", fnv1a64(command.as_bytes()), command.len())
+            format!(
+                "shell:{:016x}:{}",
+                fnv1a64(command.as_bytes()),
+                command.len()
+            )
         }
-        ActionCommand::FillSecret { target, slot, origin } => {
+        ActionCommand::FillSecret {
+            target,
+            slot,
+            origin,
+        } => {
             format!("fill_secret:{target}:{}:{origin}", slot.as_str())
         }
         ActionCommand::Screenshot => "screenshot".into(),
@@ -385,7 +423,10 @@ mod tests {
 
     #[test]
     fn complexity_classifier_scales_initial_budget() {
-        assert_eq!(classify_task_complexity("click @e2"), TaskComplexity::Simple);
+        assert_eq!(
+            classify_task_complexity("click @e2"),
+            TaskComplexity::Simple
+        );
         assert_eq!(TaskComplexity::Simple.initial_turns(), 4);
 
         assert_eq!(
@@ -395,7 +436,9 @@ mod tests {
         assert_eq!(TaskComplexity::Moderate.initial_turns(), 8);
 
         assert_eq!(
-            classify_task_complexity("open Settings then check billing; verify status; compare plan"),
+            classify_task_complexity(
+                "open Settings then check billing; verify status; compare plan"
+            ),
             TaskComplexity::Deep
         );
         assert_eq!(TaskComplexity::Deep.initial_turns(), 12);
@@ -410,11 +453,25 @@ mod tests {
 
         let mut capped = AdaptiveBudget::new(2, 5, 2, 10_000, 3);
         assert_eq!(
-            capped.evaluate_turn_end(1, InputMode::Background, true, false, true, vec!["a".into()]),
+            capped.evaluate_turn_end(
+                1,
+                InputMode::Background,
+                true,
+                false,
+                true,
+                vec!["a".into()]
+            ),
             BudgetDecision::Continue
         );
         assert_eq!(
-            capped.evaluate_turn_end(2, InputMode::Background, true, false, true, vec!["b".into()]),
+            capped.evaluate_turn_end(
+                2,
+                InputMode::Background,
+                true,
+                false,
+                true,
+                vec!["b".into()]
+            ),
             BudgetDecision::Extended {
                 previous_limit: 2,
                 new_limit: 4,
@@ -423,7 +480,14 @@ mod tests {
         );
         assert_eq!(capped.extensions_used, 1);
         assert_eq!(
-            capped.evaluate_turn_end(4, InputMode::Background, true, false, true, vec!["c".into()]),
+            capped.evaluate_turn_end(
+                4,
+                InputMode::Background,
+                true,
+                false,
+                true,
+                vec!["c".into()]
+            ),
             BudgetDecision::Extended {
                 previous_limit: 4,
                 new_limit: 5,
@@ -431,7 +495,14 @@ mod tests {
             }
         );
         assert_eq!(
-            capped.evaluate_turn_end(5, InputMode::Background, true, false, true, vec!["d".into()]),
+            capped.evaluate_turn_end(
+                5,
+                InputMode::Background,
+                true,
+                false,
+                true,
+                vec!["d".into()]
+            ),
             BudgetDecision::Stop(StopReason::TurnBudgetExhausted)
         );
     }
@@ -440,15 +511,36 @@ mod tests {
     fn adaptive_budget_stops_on_stagnation_and_context_limit() {
         let mut stag = AdaptiveBudget::new(4, 12, 2, 10_000, 2);
         assert_eq!(
-            stag.evaluate_turn_end(1, InputMode::DryRun, false, false, false, vec!["click:@e1".into()]),
+            stag.evaluate_turn_end(
+                1,
+                InputMode::DryRun,
+                false,
+                false,
+                false,
+                vec!["click:@e1".into()]
+            ),
             BudgetDecision::Continue
         );
         assert_eq!(
-            stag.evaluate_turn_end(2, InputMode::DryRun, false, false, false, vec!["click:@e1".into()]),
+            stag.evaluate_turn_end(
+                2,
+                InputMode::DryRun,
+                false,
+                false,
+                false,
+                vec!["click:@e1".into()]
+            ),
             BudgetDecision::Continue
         );
         assert_eq!(
-            stag.evaluate_turn_end(3, InputMode::DryRun, false, false, false, vec!["click:@e1".into()]),
+            stag.evaluate_turn_end(
+                3,
+                InputMode::DryRun,
+                false,
+                false,
+                false,
+                vec!["click:@e1".into()]
+            ),
             BudgetDecision::Stop(StopReason::StagnationLimitReached)
         );
 
@@ -459,11 +551,19 @@ mod tests {
         assert!(ctx.should_compact_history());
         assert!(ctx.record_context_tokens(100));
         assert_eq!(
-            ctx.evaluate_turn_end(1, InputMode::Background, true, false, true, vec!["a".into()]),
+            ctx.evaluate_turn_end(
+                1,
+                InputMode::Background,
+                true,
+                false,
+                true,
+                vec!["a".into()]
+            ),
             BudgetDecision::Stop(StopReason::ContextLimitReached)
         );
 
-        let mut unbounded = AdaptiveBudget::new(4, 12, 2, 500, 3).with_context_limit_enforced(false);
+        let mut unbounded =
+            AdaptiveBudget::new(4, 12, 2, 500, 3).with_context_limit_enforced(false);
         assert!(!unbounded.record_context_tokens(50_000));
         assert!(unbounded.should_compact_history());
         assert_eq!(

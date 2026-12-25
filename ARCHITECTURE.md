@@ -17,7 +17,6 @@ flowchart TB
     HUD --> THEME["sf-ui-theme (Constellation Tokens)"]
     HUD --> OV["sf-overlay (starfall-overlay)"]
     HUD --> OS["sf-os (macOS / Linux / Windows / Mock)"]
-    CLI --> OV
     CLI --> OS
 
     RT --> PERC["sf-perception"]
@@ -39,10 +38,10 @@ Every crate boundary has a single responsibility:
 - **`sf-protocol`**: Zero-I/O domain types (`UiTreeSnapshot`, `UiNode`, `ActionCommand`, `SafetyVerdict`, `PerceptionPacket`, `RunCheckpoint`, `SessionEvent`).
 - **`sf-os`**: Sole home of OS desktop APIs (Accessibility, screen capture, app/URL launch, un-minimize & focus settling, `<1 ms` window/point probes, chunked UTF-16 input). Includes `MockOsBackend` for deterministic headless tests across all 3 OSes.
 - **`sf-perception`**: Deterministic pure-Rust perception pipeline (AX normalization/hashing, semantic diff, pixel change gate, Retina 2×2 box downscaler, dirty-tile & zoomed JPEG encoding, Set-of-Mark badge rendering + Zero-AX 4×3 grid fallback, 42-group KO↔EN + spatial target resolver).
-- **`sf-safety`**: Fail-closed safety boundary (`SafetyGate`, `HeldGuard`, `KillSwitch`) with bilingual EN/KO irreversible-action rules and destructive shell filtering.
+- **`sf-safety`**: Fail-closed safety boundary (`SafetyGate`, `HeldGuard`, `KillSwitch`) with bilingual EN/KO irreversible-action rules and a static destructive-command denylist applied to shell commands and to typed or pasted text.
 - **`sf-engine`**: Pluggable planner drivers (`aether`, `codex`, `claude-code`, `gemini`, `antigravity`, `opencode`, `pi`, `ollama`, `vllm`, `demo`), Single-OAuth role resolution, cancellable NDJSON/SSE/ACP streaming, incremental line-command parser, and ranked delta prompts.
 - **`sf-overlay`**: Out-of-process lightweight visual HUD (`starfall-overlay`, `469 KB` on macOS) controlled over non-blocking NDJSON stdin so overlay animations run off the Rust hot path and clean up automatically on EOF or drop.
-- **`sf-runtime`**: Stateful execution engine (`StarfallBrain`, `RuntimeState`, `SkillCache`, `MemoStore`, `LocalDecider`, `AdaptiveBudget`, `CompletionGate`, `DisplayLockTable`, HTTP/WS router, MCP stdio server).
+- **`sf-runtime`**: Stateful execution engine (`StarfallBrain`, `RuntimeState`, `SkillCache`, `MemoStore`, `LocalDecider`, `AdaptiveBudget`, `CompletionGate`, `DisplayLockTable`, HTTP/WS router, MCP stdio server). The `auto` step profile picks `gui` or `browser` and never `shell`, which must be requested explicitly. `serve` refuses any non-loopback bind address.
 - **`sf-ui-theme` & `sf-hud`**: Pure-Rust Slint 1.19 (`backend-winit`, `renderer-femtovg`) floating conversation bar with live steering, expandable agent speech bubbles, pinned memos, and full-screen Constellation Layout A annotation across macOS, Linux, and Windows.
 - **`sf-cli`**: Unified CLI binary (`starfall`).
 
@@ -112,11 +111,11 @@ Inside `StarfallBrain::execute`, actions stream out of `EngineSession::plan_stre
 
 - **`starfall-overlay`**: Runs as an isolated macOS `NSApplicationActivationPolicyAccessory` helper binary communicating over non-blocking NDJSON stdin (`OverlayCommand::Show | Hide | Quit`).
   - Uses `NSWindowSharingNone` (invisible to screen capture) and `ignoresMouseEvents = YES` (zero focus or click stealing).
-  - Renders a breathing Constellation Gold (`#E9C46A`) perimeter border, target window outline, action highlight box, top status pill, and a sculpted **living Starfall Bot Cursor** with smooth 120Hz glide, click ripples, and 30Hz eye-tracking toward either the owner's live mouse cursor (`[NSEvent mouseLocation]`) or the HUD chat composer (`gaze: Option<Point>`).
+  - Renders a sculpted **living Starfall Bot Cursor** with smooth 120Hz glide, click ripples, and 30Hz eye-tracking toward either the owner's live mouse cursor (`[NSEvent mouseLocation]`) or the HUD chat composer (`gaze: Option<Point>`).
   - Timers invalidate immediately on `Hide`/`Quit` for 0% idle CPU, and `Run::drop` guarantees cleanup even on cancel or panic.
 - **`starfall-hud`**: Built on pure-Rust **Slint 1.19** (`backend-winit`, `renderer-femtovg`) with zero native C++ toolchain dependencies across macOS, Linux, and Windows:
   - **First-Run Setup**: A card window that polls permissions every 1.2 s, starts a native drag of `Starfall.app` on macOS, and glides into the bar. `--preview-onboarding` and `--preview-handoff` render sample data without starting an agent.
   - **Floating Chat + Live Steering**: Submit tasks when idle; type into the same composer mid-run to steer without restarting.
   - **Transparent Glass Capsule**: A frameless, always-on-top 560x56 bar whose empty regions show the live desktop; on macOS the desktop is blurred only behind painted capsules.
   - **Expandable Speech Bubbles**: The `byeol` face and message count toggle separate bubbles for replies, steps, and pinned memos; pins sync with `MemoStore`, and `SafetyGate` confirmations appear as their own card.
-  - **Full-Screen Layout A Annotation**: Covers the entire display with its frozen frame (or the live desktop when capture is unavailable), classifies light clicks (`<8 px`) as numbered point marks and drags (`>=8 px`) as region boxes (`#ff4f2b` pen + `#12213a` navy badges), positions a 320px opaque mark-list corner panel opposite the pointer, automatically dodges collisions across all 4 corners with a 12px margin, and sends structured `[Annotated Screen Context]` directly into Starfall.
+  - **Full-Screen Layout A Annotation**: Covers the entire display with its frozen frame (or the live desktop when capture is unavailable), classifies light clicks (`<8 px`) as numbered point marks and drags (`>=8 px`) as region boxes (`#ff4f2b` pen + `#12213a` navy badges), positions a 320px opaque mark-list corner panel that automatically dodges collisions across all 4 corners with a 12px margin, and sends structured `[Annotated Screen Context]` directly into Starfall.

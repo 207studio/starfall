@@ -9,7 +9,11 @@ pub const READINESS_TTL: Duration = Duration::from_secs(5);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const TAILSCALE_APP_BIN: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 pub const TAILSCALE_INSTALL_URL: &str = "https://tailscale.com/download/mac";
-const TAILSCALE_CLI_PATHS: [&str; 3] = ["/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale", "/usr/bin/tailscale"];
+const TAILSCALE_CLI_PATHS: [&str; 3] = [
+    "/opt/homebrew/bin/tailscale",
+    "/usr/local/bin/tailscale",
+    "/usr/bin/tailscale",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,7 +128,10 @@ pub fn parse_screen_lock_status(raw: &str) -> ScreenLockDelay {
     };
     let tail = &text[at + "screenlock".len()..];
     let tail = tail.lines().next().unwrap_or("").trim();
-    if tail.starts_with("is off") || tail.starts_with("delay is off") || tail.starts_with("delay is never") {
+    if tail.starts_with("is off")
+        || tail.starts_with("delay is off")
+        || tail.starts_with("delay is never")
+    {
         return ScreenLockDelay::Off;
     }
     if tail.starts_with("is immediate") || tail.starts_with("delay is immediate") {
@@ -136,7 +143,9 @@ pub fn parse_screen_lock_status(raw: &str) -> ScreenLockDelay {
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     match digits.parse::<u32>() {
         Ok(0) => ScreenLockDelay::Immediate,
-        Ok(seconds) if rest[digits.len()..].trim_start().starts_with("second") => ScreenLockDelay::Seconds(seconds),
+        Ok(seconds) if rest[digits.len()..].trim_start().starts_with("second") => {
+            ScreenLockDelay::Seconds(seconds)
+        }
         _ => ScreenLockDelay::Unknown,
     }
 }
@@ -145,7 +154,11 @@ fn launchctl_entry(raw: &str, service: &str) -> Option<bool> {
     let quoted = format!("\"{service}\"");
     raw.lines().find_map(|line| {
         let line = line.trim();
-        let rest = line.strip_prefix(&quoted)?.trim_start().strip_prefix("=>")?.trim();
+        let rest = line
+            .strip_prefix(&quoted)?
+            .trim_start()
+            .strip_prefix("=>")?
+            .trim();
         match rest {
             "enabled" | "false" => Some(true),
             "disabled" | "true" => Some(false),
@@ -291,7 +304,8 @@ fn lock_delay_label(delay: ScreenLockDelay) -> Option<String> {
 
 fn keep_awake_check(snap: &HostProbeSnapshot) -> ReadinessCheck {
     let sleeps = snap.sleep_minutes > Some(0);
-    let display_locks = snap.display_sleep_minutes > Some(0) && snap.screen_lock_delay != ScreenLockDelay::Off;
+    let display_locks =
+        snap.display_sleep_minutes > Some(0) && snap.screen_lock_delay != ScreenLockDelay::Off;
     let mut parts = Vec::new();
     if let Some(minutes) = snap.sleep_minutes.filter(|m| *m > 0) {
         parts.push(format!("{minutes}분 후 잠자기"));
@@ -310,17 +324,27 @@ fn keep_awake_check(snap: &HostProbeSnapshot) -> ReadinessCheck {
         ReadinessState::Ready
     };
     let guidance = match (sleeps, display_locks) {
-        (true, true) => "외출 전에 에너지 설정에서 자동 잠자기를 끄고, 잠금 화면 설정에서 화면 끄기 또는 암호 요구를 '안 함'으로 바꿔 주세요.",
+        (true, true) => {
+            "외출 전에 에너지 설정에서 자동 잠자기를 끄고, 잠금 화면 설정에서 화면 끄기 또는 암호 요구를 '안 함'으로 바꿔 주세요."
+        }
         (true, false) => "외출 전에 에너지 설정에서 자동 잠자기를 '안 함'으로 바꿔 주세요.",
-        (false, true) => "외출 전에 잠금 화면 설정에서 '비활성 상태일 때 디스플레이 끄기' 또는 '암호 요구'를 '안 함'으로 바꿔 주세요.",
-        (false, false) => "잠자기·화면 잠금 상태를 확인하지 못했어요. 잠금 화면 설정에서 화면 끄기를 '안 함'으로 확인해 주세요.",
+        (false, true) => {
+            "외출 전에 잠금 화면 설정에서 '비활성 상태일 때 디스플레이 끄기' 또는 '암호 요구'를 '안 함'으로 바꿔 주세요."
+        }
+        (false, false) => {
+            "잠자기·화면 잠금 상태를 확인하지 못했어요. 잠금 화면 설정에서 화면 끄기를 '안 함'으로 확인해 주세요."
+        }
     };
     check(CheckSpec {
         id: "keep_awake",
         group: ReadinessGroup::Away,
         state,
         label: "잠자기·화면 잠금",
-        value: if parts.is_empty() { "확인 불가".into() } else { parts.join(" · ") },
+        value: if parts.is_empty() {
+            "확인 불가".into()
+        } else {
+            parts.join(" · ")
+        },
         guidance: guidance.into(),
         setting_pane: Some("lock_screen"),
         required_before_leaving: true,
@@ -361,7 +385,11 @@ fn remote_access_check(snap: &HostProbeSnapshot) -> ReadinessCheck {
             "미설치",
             "Tailscale을 설치하고 로그인해 두면 외출 중에도 안정적으로 Mac에 접속할 수 있어요.",
         ),
-        (true, Some(false)) => (ReadinessState::Warning, "중지됨", "외출 전에 Tailscale 앱을 열고 연결을 켜 주세요."),
+        (true, Some(false)) => (
+            ReadinessState::Warning,
+            "중지됨",
+            "외출 전에 Tailscale 앱을 열고 연결을 켜 주세요.",
+        ),
         (true, None) => (
             ReadinessState::Warning,
             "확인 불가",
@@ -384,17 +412,31 @@ fn screen_locked_check(locked: bool) -> ReadinessCheck {
     check(CheckSpec {
         id: "screen_locked",
         group: ReadinessGroup::Live,
-        state: if locked { ReadinessState::Blocked } else { ReadinessState::Ready },
+        state: if locked {
+            ReadinessState::Blocked
+        } else {
+            ReadinessState::Ready
+        },
         label: "화면 잠금",
-        value: if locked { "잠금 화면" } else { "잠금 해제됨" }.into(),
-        guidance: "Mac 잠금을 해제해야 화면을 볼 수 있어요. 외출 전에는 화면을 잠그지 말고 나가 주세요.".into(),
+        value: if locked {
+            "잠금 화면"
+        } else {
+            "잠금 해제됨"
+        }
+        .into(),
+        guidance:
+            "Mac 잠금을 해제해야 화면을 볼 수 있어요. 외출 전에는 화면을 잠그지 말고 나가 주세요."
+                .into(),
         setting_pane: Some("lock_screen"),
         required_before_leaving: true,
     })
 }
 
 fn joined_labels<'a>(checks: impl Iterator<Item = &'a ReadinessCheck>) -> String {
-    checks.map(|c| c.label.as_str()).collect::<Vec<_>>().join(", ")
+    checks
+        .map(|c| c.label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn evaluate_readiness(perms: &PermissionState, snap: &HostProbeSnapshot) -> StarfallReadiness {
@@ -418,7 +460,10 @@ pub fn evaluate_readiness_for(
         checks.push(screen_sharing_check(snap));
         checks.push(remote_access_check(snap));
     }
-    let missing_count = checks.iter().filter(|c| c.state == ReadinessState::Blocked).count();
+    let missing_count = checks
+        .iter()
+        .filter(|c| c.state == ReadinessState::Blocked)
+        .count();
     let away_warnings = || {
         checks
             .iter()
@@ -505,12 +550,22 @@ impl SettingPane {
 
     pub fn url(self) -> Option<&'static str> {
         match self {
-            Self::ScreenRecording => Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"),
-            Self::Accessibility => Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
-            Self::InputMonitoring => Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"),
-            Self::LockScreen => Some("x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"),
+            Self::ScreenRecording => Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+            ),
+            Self::Accessibility => Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            ),
+            Self::InputMonitoring => {
+                Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+            }
+            Self::LockScreen => {
+                Some("x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension")
+            }
             Self::Energy => Some("x-apple.systempreferences:com.apple.Battery-Settings.extension"),
-            Self::ScreenSharing => Some("x-apple.systempreferences:com.apple.Sharing-Settings.extension?Services_ScreenSharing"),
+            Self::ScreenSharing => Some(
+                "x-apple.systempreferences:com.apple.Sharing-Settings.extension?Services_ScreenSharing",
+            ),
             Self::Tailscale => None,
         }
     }
@@ -529,7 +584,9 @@ pub fn open_setting_plan(
     tailscale_installed: bool,
 ) -> Result<Vec<&'static str>, Value> {
     if platform != "macos" {
-        return Err(json!({"ok": false, "opened": false, "pane": pane.id(), "note": "macOS 전용 설정 열기입니다."}));
+        return Err(
+            json!({"ok": false, "opened": false, "pane": pane.id(), "note": "macOS 전용 설정 열기입니다."}),
+        );
     }
     if pane == SettingPane::Tailscale && !tailscale_installed {
         return Err(json!({
@@ -582,7 +639,10 @@ pub async fn run_bounded(program: &Path, args: &[&str]) -> Option<String> {
     #[cfg(windows)]
     command.creation_flags(sf_engine::CREATE_NO_WINDOW);
     let child = command.spawn().ok()?;
-    let output = tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await.ok()?.ok()?;
+    let output = tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push('\n');
     text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -603,7 +663,11 @@ mod mac_session {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
-        fn CFStringCreateWithCString(alloc: *const c_void, text: *const c_char, encoding: u32) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            text: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
         fn CFBooleanGetValue(boolean: *const c_void) -> u8;
         fn CFGetTypeID(object: *const c_void) -> usize;
         fn CFBooleanGetTypeID() -> usize;
@@ -616,10 +680,16 @@ mod mac_session {
             if session.is_null() {
                 return false;
             }
-            let key = CFStringCreateWithCString(std::ptr::null(), c"CGSSessionScreenIsLocked".as_ptr(), UTF8);
+            let key = CFStringCreateWithCString(
+                std::ptr::null(),
+                c"CGSSessionScreenIsLocked".as_ptr(),
+                UTF8,
+            );
             let locked = !key.is_null() && {
                 let value = CFDictionaryGetValue(session, key);
-                !value.is_null() && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value) != 0
+                !value.is_null()
+                    && CFGetTypeID(value) == CFBooleanGetTypeID()
+                    && CFBooleanGetValue(value) != 0
             };
             if !key.is_null() {
                 CFRelease(key);
@@ -651,20 +721,31 @@ pub async fn probe_host_snapshot() -> HostProbeSnapshot {
     };
     let (pmset, lock, launchctl, tailscale_status) = tokio::join!(
         run_bounded(Path::new("/usr/bin/pmset"), &["-g"]),
-        run_bounded(Path::new("/usr/sbin/sysadminctl"), &["-screenLock", "status"]),
+        run_bounded(
+            Path::new("/usr/sbin/sysadminctl"),
+            &["-screenLock", "status"]
+        ),
         run_bounded(Path::new("/bin/launchctl"), &["print-disabled", "system"]),
         tailscale_probe,
     );
-    let (sleep_minutes, display_sleep_minutes) = pmset.as_deref().map(parse_pmset_output).unwrap_or((None, None));
+    let (sleep_minutes, display_sleep_minutes) = pmset
+        .as_deref()
+        .map(parse_pmset_output)
+        .unwrap_or((None, None));
     HostProbeSnapshot {
         platform: "macos".into(),
         screen_locked: is_macos_screen_locked(),
         sleep_minutes,
         display_sleep_minutes,
-        screen_lock_delay: lock.as_deref().map(parse_screen_lock_status).unwrap_or(ScreenLockDelay::Unknown),
+        screen_lock_delay: lock
+            .as_deref()
+            .map(parse_screen_lock_status)
+            .unwrap_or(ScreenLockDelay::Unknown),
         screen_sharing_enabled: launchctl.as_deref().and_then(parse_launchctl_disabled),
         tailscale_installed: tailscale.is_some(),
-        tailscale_running: tailscale_status.as_deref().and_then(parse_tailscale_status_json),
+        tailscale_running: tailscale_status
+            .as_deref()
+            .and_then(parse_tailscale_status_json),
     }
 }
 
@@ -697,8 +778,13 @@ impl ReadinessCache {
     async fn snapshot(&self) -> HostProbeSnapshot {
         #[cfg(any(test, feature = "test-support"))]
         {
-            self.probe_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let fixed = self.fixed_snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            self.probe_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fixed = self
+                .fixed_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Some(fixed) = fixed {
                 return fixed;
             }
@@ -726,7 +812,8 @@ impl ReadinessCache {
         }
         let (perms, snap) = tokio::join!(permissions, self.snapshot());
         let readiness = evaluate_readiness_for(&perms, &snap, host_app);
-        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), readiness.clone()));
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), readiness.clone()));
         readiness
     }
 
@@ -740,18 +827,27 @@ impl ReadinessCache {
 
     #[cfg(any(test, feature = "test-support"))]
     pub async fn launch(&self, args: &[&'static str]) -> Result<(), String> {
-        self.launched.lock().unwrap_or_else(|e| e.into_inner()).push(args.to_vec());
+        self.launched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(args.to_vec());
         Ok(())
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn launched(&self) -> Vec<Vec<&'static str>> {
-        self.launched.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.launched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn install_snapshot(&self, snap: HostProbeSnapshot) {
-        *self.fixed_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+        *self
+            .fixed_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snap);
         *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 

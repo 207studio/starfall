@@ -1,9 +1,7 @@
 use super::*;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sf_protocol::{
-    ActionCommand, DisplayInfo, InputMode, PermissionState, Point, UiTreeSnapshot,
-};
+use sf_protocol::{ActionCommand, DisplayInfo, InputMode, PermissionState, Point, UiTreeSnapshot};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,17 +93,37 @@ pub enum OsRpcRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OsRpcResponse {
-    Permissions { state: PermissionState },
-    Displays { displays: Vec<DisplayInfo> },
-    Windows { windows: Vec<WindowInfo> },
-    Tree { tree: UiTreeSnapshot },
-    Screen { frame: WireFrame },
-    Executed { outcome: ExecOutcome },
+    Permissions {
+        state: PermissionState,
+    },
+    Displays {
+        displays: Vec<DisplayInfo>,
+    },
+    Windows {
+        windows: Vec<WindowInfo>,
+    },
+    Tree {
+        tree: UiTreeSnapshot,
+    },
+    Screen {
+        frame: WireFrame,
+    },
+    Executed {
+        outcome: ExecOutcome,
+    },
     Ok,
-    Capabilities { probes: Vec<CapabilityProbe> },
-    WindowProbe { probe: Option<WindowProbe> },
-    Inspected { info: Option<BTreeMap<String, String>> },
-    Error { message: String },
+    Capabilities {
+        probes: Vec<CapabilityProbe>,
+    },
+    WindowProbe {
+        probe: Option<WindowProbe>,
+    },
+    Inspected {
+        info: Option<BTreeMap<String, String>>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 pub fn dispatch_rpc(backend: &dyn OsBackend, req: OsRpcRequest) -> OsRpcResponse {

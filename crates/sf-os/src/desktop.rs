@@ -19,6 +19,15 @@ fn area_to_black_out(window: Rect, whole_display: Rect, positions_known: bool) -
     }
 }
 
+fn focus_outcome(app: &str, moved: Result<bool>) -> Result<ExecOutcome> {
+    if !moved? {
+        return Ok(ExecOutcome::refused(format!("failed to focus {app}")));
+    }
+    let mut out = ExecOutcome::success("focus_app", None);
+    out.observed.insert("app".into(), app.into());
+    Ok(out)
+}
+
 #[derive(Default)]
 pub struct Desktop {
     seq: AtomicU64,
@@ -78,15 +87,10 @@ impl OsBackend for Desktop {
         let mut nodes: Vec<UiNode> =
             read(json!({"op":"tree","pid":w.pid,"limit":budget,"title":w.title}))?;
         nodes.truncate(budget);
-        for n in &mut nodes {
-            if n.secure {
-                n.value = None;
-            }
-        }
         let displays = self.displays()?;
         let d = displays
             .iter()
-            .find(|d| contains(display_rect(d), center(w.bounds)))
+            .find(|d| display_rect(d).contains(w.bounds.center()))
             .or_else(|| displays.first())
             .context("no display")?;
         snapshot(
@@ -141,36 +145,25 @@ impl OsBackend for Desktop {
                         out.observed.insert("app".into(), app.clone());
                         Ok(out)
                     }
-                    Err(err) => Ok(ExecOutcome::refused(format!(
-                        "failed to open {app}: {err}"
-                    ))),
+                    Err(err) => Ok(ExecOutcome::refused(format!("failed to open {app}: {err}"))),
                 };
             }
             FocusApp { app } => {
                 if app.trim().is_empty() {
                     return Ok(ExecOutcome::refused("application name is empty"));
                 }
-                if read::<bool>(json!({"op":"focus_app","app":app})).unwrap_or(false) {
-                    let mut out = ExecOutcome::success("focus_app", None);
-                    out.observed.insert("app".into(), app.clone());
-                    return Ok(out);
-                }
-                return match launch_app(app) {
-                    Ok(()) => {
-                        let mut out = ExecOutcome::success("focus_app", None);
-                        out.observed.insert("app".into(), app.clone());
-                        Ok(out)
-                    }
-                    Err(err) => Ok(ExecOutcome::refused(format!(
-                        "failed to focus {app}: {err}"
-                    ))),
-                };
+                return focus_outcome(app, read(json!({"op":"focus_app","app":app})));
             }
             OpenUrl { url } => {
-return match open_url(url) {
+                let Some(url) = OpenableUrl::parse(url) else {
+                    return Ok(ExecOutcome::refused(
+                        "http, https, mailto 주소만 열 수 있어요",
+                    ));
+                };
+                return match open_url(&url) {
                     Ok(()) => {
                         let mut out = ExecOutcome::success("open_url", None);
-                        out.observed.insert("url".into(), url.clone());
+                        out.observed.insert("url".into(), url.as_str().into());
                         Ok(out)
                     }
                     Err(err) => Ok(ExecOutcome::refused(format!("failed to open URL: {err}"))),
@@ -209,6 +202,7 @@ return match open_url(url) {
             "title": target_win.as_ref().map_or("", |w| w.title.as_str()),
             "action": cmd,
             "mode": mode,
+            "entry": TextEntry::for_node(node),
         });
         if let Some((index, n)) = resolved {
             let w = target_win
@@ -282,6 +276,22 @@ return match open_url(url) {
         }
         Ok(ExecOutcome::success(&via, point))
     }
+    fn window_positions_are_known(&self) -> bool {
+        window_positions_are_known()
+    }
+    fn keyboard_focus(&self) -> Result<WindowInfo> {
+        self.windows(None)?
+            .into_iter()
+            .find(|w| w.is_target)
+            .context("keyboard focus is unavailable")
+    }
+    fn cursor_point(&self) -> Result<Point> {
+        ensure!(
+            window_positions_are_known(),
+            "cursor position is unavailable"
+        );
+        read(json!({"op":"cursor"}))
+    }
     fn capability_probes(&self) -> Vec<CapabilityProbe> {
         platform::capability_probes()
     }
@@ -324,6 +334,15 @@ return match open_url(url) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_focus_is_refused_and_a_bridge_error_stays_an_error() -> Result<()> {
+        assert!(focus_outcome("Editor", Ok(true))?.ok);
+        let refused = focus_outcome("Editor", Ok(false))?;
+        assert!(!refused.ok && refused.via == "blocked");
+        assert!(focus_outcome("Editor", Err(anyhow::anyhow!("no bridge"))).is_err());
+        Ok(())
+    }
 
     #[test]
     fn an_excluded_window_of_unknown_position_blacks_out_the_whole_display() {

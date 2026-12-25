@@ -1,5 +1,7 @@
-use crate::{app_behind_the_bar, choose_engine, composer_gaze, display_layout, display_rect};
+use crate::launch::{Launch, LaunchState};
+use crate::{Emit, app_behind_the_bar, composer_gaze, display_layout, display_rect, kept_draft};
 use anyhow::Result;
+use sf_engine::select_engine;
 use sf_hud::annotate::{AnnotationMark, annotation_has_content, format_annotation_prompt};
 use sf_hud::bubbles::{PinRequest, pin_request};
 use sf_hud::core_link::{
@@ -8,7 +10,7 @@ use sf_hud::core_link::{
 };
 use sf_hud::state::{
     HudAction, HudChatMessage, HudConnection, HudController, HudFrame, HudLaunchConfig,
-    HudMemoKind, HudRunPhase, HudRunSnapshot, HudState, HudUpdate, describe_command,
+    HudRunPhase, HudRunSnapshot, HudState, HudUpdate,
 };
 use sf_hud::{HudEventSender, HudShield, native};
 use sf_os::OsBackend;
@@ -17,8 +19,8 @@ use sf_protocol::{
     ActionCommand, DisplayInfo, DoctorReport, Point, Rect, RunState, SafetyAction, SessionEvent,
 };
 use sf_runtime::DispatchShield;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -28,20 +30,8 @@ const AUTH_REQUIRED: &str = "Core 인증이 필요해요. Constellation 앱에�
 const STOP_BEFORE_QUIT_FAILED: &str =
     "작업을 중지하지 못해 종료하지 않았어요. 한 번 더 종료하면 작업을 남겨 두고 HUD만 닫아요.";
 
-type Emit = Arc<dyn Fn(HudUpdate) + Send + Sync>;
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn memo_kind_name(kind: HudMemoKind) -> &'static str {
-    match kind {
-        HudMemoKind::Pinned => "pinned",
-        HudMemoKind::Discovery => "finding",
-        HudMemoKind::Annotation => "annotation",
-        HudMemoKind::Steer => "steer",
-        HudMemoKind::Note => "note",
-    }
 }
 
 fn pointer_points(command: &ActionCommand) -> Option<Vec<Point>> {
@@ -78,6 +68,49 @@ fn releases_shield(event: &SessionEvent) -> bool {
     }
 }
 
+#[derive(Default)]
+struct PendingShield {
+    points: Option<Vec<Point>>,
+    awaiting_approval: bool,
+}
+
+impl PendingShield {
+    fn follow(&mut self, event: &SessionEvent) -> Option<Vec<Point>> {
+        match event {
+            SessionEvent::CommandPlanned { command, .. } => {
+                *self = Self {
+                    points: pointer_points(command),
+                    awaiting_approval: false,
+                };
+                return self.points.clone();
+            }
+            SessionEvent::StatusChanged { status } => return self.enter(status.state),
+            SessionEvent::CommandExecuted { .. } | SessionEvent::Killed { .. } => self.clear(),
+            SessionEvent::SafetyChecked { verdict, .. } if verdict.action == SafetyAction::Deny => {
+                self.clear();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn enter(&mut self, state: RunState) -> Option<Vec<Point>> {
+        match state {
+            RunState::NeedsConfirmation => self.awaiting_approval = true,
+            RunState::Running if std::mem::take(&mut self.awaiting_approval) => {
+                return self.points.clone();
+            }
+            RunState::Running | RunState::NeedsHumanInput => {}
+            _ => self.clear(),
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 struct Desktop {
     backend: Arc<dyn OsBackend>,
     overlay: OverlayHandle,
@@ -102,9 +135,9 @@ struct CoreShared {
     commands: UnboundedSender<String>,
     run_id: Mutex<Option<String>>,
     ended_run_id: Mutex<Option<String>>,
-    launch_gate: Mutex<()>,
-    launching: AtomicUsize,
-    generation: AtomicU64,
+    launches: Arc<LaunchState>,
+    pending_shield: Mutex<PendingShield>,
+    reported: Mutex<Option<String>>,
     engines: Mutex<Option<DoctorReport>>,
     display: Mutex<Rect>,
     pointer: Mutex<Option<Point>>,
@@ -133,8 +166,18 @@ impl CoreShared {
         }
     }
 
-    fn stopped_since(&self, generation: u64) -> bool {
-        self.generation.load(Ordering::SeqCst) != generation
+    fn report_unreadable(&self, reason: String) {
+        if lock(&self.reported).replace(reason.clone()).as_ref() != Some(&reason) {
+            self.say(format!(
+                "Core가 보낸 상태를 읽지 못해 화면은 그대로 뒀어요. {reason}"
+            ));
+        }
+    }
+
+    fn raise_shield(&self, points: Option<Vec<Point>>) {
+        if let Some(points) = points {
+            self.shield.raise_until(&points, SHIELD_LIMIT);
+        }
     }
 
     fn settle_draft(&self, draft: Option<u64>, delivered: bool) {
@@ -150,7 +193,18 @@ impl CoreShared {
         let known = lock(&self.engines).clone();
         known
             .or_else(|| self.client.fetch_doctor().ok())
-            .map_or((None, None), |report| choose_engine(&report, None, true))
+            .map_or((None, None), |report| {
+                let chosen = select_engine(
+                    &report.engines,
+                    report.recommended_engine.as_deref(),
+                    None,
+                    true,
+                );
+                (
+                    chosen.engine.map(str::to_string),
+                    chosen.model.map(str::to_string),
+                )
+            })
     }
 
     fn started(&self, answer: &serde_json::Value) {
@@ -161,31 +215,25 @@ impl CoreShared {
         }
     }
 
-    fn launch(&self, job: Job) {
+    fn launch(&self, job: Job, launch: Launch) {
         let (engine, model) = self.engine_for(job.fast);
-        let outcome = {
-            let _gate = lock(&self.launch_gate);
-            if self.stopped_since(job.generation) {
-                None
-            } else {
-                let sent = self.client.target_display(job.display_id).and_then(|()| {
-                    self.client.run_task(&RunRequest {
-                        task: &job.text,
-                        marks: &job.marks,
-                        display: job.display,
-                        annotated: job.draft.is_some(),
-                        fast: job.fast,
-                        engine,
-                        model,
-                    })
-                });
-                if let Ok(answer) = &sent {
-                    self.started(answer);
-                }
-                Some(sent)
+        let outcome = launch.admit(|| {
+            let sent = self.client.target_display(job.display_id).and_then(|()| {
+                self.client.run_task(&RunRequest {
+                    task: &job.text,
+                    marks: &job.marks,
+                    display: job.display,
+                    annotated: job.draft.is_some(),
+                    fast: job.fast,
+                    engine,
+                    model,
+                })
+            });
+            if let Ok(answer) = &sent {
+                self.started(answer);
             }
-        };
-        self.launching.fetch_sub(1, Ordering::SeqCst);
+            sent
+        });
         match outcome {
             Some(Ok(_)) => self.settle_draft(job.draft, true),
             Some(Err(err)) => {
@@ -207,22 +255,23 @@ impl CoreShared {
     }
 
     fn steer(&self, job: Job) {
-        drop(lock(&self.launch_gate));
-        if self.stopped_since(job.generation) {
+        if !self.launches.current_after_gate(job.generation) {
             self.settle_draft(job.draft, false);
             return;
         }
         let known = lock(&self.run_id).clone();
-        let run_id = known.or_else(|| {
-            self.client
-                .fetch_snapshot()
-                .ok()
-                .filter(HudRunSnapshot::is_live)
-                .and_then(|snapshot| snapshot.controllable_run_id())
-        });
+        let run_id = match known {
+            Some(run_id) => Ok(Some(run_id)),
+            None => self.client.fetch_snapshot().map(|snapshot| {
+                snapshot
+                    .controllable_run_id()
+                    .filter(|_| snapshot.is_live())
+            }),
+        };
         let failure = match run_id {
-            None => Some("진행 중인 작업을 찾지 못했어요".to_string()),
-            Some(run_id) => self
+            Err(err) => Some(err.to_string()),
+            Ok(None) => Some("진행 중인 작업을 찾지 못했어요".to_string()),
+            Ok(Some(run_id)) => self
                 .client
                 .steer(
                     &run_id,
@@ -243,21 +292,15 @@ impl CoreShared {
         }
     }
 
-    fn resume(&self, generation: u64) {
-        let outcome = {
-            let _gate = lock(&self.launch_gate);
-            if self.stopped_since(generation) {
-                None
-            } else {
-                let run_id = lock(&self.run_id).clone();
-                let resumed = self.client.resume(run_id.as_deref());
-                if let Ok(answer) = &resumed {
-                    self.started(answer);
-                }
-                Some(resumed)
+    fn resume(&self, launch: Launch) {
+        let outcome = launch.admit(|| {
+            let run_id = lock(&self.run_id).clone();
+            let resumed = self.client.resume(run_id.as_deref());
+            if let Ok(answer) = &resumed {
+                self.started(answer);
             }
-        };
-        self.launching.fetch_sub(1, Ordering::SeqCst);
+            resumed
+        });
         if let Some(Err(err)) = outcome {
             self.emit(HudUpdate::SetPhase {
                 phase: HudRunPhase::Paused,
@@ -268,25 +311,24 @@ impl CoreShared {
     }
 
     fn halt(&self) -> std::result::Result<(), String> {
-        let _gate = match self.launch_gate.try_lock() {
-            Ok(gate) => gate,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
+        self.launches.stop(
+            || {
                 let _ = self.client.stop();
-                lock(&self.launch_gate)
-            }
-        };
-        if self.client.stop().map_err(|err| err.to_string())? {
-            return Ok(());
-        }
-        let snapshot = self
-            .client
-            .fetch_snapshot()
-            .map_err(|err| err.to_string())?;
-        if snapshot.is_live() {
-            return Err("Core에서 작업이 아직 실행 중이에요".to_string());
-        }
-        Ok(())
+            },
+            || {
+                if self.client.stop().map_err(|err| err.to_string())? {
+                    return Ok(());
+                }
+                let snapshot = self
+                    .client
+                    .fetch_snapshot()
+                    .map_err(|err| err.to_string())?;
+                if snapshot.is_live() {
+                    return Err("Core에서 작업이 아직 실행 중이에요".to_string());
+                }
+                Ok(())
+            },
+        )
     }
 
     fn stop(&self) {
@@ -295,6 +337,7 @@ impl CoreShared {
         match halted {
             Ok(()) => {
                 *lock(&self.run_id) = None;
+                lock(&self.pending_shield).clear();
                 self.stand_down();
                 self.emit(HudUpdate::StopConfirmed);
                 if quitting {
@@ -318,7 +361,12 @@ impl CoreShared {
             self.hand_keyboard_back();
         }
         match self.client.confirm(&id, allow) {
-            Ok(()) => self.emit(HudUpdate::ConfirmAnswered { id, allow }),
+            Ok(()) => {
+                if !allow {
+                    lock(&self.pending_shield).clear();
+                }
+                self.emit(HudUpdate::ConfirmAnswered { id, allow });
+            }
             Err(err) => {
                 self.emit(HudUpdate::ConfirmFailed {
                     id,
@@ -373,15 +421,25 @@ impl CoreShared {
     }
 
     fn resync(&self) {
-        if let Ok(snapshot) = self.client.fetch_snapshot() {
-            self.restore(snapshot);
+        match self.client.fetch_snapshot() {
+            Ok(snapshot) => self.restore(snapshot),
+            Err(err) if err.is_unreadable_status() => self.report_unreadable(err.to_string()),
+            Err(_) => {}
         }
     }
 
     fn restore(&self, snapshot: HudRunSnapshot) {
-        if self.launching.load(Ordering::SeqCst) > 0 && !snapshot.is_live() {
+        if self.launches.pending() && !snapshot.is_live() {
             return;
         }
+        let raise = match &snapshot.run {
+            Some(run) => lock(&self.pending_shield).enter(run.state),
+            None => {
+                lock(&self.pending_shield).clear();
+                None
+            }
+        };
+        self.raise_shield(raise);
         let current = snapshot.controllable_run_id();
         if current.is_none()
             && let Some(run) = &snapshot.run
@@ -408,8 +466,7 @@ impl CoreShared {
         if !ends_run(event) || lock(&self.run_id).as_ref() == Some(&status.run_id) {
             return false;
         }
-        self.launching.load(Ordering::SeqCst) == 0
-            || lock(&self.ended_run_id).as_ref() == Some(&status.run_id)
+        !self.launches.pending() || lock(&self.ended_run_id).as_ref() == Some(&status.run_id)
     }
 
     fn track(&self, event: &SessionEvent) {
@@ -430,24 +487,21 @@ impl CoreShared {
         if releases_shield(event) {
             self.shield.lower();
         }
+        let raise = lock(&self.pending_shield).follow(event);
+        self.raise_shield(raise);
         match event {
             SessionEvent::CommandPlanned { command, .. } => {
-                let points = pointer_points(command);
-                if let Some(points) = &points {
-                    self.shield.raise_until(points, SHIELD_LIMIT);
-                }
-                if let Some(point) = points.and_then(|points| points.last().copied()) {
+                if let Some(point) =
+                    pointer_points(command).and_then(|points| points.last().copied())
+                {
                     *lock(&self.pointer) = Some(point);
                 }
-                self.show_overlay(OverlayPhase::Acting, &describe_command(command));
+                self.show_overlay(OverlayPhase::Acting);
             }
             SessionEvent::StatusChanged { status } => match status.state {
-                RunState::Running => self.show_overlay(OverlayPhase::Thinking, "생각 중..."),
-                RunState::NeedsConfirmation => {
-                    self.show_overlay(OverlayPhase::Confirming, "확인 대기");
-                }
-                RunState::NeedsHumanInput => {
-                    self.show_overlay(OverlayPhase::Confirming, "직접 입력 대기");
+                RunState::Running => self.show_overlay(OverlayPhase::Thinking),
+                RunState::NeedsConfirmation | RunState::NeedsHumanInput => {
+                    self.show_overlay(OverlayPhase::Confirming);
                 }
                 _ => self.stand_down(),
             },
@@ -456,27 +510,11 @@ impl CoreShared {
         }
     }
 
-    fn show_overlay(&self, phase: OverlayPhase, label: &str) {
+    fn show_overlay(&self, phase: OverlayPhase) {
         let pointer = *lock(&self.pointer);
-        self.desktop.overlay.show_bot(
-            *lock(&self.display),
-            None,
-            None,
-            pointer,
-            false,
-            None,
-            phase,
-            format!("STARFALL · {label}"),
-            0,
-        );
-    }
-}
-
-fn kept_draft(draft: Option<u64>) -> &'static str {
-    if draft.is_some() {
-        " 그린 표시는 남아 있으니 화면 주석을 다시 열어 보내 주세요."
-    } else {
-        ""
+        self.desktop
+            .overlay
+            .show_bot(*lock(&self.display), pointer, false, None, phase);
     }
 }
 
@@ -505,6 +543,7 @@ fn on_link(shared: &Arc<CoreShared>, event: CoreLinkEvent) {
             }
         }
         CoreLinkEvent::Snapshot(snapshot) => shared.restore(snapshot),
+        CoreLinkEvent::Unreadable(reason) => shared.report_unreadable(reason),
         CoreLinkEvent::Rejected(reason) => {
             let detail = if reason.is_empty() {
                 "이미 끝난 요청일 수 있어요."
@@ -578,9 +617,9 @@ impl CoreHudController {
             commands,
             run_id: Mutex::new(None),
             ended_run_id: Mutex::new(None),
-            launch_gate: Mutex::new(()),
-            launching: AtomicUsize::new(0),
-            generation: AtomicU64::new(0),
+            launches: Arc::default(),
+            pending_shield: Mutex::default(),
+            reported: Mutex::new(None),
             engines: Mutex::new(None),
             display: Mutex::new(display_bounds),
             pointer: Mutex::new(None),
@@ -631,15 +670,15 @@ impl CoreHudController {
             display_id: core_display_id(&self.displays, state.display_bounds),
             fast: state.fast_mode,
             draft: None,
-            generation: self.shared.generation.load(Ordering::SeqCst),
+            generation: self.shared.launches.generation(),
         }
     }
 
     fn dispatch_launch(&self, job: Job) {
-        self.shared.launching.fetch_add(1, Ordering::SeqCst);
+        let launch = self.shared.launches.begin();
         self.background(move |shared| {
             shared.hand_keyboard_back();
-            shared.launch(job);
+            shared.launch(job, launch);
         });
     }
 
@@ -652,7 +691,7 @@ impl CoreHudController {
 
     fn dispatch_stop(&self, state: &mut HudState) {
         if state.begin_stop() {
-            self.shared.generation.fetch_add(1, Ordering::SeqCst);
+            self.shared.launches.cancel();
             self.background(CoreShared::stop);
         }
     }
@@ -689,11 +728,10 @@ impl HudController for CoreHudController {
                     return;
                 }
                 state.apply_local_action(&action);
-                self.shared.launching.fetch_add(1, Ordering::SeqCst);
-                let generation = self.shared.generation.load(Ordering::SeqCst);
+                let launch = self.shared.launches.begin();
                 self.background(move |shared| {
                     shared.hand_keyboard_back();
-                    shared.resume(generation);
+                    shared.resume(launch);
                 });
             }
             HudAction::Confirm { id, allow } => {
@@ -708,15 +746,6 @@ impl HudController for CoreHudController {
                 if state.begin_handoff_answer(&request_id) {
                     self.background(move |shared| shared.answer_handoff(request_id, completed));
                 }
-            }
-            HudAction::AddMemo { ref text, kind } => {
-                let text = text.clone();
-                state.apply_local_action(&action);
-                self.background(move |shared| {
-                    if let Err(err) = shared.client.add_memory(memo_kind_name(kind), &text) {
-                        shared.say(format!("메모를 저장하지 못했어요. {err}"));
-                    }
-                });
             }
             HudAction::TogglePinBubble { ref id } => match pin_request(state, id) {
                 Some(PinRequest::Create { message_id, text }) => {
@@ -780,6 +809,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -959,7 +989,7 @@ mod tests {
             }
         });
         let shared = Arc::clone(&rig.controller.shared);
-        let gate = lock(&shared.launch_gate);
+        let gate = shared.launches.hold();
         rig.act(HudAction::RunTask {
             task: "잘못 보냄".into(),
             fast: false,
@@ -968,7 +998,7 @@ mod tests {
         drop(gate);
         rig.apply_until(|update| *update == HudUpdate::StopConfirmed);
         assert_eq!(rig.state.phase, HudRunPhase::Idle);
-        while shared.launching.load(Ordering::SeqCst) > 0 {
+        while shared.launches.pending() {
             std::thread::yield_now();
         }
         assert!(rig.posted("run").is_empty());
@@ -1136,7 +1166,7 @@ mod tests {
         assert_eq!(rig.state.phase, HudRunPhase::Paused);
         rig.act(HudAction::ResumeRun);
         assert!(rig.state.phase.is_active());
-        while shared.launching.load(Ordering::SeqCst) > 0 {
+        while shared.launches.pending() {
             std::thread::yield_now();
         }
         assert_eq!(
@@ -1177,5 +1207,69 @@ mod tests {
             CORE_PRIMARY_DISPLAY_ID
         );
         assert_eq!(core_display_id(&displays, display_rect(&displays[1])), 7);
+    }
+
+    fn verdict(action: SafetyAction) -> SessionEvent {
+        SessionEvent::SafetyChecked {
+            seq: 1,
+            verdict: sf_protocol::SafetyVerdict {
+                action,
+                rule_id: String::new(),
+                risk_score: 0.0,
+                reason: String::new(),
+                effect_class: None,
+                elapsed_us: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn the_shield_comes_back_once_after_approval_and_never_after_the_command_is_over() {
+        let click = SessionEvent::CommandPlanned {
+            seq: 1,
+            command: ActionCommand::DoubleClick { x: 3, y: 4 },
+        };
+        let planned = Some(vec![Point { x: 3, y: 4 }]);
+        let mut pending = PendingShield::default();
+        assert_eq!(pending.follow(&click), planned);
+        assert_eq!(pending.enter(RunState::Running), None);
+        assert_eq!(pending.enter(RunState::NeedsConfirmation), None);
+        assert_eq!(pending.enter(RunState::Running), planned);
+        assert_eq!(pending.enter(RunState::Running), None);
+
+        for over in [
+            verdict(SafetyAction::Deny),
+            SessionEvent::StatusChanged {
+                status: serde_json::from_value(run_json("run-1", "stopped")).unwrap(),
+            },
+            SessionEvent::Killed {
+                reason: String::new(),
+            },
+        ] {
+            pending.follow(&click);
+            pending.enter(RunState::NeedsConfirmation);
+            pending.follow(&over);
+            assert_eq!(pending.enter(RunState::Running), None, "{over:?}");
+        }
+    }
+
+    #[test]
+    fn a_status_core_cannot_be_read_from_keeps_the_run_and_fails_the_stop() {
+        let mut rig = Rig::new(|line, _| {
+            if line.ends_with("/stop") {
+                (200, json!({"ok": true, "stopped": false}))
+            } else {
+                let mut run = run_json("run-1", "running");
+                run["mode"] = json!("guide");
+                (200, json!({ "run": run }))
+            }
+        });
+        rig.running();
+        rig.controller.shared.resync();
+        rig.apply_until(|update| matches!(update, HudUpdate::PushMessage(_)));
+        assert_eq!(rig.state.phase, HudRunPhase::Acting);
+        rig.act(HudAction::Stop);
+        rig.apply_until(|update| matches!(update, HudUpdate::StopFailed { .. }));
+        assert_eq!(rig.state.phase, HudRunPhase::Acting);
     }
 }

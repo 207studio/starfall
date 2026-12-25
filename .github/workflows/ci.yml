@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,9 +25,9 @@ jobs:
           - os: linux
             runs_on: ubuntu-latest
           - os: macos
-            runs_on: [self-hosted, macOS, mac-mini]
+            runs_on: macos-latest
           - os: windows
-            runs_on: [self-hosted, Windows, workstation]
+            runs_on: windows-latest
     runs-on: ${{ matrix.runs_on }}
     steps:
       - uses: actions/checkout@v7

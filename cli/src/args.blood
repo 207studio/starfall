@@ -1,0 +1,166 @@
+namespace cli
+
+pub const VERSION: str = "0.6.0"
+
+@derive(std.Eq, std.Show)
+pub enum CliCommand {
+    Version,
+    Help,
+    Doctor { json: bool },
+    Observe { json: bool },
+    Run {
+        goal: str,
+        mode: protocol.InputMode,
+        allow_reflex: bool,
+    },
+    Serve {
+        host: str,
+        port: u16,
+        web_dir: str,
+        overlay_bin: str,
+    },
+    Mcp {
+        overlay_bin: str,
+    },
+    OverlayTest,
+    Invalid { message: str },
+}
+
+priv fn parse_u16(text: str) -> Option<u16> {
+    if text.is_empty() { return .None }
+    let bytes = std.bytes.of_str(text)
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10 + (b - 48u8).to_u64()
+        if acc > 65535 { return .None }
+        i = i + 1
+    }
+    .Some(acc.to_u16())
+}
+
+pub fn parse_mode(text: str) -> Option<protocol.InputMode> {
+    if text == "drive" { return .Some(.Drive) }
+    if text == "background" { return .Some(.Background) }
+    if text == "guide" { return .Some(.Guide) }
+    if text == "dry_run" || text == "dry-run" { return .Some(.DryRun) }
+    .None
+}
+
+pub fn parse_args(args: Vec<str>) -> CliCommand {
+    if args.is_empty() { return .Help }
+    let cmd = args[0]
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return .Version
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return .Help
+    }
+    if cmd == "overlay-test" {
+        return .OverlayTest
+    }
+    if cmd == "doctor" {
+        let json = false
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--json" { json = true }
+            i = i + 1
+        }
+        return .Doctor { json: json }
+    }
+    if cmd == "observe" {
+        let json = false
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--json" { json = true }
+            i = i + 1
+        }
+        return .Observe { json: json }
+    }
+    if cmd == "run" {
+        let goal = ""
+        let mode = protocol.InputMode.Drive
+        let allow_reflex = true
+        let i: u64 = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--mode" && i + 1 < args.len() {
+                if parse_mode(args[i + 1]) is .Some(m) {
+                    mode = m
+                } else {
+                    return .Invalid { message: "unknown mode: ${args[i + 1]}" }
+                }
+                i = i + 2
+                continue
+            }
+            if arg == "--no-reflex" {
+                allow_reflex = false
+                i = i + 1
+                continue
+            }
+            if !goal.is_empty() { goal.push(" ") }
+            goal.push(arg)
+            i = i + 1
+        }
+        if goal.is_empty() {
+            return .Invalid { message: "run requires a goal" }
+        }
+        return .Run { goal: goal, mode: mode, allow_reflex: allow_reflex }
+    }
+    if cmd == "serve" {
+        let host = "127.0.0.1"
+        let port: u16 = 4317
+        let web_dir = "web"
+        let overlay_bin = ""
+        let i: u64 = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--host" && i + 1 < args.len() {
+                host = args[i + 1].clone()
+                i = i + 2
+                continue
+            }
+            if arg == "--port" && i + 1 < args.len() {
+                if parse_u16(args[i + 1]) is .Some(p) {
+                    port = p
+                } else {
+                    return .Invalid { message: "invalid port: ${args[i + 1]}" }
+                }
+                i = i + 2
+                continue
+            }
+            if arg == "--web-dir" && i + 1 < args.len() {
+                web_dir = args[i + 1].clone()
+                i = i + 2
+                continue
+            }
+            if arg == "--overlay-bin" && i + 1 < args.len() {
+                overlay_bin = args[i + 1].clone()
+                i = i + 2
+                continue
+            }
+            return .Invalid { message: "unknown serve option: ${arg}" }
+        }
+        return .Serve { host: host, port: port, web_dir: web_dir, overlay_bin: overlay_bin }
+    }
+    if cmd == "mcp" {
+        let overlay_bin = ""
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--overlay-bin" && i + 1 < args.len() {
+                overlay_bin = args[i + 1].clone()
+                i = i + 2
+                continue
+            }
+            return .Invalid { message: "unknown mcp option: ${args[i]}" }
+        }
+        return .Mcp { overlay_bin: overlay_bin }
+    }
+    .Invalid { message: "unknown command: ${cmd}" }
+}
+
+pub fn usage_text() -> str {
+    "starfall ${VERSION} (blood 0.0.22)\n\nUsage:\n  starfall version\n  starfall doctor [--json]\n  starfall observe [--json]\n  starfall run <goal> [--mode drive|background|guide|dry_run] [--no-reflex]\n  starfall serve [--host 127.0.0.1] [--port 4317] [--web-dir web] [--overlay-bin PATH]\n  starfall mcp [--overlay-bin PATH]\n  starfall overlay-test\n"
+}

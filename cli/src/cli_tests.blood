@@ -1,0 +1,33 @@
+namespace cli
+
+test "parse_args handles all subcommands and flags" {
+    assert parse_args([]) == .Help
+    assert parse_args(["--version"]) == .Version
+    assert parse_args(["doctor", "--json"]) == .Doctor { json: true }
+    assert parse_args(["observe"]) == .Observe { json: false }
+    assert parse_args(["run", "scroll", "down", "--mode", "background", "--no-reflex"]) == .Run {
+        goal: "scroll down",
+        mode: .Background,
+        allow_reflex: false,
+    }
+    assert parse_args(["serve", "--port", "4400", "--host", "127.0.0.1"]) == .Serve {
+        host: "127.0.0.1",
+        port: 4400,
+        web_dir: "web",
+        overlay_bin: "",
+    }
+    assert parse_args(["mcp", "--overlay-bin", "/tmp/ov"]) == .Mcp { overlay_bin: "/tmp/ov" }
+    assert parse_args(["overlay-test"]) == .OverlayTest
+    assert parse_args(["serve", "--port", "99999"]) is .Invalid { .. }
+    assert parse_args(["run"]) is .Invalid { .. }
+}
+
+test "overlay_smoke_lines emit valid ndjson commands" {
+    let lines = overlay_smoke_lines()
+    assert lines.len() == 5
+    assert lines[0].contains(r#""type":"summon""#)
+    assert lines[1].contains(r#""type":"show""#)
+    assert lines[2].contains(r#""type":"guide""#)
+    assert lines[3].contains(r#""type":"hide""#)
+    assert lines[4].contains(r#""type":"quit""#)
+}

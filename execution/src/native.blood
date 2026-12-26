@@ -1,0 +1,417 @@
+namespace execution
+
+priv const BRIDGE_TIMEOUT_NS: u64 = 30_000_000_000
+priv const SHELL_TIMEOUT_NS: u64 = 120_000_000_000
+priv const SHELL_DETAIL_LIMIT: u64 = 65536
+
+@derive(std.Json)
+priv struct BridgeFailure {
+    ok: bool,
+    error: str,
+    detail: str = "",
+}
+
+@derive(std.Json)
+priv struct NoArgs {}
+
+@derive(std.Json)
+priv struct ClickArgs {
+    x: i32,
+    y: i32,
+    button: protocol.MouseButton,
+    clicks: u32,
+}
+
+@derive(std.Json)
+priv struct PointArgs {
+    x: i32,
+    y: i32,
+}
+
+@derive(std.Json)
+priv struct DragArgs {
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+}
+
+@derive(std.Json)
+priv struct ScrollArgs {
+    dx: i32,
+    dy: i32,
+    @std.Json(omit_empty: true) x: Option<i32> = Option.None,
+    @std.Json(omit_empty: true) y: Option<i32> = Option.None,
+}
+
+@derive(std.Json)
+priv struct TypeArgs {
+    text: str,
+    submit: bool,
+}
+
+@derive(std.Json)
+priv struct PasteArgs {
+    text: str,
+}
+
+@derive(std.Json)
+priv struct KeyArgs {
+    keys: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct AppArgs {
+    app_name: str,
+}
+
+@derive(std.Json)
+priv struct UrlArgs {
+    url: str,
+}
+
+@derive(std.Json)
+priv struct AxActionArgs {
+    node_id: str,
+    action: str,
+}
+
+@derive(std.Json)
+priv struct AxValueArgs {
+    node_id: str,
+    value: str,
+}
+
+priv fn bridge_error(failure: BridgeFailure) -> OsError {
+    let detail = "${failure.error}: ${failure.detail}"
+    if failure.error == "permission_denied" {
+        OsError.PermissionDenied { what: failure.detail.clone() }
+    } else if failure.error == "target_not_found" {
+        OsError.TargetNotFound { target: failure.detail.clone() }
+    } else if failure.error == "unsupported" || failure.error == "unknown_op" {
+        OsError.Unsupported { detail: detail }
+    } else {
+        OsError.Failed { message: detail }
+    }
+}
+
+priv fn decode_failure(stdout: str) -> Option<BridgeFailure> {
+    try {
+        let failure: BridgeFailure = std.json.decode(stdout)?
+        if failure.ok { Option.None } else { Option.Some(failure) }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn reply_error(stdout: str) -> OsError {
+    match decode_failure(stdout) {
+        .Some(failure) => bridge_error(failure),
+        .None => OsError.Failed { message: "invalid JSON from OS bridge" },
+    }
+}
+
+pub fn parse_bridge_outcome(stdout: str) -> ExecOutcome fails { OsError } {
+    try {
+        let outcome: ExecOutcome = std.json.decode(stdout)?
+        outcome
+    } catch {
+        std.json.Bad { .. } => fail reply_error(stdout),
+    }
+}
+
+priv fn parse_tree(stdout: str) -> protocol.UiTreeSnapshot fails { OsError } {
+    try {
+        let tree: protocol.UiTreeSnapshot = std.json.decode(stdout)?
+        if decode_failure(stdout) is .Some(failure) {
+            fail bridge_error(failure)
+        }
+        tree
+    } catch {
+        std.json.Bad { .. } => fail reply_error(stdout),
+        _ => ?,
+    }
+}
+
+priv fn parse_frame(stdout: str) -> RawFrame fails { OsError } {
+    try {
+        let frame: RawFrame = std.json.decode(stdout)?
+        frame
+    } catch {
+        std.json.Bad { .. } => fail reply_error(stdout),
+    }
+}
+
+priv fn parse_permissions(stdout: str) -> protocol.PermissionState fails { OsError } {
+    if decode_failure(stdout) is .Some(failure) {
+        fail bridge_error(failure)
+    }
+    try {
+        let permissions: protocol.PermissionState = std.json.decode(stdout)?
+        permissions
+    } catch {
+        std.json.Bad { .. } => fail OsError.Failed { message: "invalid JSON from OS bridge" },
+    }
+}
+
+priv fn exit_error(stdout: str) -> OsError {
+    if decode_failure(stdout) is .Some(failure) {
+        return bridge_error(failure)
+    }
+    try {
+        let outcome: ExecOutcome = std.json.decode(stdout)?
+        OsError.Failed { message: "OS bridge: ${outcome.detail}" }
+    } catch {
+        std.json.Bad { .. } => OsError.Failed { message: "OS bridge exited unsuccessfully" },
+    }
+}
+
+priv fn exited_cleanly(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        .Signal { .. } | .Unknown => false,
+    }
+}
+
+priv fn run_bridge(bin: str, request: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.Command {
+        program: bin.clone(),
+        args: ["--rpc"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: BRIDGE_TIMEOUT_NS,
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = std.sys.Stream.Null
+    let child = std.sys.spawn_io(command, options)?
+    try {
+        child.write_all(std.bytes.of_str(request))?
+    } catch {
+        e => {
+            child.abort()
+            fail e
+        },
+    }
+    child.close()?
+}
+
+priv fn call_bridge(bin: str, op: str, args: str) -> str needs { std.sys.Process } fails { OsError } {
+    let request = "{\"op\":\"${op}\",\"args\":${args}}"
+    try {
+        let output = run_bridge(bin, request)?
+        if !exited_cleanly(output.status) {
+            fail exit_error(output.stdout)
+        }
+        output.stdout.clone()
+    } catch {
+        std.sys.IoError { .. } => fail OsError.Failed { message: "cannot run OS bridge ${bin} for ${op}" },
+        _ => ?,
+    }
+}
+
+priv fn bridge_outcome(bin: str, op: str, args: str) -> ExecOutcome needs { std.sys.Process } fails { OsError } {
+    parse_bridge_outcome(call_bridge(bin, op, args)?)?
+}
+
+pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend needs { std.sys.Process } {
+    fn platform() -> protocol.Platform {
+        plat
+    }
+
+    fn permissions() -> protocol.PermissionState {
+        try {
+            parse_permissions(call_bridge(bridge_bin, "permissions", std.json.encode(NoArgs {}))?)?
+        } catch {
+            OsError.PermissionDenied { what } => protocol.PermissionState { note: what.clone() },
+            OsError.Unsupported { detail } => protocol.PermissionState { note: detail.clone() },
+            OsError.TargetNotFound { target } => protocol.PermissionState { note: target.clone() },
+            OsError.Failed { message } => protocol.PermissionState { note: message.clone() },
+        }
+    }
+
+    fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError } {
+        parse_tree(call_bridge(bridge_bin, "observe", std.json.encode(NoArgs {}))?)?
+    }
+
+    fn capture_frame() -> RawFrame fails { OsError } {
+        parse_frame(call_bridge(bridge_bin, "capture", std.json.encode(NoArgs {}))?)?
+    }
+
+    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32) -> ExecOutcome fails { OsError } {
+        let args = ClickArgs { x: point.x, y: point.y, button: button, clicks: clicks }
+        bridge_outcome(bridge_bin, "click", std.json.encode(args))?
+    }
+
+    fn move_cursor(point: protocol.Point) -> ExecOutcome fails { OsError } {
+        bridge_outcome(bridge_bin, "move_cursor", std.json.encode(PointArgs { x: point.x, y: point.y }))?
+    }
+
+    fn drag(from: protocol.Point, to: protocol.Point) -> ExecOutcome fails { OsError } {
+        let args = DragArgs { from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y }
+        bridge_outcome(bridge_bin, "drag", std.json.encode(args))?
+    }
+
+    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>) -> ExecOutcome fails { OsError } {
+        let args = ScrollArgs { dx: dx, dy: dy }
+        if point is .Some(at) {
+            args.x = Option.Some(at.x)
+            args.y = Option.Some(at.y)
+        }
+        bridge_outcome(bridge_bin, "scroll", std.json.encode(args))?
+    }
+
+    fn type_text(text: str, submit: bool) -> ExecOutcome fails { OsError } {
+        bridge_outcome(bridge_bin, "type_text", std.json.encode(TypeArgs { text: text.clone(), submit: submit }))?
+    }
+
+    fn paste(text: str) -> ExecOutcome fails { OsError } {
+        bridge_outcome(bridge_bin, "paste", std.json.encode(PasteArgs { text: text.clone() }))?
+    }
+
+    fn key_combo(keys: Vec<str>) -> ExecOutcome fails { OsError } {
+        bridge_outcome(bridge_bin, "key_combo", std.json.encode(KeyArgs { keys: keys.clone() }))?
+    }
+
+    fn open_app(app_name: str) -> ExecOutcome fails { OsError } {
+        bridge_outcome(bridge_bin, "open_app", std.json.encode(AppArgs { app_name: app_name.clone() }))?
+    }
+
+    fn open_url(url: str) -> ExecOutcome fails { OsError } {
+        bridge_outcome(bridge_bin, "open_url", std.json.encode(UrlArgs { url: url.clone() }))?
+    }
+
+    fn ax_action(node_id: str, action: str) -> ExecOutcome fails { OsError } {
+        let args = AxActionArgs { node_id: node_id.clone(), action: action.clone() }
+        bridge_outcome(bridge_bin, "ax_action", std.json.encode(args))?
+    }
+
+    fn ax_set_value(node_id: str, value: str) -> ExecOutcome fails { OsError } {
+        let args = AxValueArgs { node_id: node_id.clone(), value: value.clone() }
+        bridge_outcome(bridge_bin, "ax_set_value", std.json.encode(args))?
+    }
+}
+
+priv fn bounded_detail(output: str) -> str {
+    if output.len() <= SHELL_DETAIL_LIMIT { return output.clone() }
+    let start = output.floor_char_boundary(output.len() - SHELL_DETAIL_LIMIT)
+    output[start..output.len()].clone()
+}
+
+pub layer LocalShellExecutor(): ShellExecutor needs { std.sys.Process } {
+    fn run(command: str, cwd: Option<str>) -> ExecOutcome fails { OsError } {
+        let dir = match cwd {
+            .Some(path) => path.clone(),
+            .None => "",
+        }
+        let shell = std.sys.Command {
+            program: "/bin/sh",
+            args: ["-c", command.clone()],
+            cwd: dir,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.MergeStdout,
+            timeout_ns: SHELL_TIMEOUT_NS,
+        }
+        try {
+            let output = std.sys.Process.run_status(shell)?
+            ExecOutcome { ok: exited_cleanly(output.status), rung: .Shell, detail: bounded_detail(output.stdout) }
+        } catch {
+            std.sys.IoError { .. } => fail OsError.Failed { message: "shell command did not run or timed out" },
+        }
+    }
+}
+
+pub struct AudioRingState {
+    pub mic_enabled: bool,
+    pub loopback_enabled: bool,
+    pub segments: Vec<protocol.AudioTranscriptSegment>,
+}
+
+priv fn source_enabled(ring: AudioRingState, source: protocol.AudioSourceKind) -> bool {
+    match source {
+        .Mic => ring.mic_enabled,
+        .SystemLoopback => ring.loopback_enabled,
+    }
+}
+
+pub fn push_audio_segment(state: std.sync.Shared<std.sync.Mutex<AudioRingState>>, seg: protocol.AudioTranscriptSegment, max_segments: u64) {
+    state.with_mutex { mut ring =>
+        if source_enabled(ring, seg.source) {
+            ring.segments.push(seg.clone())
+        }
+        let count = ring.segments.len()
+        if count > max_segments {
+            ring.segments = ring.segments.slice(count - max_segments, count)
+        }
+    }
+}
+
+pub layer LocalAudioBridge(state: std.sync.Shared<std.sync.Mutex<AudioRingState>>, caps: protocol.AudioCapabilities): AudioBridge {
+    fn capabilities() -> protocol.AudioCapabilities {
+        caps.clone()
+    }
+
+    fn set_enabled(source: protocol.AudioSourceKind, enabled: bool) fails { OsError } {
+        let available = match source {
+            .Mic => caps.mic_available,
+            .SystemLoopback => caps.loopback_available,
+        }
+        if !available {
+            fail OsError.Unsupported { detail: "audio source unavailable" }
+        }
+        state.with_mutex { mut ring =>
+            match source {
+                .Mic => ring.mic_enabled = enabled,
+                .SystemLoopback => ring.loopback_enabled = enabled,
+            }
+            if !enabled {
+                let kept: Vec<protocol.AudioTranscriptSegment> = []
+                for seg in ring.segments {
+                    if seg.source != source { kept.push(seg.clone()) }
+                }
+                ring.segments = kept
+            }
+        }
+    }
+
+    fn is_enabled(source: protocol.AudioSourceKind) -> bool {
+        state.with_mutex { mut ring => source_enabled(ring, source) }
+    }
+
+    fn recent_transcript(source: Option<protocol.AudioSourceKind>, window_sec: u32) -> Vec<protocol.AudioTranscriptSegment> {
+        state.with_mutex { mut ring =>
+            let newest: i64 = 0
+            for seg in ring.segments {
+                if seg.ended_at_ms > newest { newest = seg.ended_at_ms }
+            }
+            let cutoff: i64 = newest - window_sec.to_i64() * 1000
+            let found: Vec<protocol.AudioTranscriptSegment> = []
+            for seg in ring.segments {
+                let wanted = match source {
+                    .Some(kind) => seg.source == kind,
+                    .None => true,
+                }
+                if wanted && source_enabled(ring, seg.source) && seg.ended_at_ms >= cutoff {
+                    found.push(seg.clone())
+                }
+            }
+            found
+        }
+    }
+}
+
+pub layer LocalPeerAgentBus(endpoints: Vec<str>): PeerAgentBus {
+    fn list(_app: Option<str>) -> Vec<protocol.PeerSessionSummary> fails { OsError } {
+        []
+    }
+
+    fn read(_app: str, _session_id: str, _limit: u64) -> Vec<protocol.PeerMessage> fails { OsError } {
+        []
+    }
+
+    fn send(app: str, _session_id: Option<str>, _text: str, _wait_reply: bool) -> protocol.PeerMessage fails { OsError } {
+        fail OsError.Unsupported {
+            detail: "no sanctioned peer transport for ${app} (${endpoints.len()} endpoints registered)",
+        }
+    }
+}

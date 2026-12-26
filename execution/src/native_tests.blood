@@ -1,0 +1,200 @@
+namespace execution
+
+priv const MOCK_BRIDGE: str = r#"#!/bin/sh
+[ "$1" = "--rpc" ] || exit 64
+request=$(cat)
+printf '%s\n' "$request" >> "$0.log"
+case "$request" in
+  *'"op":"permissions"'*) echo '{"accessibility":true,"screen_recording":false,"input_monitoring":true,"note":"mock"}' ;;
+  *'"op":"observe"'*) echo '{"seq":7,"app_name":"Finder","nodes":[]}' ;;
+  *'"op":"capture"'*) echo '{"width":4,"height":2,"scale_factor":2.0,"bytes_b64":"aGk=","content_hash":"h"}' ;;
+  *'"op":"click"'*) echo '{"ok":true,"rung":"hid_coordinate","detail":"clicked"}' ;;
+  *'"op":"open_app"'*) echo '{"ok":true,"rung":"post_to_pid","detail":"opened Notes"}' ;;
+  *'"op":"scroll"'*) echo '{"ok":true,"rung":"hid_coordinate","detail":"scrolled"}' ;;
+  *'"op":"paste"'*) echo '{"ok":false,"error":"permission_denied","detail":"accessibility permission required"}'; exit 1 ;;
+  *'"op":"ax_action"'*) echo '{"ok":false,"rung":"ax_action","detail":"node not found: n9"}'; exit 1 ;;
+  *'"op":"type_text"'*) echo 'not json' ;;
+  *'"op":"open_url"'*) exit 3 ;;
+  *) echo '{"ok":false,"error":"unknown_op","detail":"nope"}'; exit 1 ;;
+esac
+"#
+
+priv fn error_of(result: Result<ExecOutcome, OsError>) -> OsError {
+    match result {
+        .Ok(outcome) => OsError.Failed { message: "unexpected success: ${outcome.detail}" },
+        .Err(error) => error.clone(),
+    }
+}
+
+test "native os backend speaks the bridge rpc protocol" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let dir = "/tmp/starfall-bridge-${std.sys.Process.pid()}-${std.sync.next_unique_id()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let bin = std.path.join(dir, "bridge.sh")
+        std.sys.write_text(bin, MOCK_BRIDGE)?
+        let chmod = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", bin.clone()]))?
+        assert chmod.status == std.sys.Exit.Code { code: 0 }
+
+        provide { NativeOsBackend(bin, .Linux) } {
+            assert OsBackend.platform() == protocol.Platform.Linux
+
+            let permissions = OsBackend.permissions()
+            assert permissions.accessibility
+            assert !permissions.screen_recording
+            assert permissions.input_monitoring
+
+            let tree = OsBackend.observe_tree()?
+            assert tree.seq == 7
+            assert tree.app_name == "Finder"
+
+            let frame = OsBackend.capture_frame()?
+            assert frame.width == 4
+            assert frame.bytes_b64 == "aGk="
+
+            let clicked = OsBackend.click(protocol.Point { x: 3, y: 4 }, .Right, 2)?
+            assert clicked.ok
+            assert clicked.rung == .HidCoordinate
+
+            let opened = OsBackend.open_app("No\"tes")?
+            assert opened.ok
+            assert opened.rung == .PostToPid
+
+            assert OsBackend.scroll(0, -5, .None)?.ok
+
+            assert error_of(try OsBackend.paste("x")) == OsError.PermissionDenied { what: "accessibility permission required" }
+            assert error_of(try OsBackend.ax_action("n9", "AXPress")) == OsError.Failed { message: "OS bridge: node not found: n9" }
+            assert error_of(try OsBackend.type_text("x", false)) == OsError.Failed { message: "invalid JSON from OS bridge" }
+            assert error_of(try OsBackend.open_url("https://example.com")) == OsError.Failed { message: "OS bridge exited unsuccessfully" }
+            assert error_of(try OsBackend.key_combo(["cmd", "a"])) == OsError.Unsupported { detail: "unknown_op: nope" }
+        }
+
+        let log = std.sys.Fs.read_text("${bin}.log")?
+        assert log.contains(r#"{"op":"click","args":{"x":3,"y":4,"button":"right","clicks":2}}"#)
+        assert log.contains(r#"{"op":"open_app","args":{"app_name":"No\"tes"}}"#)
+        assert log.contains(r#"{"op":"scroll","args":{"dx":0,"dy":-5}}"#)
+        let removed = std.sys.Process.run_status(std.sys.argv_command(["/bin/rm", "-rf", dir.clone()]))?
+        assert removed.status == std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "native os backend reports a missing bridge" {
+    provide { std.sys.SystemProcess() } {
+        provide { NativeOsBackend("/nonexistent/starfall-bridge", .Macos) } {
+            let permissions = OsBackend.permissions()
+            assert !permissions.accessibility
+            assert permissions.note.contains("cannot run OS bridge")
+            let failed = try {
+                let _ = OsBackend.observe_tree()?
+                false
+            } catch {
+                OsError.Failed { .. } => true,
+                OsError.PermissionDenied { .. } | OsError.Unsupported { .. } | OsError.TargetNotFound { .. } => false,
+            }
+            assert failed
+        }
+    }
+}
+
+test "parse bridge outcome accepts outcomes and rejects garbage" {
+    let outcome = parse_bridge_outcome(r#"{"ok":false,"rung":"browser","detail":"blocked"}"#)?
+    assert !outcome.ok
+    assert outcome.rung == .Browser
+    assert error_of(try parse_bridge_outcome("")) == OsError.Failed { message: "invalid JSON from OS bridge" }
+    assert error_of(try parse_bridge_outcome(r#"{"ok":false,"error":"target_not_found","detail":"n1"}"#)) == OsError.TargetNotFound { target: "n1" }
+}
+
+test "local shell executor reports exit status, output and cwd" {
+    provide { std.sys.SystemProcess() } {
+        provide { LocalShellExecutor() } {
+            let good = ShellExecutor.run("echo ok", .None)?
+            assert good.ok
+            assert good.rung == .Shell
+            assert good.detail == "ok\n"
+
+            let bad = ShellExecutor.run("echo boom >&2; exit 1", .None)?
+            assert !bad.ok
+            assert bad.detail == "boom\n"
+
+            assert ShellExecutor.run("pwd", .Some("/"))?.detail == "/\n"
+            assert error_of(try ShellExecutor.run("true", .Some("/nonexistent-starfall"))) == OsError.Failed { message: "shell command did not run or timed out" }
+        }
+    }
+}
+
+priv fn segment(source: protocol.AudioSourceKind, ended_at_ms: i64, text: str) -> protocol.AudioTranscriptSegment {
+    protocol.AudioTranscriptSegment { source: source, started_at_ms: ended_at_ms - 500, ended_at_ms: ended_at_ms, text: text.clone() }
+}
+
+priv fn texts(segments: Vec<protocol.AudioTranscriptSegment>) -> str {
+    let out: Vec<str> = []
+    for seg in segments {
+        out.push(seg.text.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn empty_ring() -> std.sync.Shared<std.sync.Mutex<AudioRingState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(AudioRingState { mic_enabled: false, loopback_enabled: false, segments: [] }))
+}
+
+test "local audio bridge is opt-in and keeps a bounded rolling window" {
+    let state = empty_ring()
+    defer { std.sync.Shared.release_mutex(move state) }
+    provide { LocalAudioBridge(state, protocol.AudioCapabilities { mic_available: true, loopback_available: true }) } {
+        assert !AudioBridge.is_enabled(.Mic)
+        assert !AudioBridge.is_enabled(.SystemLoopback)
+        push_audio_segment(state, segment(.Mic, 1_000, "ignored"), 3)
+        assert AudioBridge.recent_transcript(.None, 60).is_empty()
+
+        AudioBridge.set_enabled(.Mic, true)?
+        AudioBridge.set_enabled(.SystemLoopback, true)?
+        assert AudioBridge.is_enabled(.Mic)
+        assert AudioBridge.recent_transcript(.None, 60).is_empty()
+
+        push_audio_segment(state, segment(.Mic, 1_000, "a"), 3)
+        push_audio_segment(state, segment(.SystemLoopback, 20_000, "b"), 3)
+        push_audio_segment(state, segment(.Mic, 30_000, "c"), 3)
+        push_audio_segment(state, segment(.Mic, 40_000, "d"), 3)
+
+        assert texts(AudioBridge.recent_transcript(.None, 60)) == "b,c,d"
+        assert texts(AudioBridge.recent_transcript(.None, 10)) == "c,d"
+        assert texts(AudioBridge.recent_transcript(.Some(.SystemLoopback), 60)) == "b"
+
+        AudioBridge.set_enabled(.Mic, false)?
+        assert !AudioBridge.is_enabled(.Mic)
+        assert texts(AudioBridge.recent_transcript(.None, 60)) == "b"
+        AudioBridge.set_enabled(.Mic, true)?
+        assert texts(AudioBridge.recent_transcript(.None, 60)) == "b"
+    }
+}
+
+test "local audio bridge refuses unavailable sources" {
+    let state = empty_ring()
+    defer { std.sync.Shared.release_mutex(move state) }
+    provide { LocalAudioBridge(state, protocol.AudioCapabilities { mic_available: true }) } {
+        let refused = try {
+            AudioBridge.set_enabled(.SystemLoopback, true)?
+            false
+        } catch {
+            OsError.Unsupported { .. } => true,
+            OsError.PermissionDenied { .. } | OsError.Failed { .. } | OsError.TargetNotFound { .. } => false,
+        }
+        assert refused
+        assert !AudioBridge.is_enabled(.SystemLoopback)
+    }
+}
+
+test "local peer agent bus falls back cleanly" {
+    provide { LocalPeerAgentBus(["http://127.0.0.1:1"]) } {
+        assert PeerAgentBus.list(.None)?.is_empty()
+        assert PeerAgentBus.read("codex", "s1", 10)?.is_empty()
+        let unsupported = try {
+            let _ = PeerAgentBus.send("codex", .None, "hi", false)?
+            false
+        } catch {
+            OsError.Unsupported { .. } => true,
+            OsError.PermissionDenied { .. } | OsError.Failed { .. } | OsError.TargetNotFound { .. } => false,
+        }
+        assert unsupported
+    }
+}

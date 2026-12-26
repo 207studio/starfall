@@ -1,0 +1,78 @@
+namespace execution
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum LeaseKind {
+    ExclusiveDrive,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct LeaseOwner {
+    pub holder_id: str,
+    pub display_id: u32,
+    pub kind: LeaseKind = LeaseKind.ExclusiveDrive,
+    pub acquired_at_ms: i64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+pub enum LeaseError {
+    Conflict { display_id: u32, current_holder: str },
+}
+
+pub struct DisplayLockTable {
+    locks: std.sync.Mutex<Map<u32, LeaseOwner>>,
+}
+
+pub fn DisplayLockTable.new() -> DisplayLockTable {
+    DisplayLockTable { locks: std.sync.Mutex.new(Map.new()) }
+}
+
+pub fn DisplayLockTable.close(move table: DisplayLockTable) {
+    let _ = std.sync.Mutex.into_inner(move table.locks)
+}
+
+pub fn DisplayLockTable.requires_lease(mode: protocol.InputMode) -> bool {
+    match mode {
+        .Drive => true,
+        .DryRun | .Background | .Guide => false,
+    }
+}
+
+pub fn DisplayLockTable.acquire(table: DisplayLockTable, display_id: u32, holder_id: str, now_ms: i64) -> LeaseOwner fails { LeaseError } {
+    let outcome: Result<LeaseOwner, str> = table.locks.with { mut guard =>
+        if guard.get_cloned(display_id) is .Some(existing) {
+            if existing.holder_id != holder_id {
+                return Result.Err(existing.holder_id.clone())
+            }
+            return Result.Ok(existing)
+        }
+        let owner = LeaseOwner {
+            holder_id: holder_id.clone(),
+            display_id: display_id,
+            kind: .ExclusiveDrive,
+            acquired_at_ms: now_ms,
+        }
+        guard.insert(display_id, owner.clone())
+        Result.Ok(owner)
+    }
+    match outcome {
+        .Ok(owner) => owner,
+        .Err(holder) => fail LeaseError.Conflict { display_id: display_id, current_holder: holder },
+    }
+}
+
+pub fn DisplayLockTable.release(table: DisplayLockTable, display_id: u32, holder_id: str) -> bool {
+    table.locks.with { mut guard =>
+        if guard.get_cloned(display_id) is .Some(existing) {
+            if existing.holder_id == holder_id {
+                let _ = guard.remove(display_id)
+                return true
+            }
+        }
+        false
+    }
+}
+
+pub fn DisplayLockTable.holder(table: DisplayLockTable, display_id: u32) -> Option<LeaseOwner> {
+    table.locks.with { mut guard => guard.get_cloned(display_id) }
+}

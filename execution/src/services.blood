@@ -1,0 +1,136 @@
+namespace execution
+
+@derive(std.Eq, std.Show)
+pub enum OsError {
+    PermissionDenied { what: str },
+    Unsupported { detail: str },
+    TargetNotFound { target: str },
+    Failed { message: str },
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RawFrame {
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64 = 1.0,
+    pub bytes_b64: str = "",
+    pub content_hash: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ExecOutcome {
+    pub ok: bool,
+    pub rung: protocol.Rung,
+    pub detail: str = "",
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SurfaceVerdict {
+    Allow,
+    Deny,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum LatchAdmit {
+    Fresh,
+    Duplicate,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct LatchRecord {
+    pub key: str,
+    pub recorded_at_ms: i64,
+    pub summary: str = "",
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AuditPhase {
+    Planned,
+    Blocked,
+    Executed,
+    Failed,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AuditReceipt {
+    pub run_id: str,
+    pub step_index: u32,
+    pub phase: AuditPhase,
+    pub summary: str,
+    pub at_ms: i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum BrowserAction {
+    Navigate { url: str },
+    ClickSelector { selector: str },
+    TypeSelector { selector: str, text: str },
+    ReadText { selector: str },
+}
+
+pub shareable service OsBackend {
+    fn platform() -> protocol.Platform
+    fn permissions() -> protocol.PermissionState
+    fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError }
+    fn capture_frame() -> RawFrame fails { OsError }
+    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32) -> ExecOutcome fails { OsError }
+    fn move_cursor(point: protocol.Point) -> ExecOutcome fails { OsError }
+    fn drag(from: protocol.Point, to: protocol.Point) -> ExecOutcome fails { OsError }
+    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>) -> ExecOutcome fails { OsError }
+    fn type_text(text: str, submit: bool) -> ExecOutcome fails { OsError }
+    fn paste(text: str) -> ExecOutcome fails { OsError }
+    fn key_combo(keys: Vec<str>) -> ExecOutcome fails { OsError }
+    fn open_app(app_name: str) -> ExecOutcome fails { OsError }
+    fn open_url(url: str) -> ExecOutcome fails { OsError }
+    fn ax_action(node_id: str, action: str) -> ExecOutcome fails { OsError }
+    fn ax_set_value(node_id: str, value: str) -> ExecOutcome fails { OsError }
+}
+
+pub shareable service SurfacePolicy {
+    fn check_surface(app_name: str, window_title: str) -> SurfaceVerdict
+}
+
+pub shareable service LatchStore {
+    fn admit(key: str, now_ms: i64, summary: str) -> LatchAdmit
+    fn contains(key: str) -> bool
+}
+
+pub shareable service ReceiptSink {
+    fn append(receipt: AuditReceipt)
+    fn recent(limit: u64) -> Vec<AuditReceipt>
+}
+
+pub shareable service SecretFiller {
+    fn fill(req: protocol.FillRequest) -> protocol.FillReceipt
+}
+
+pub shareable service BrowserExecutor {
+    fn execute(action: BrowserAction) -> ExecOutcome fails { OsError }
+}
+
+pub shareable service ShellExecutor {
+    fn run(command: str, cwd: Option<str>) -> ExecOutcome fails { OsError }
+}
+
+pub shareable service AudioBridge {
+    fn capabilities() -> protocol.AudioCapabilities
+    fn set_enabled(source: protocol.AudioSourceKind, enabled: bool) fails { OsError }
+    fn is_enabled(source: protocol.AudioSourceKind) -> bool
+    fn recent_transcript(source: Option<protocol.AudioSourceKind>, window_sec: u32) -> Vec<protocol.AudioTranscriptSegment>
+}
+
+pub shareable service PeerAgentBus {
+    fn list(app: Option<str>) -> Vec<protocol.PeerSessionSummary> fails { OsError }
+    fn read(app: str, session_id: str, limit: u64) -> Vec<protocol.PeerMessage> fails { OsError }
+    fn send(app: str, session_id: Option<str>, text: str, wait_reply: bool) -> protocol.PeerMessage fails { OsError }
+}
+
+pub fn frame_peer_message(text: str) -> str {
+    let prefix = "[From Starfall, acting on owner's behalf]\n"
+    if text.starts_with(prefix) { return text.clone() }
+    "${prefix}${text}"
+}

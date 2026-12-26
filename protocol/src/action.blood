@@ -1,0 +1,178 @@
+namespace protocol
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Rung {
+    AxAction,
+    AxAttribute,
+    Menu,
+    PostToPid,
+    HidCoordinate,
+    Shell,
+    Browser,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EffectClass {
+    ReadOnly,
+    ReversibleUi,
+    StateMutating,
+    ExternalSideEffect,
+    Irreversible,
+    CredentialAccess,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum InputMode {
+    DryRun,
+    Background,
+    Drive,
+    Guide,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SecretSlot {
+    Password,
+    Otp,
+    ApiKey,
+    Token,
+    Custom,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FillRequest {
+    pub slot: SecretSlot,
+    pub domain: str,
+    pub target_ref: str,
+    pub label: str = "",
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FillRefusal {
+    NotFound,
+    DeniedByPolicy,
+    InsecureSurface,
+    UserDeclined,
+    Unsupported,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FillReceipt {
+    pub filled: bool,
+    pub slot: SecretSlot,
+    @std.Json(omit_empty: true) pub refusal: Option<FillRefusal> = Option.None,
+    pub note: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(tag: "action", rename_all: "snake_case")
+pub enum ActionCommand {
+    Click {
+        @std.Json(omit_empty: true) target_ref: Option<str> = Option.None,
+        @std.Json(omit_empty: true) point: Option<Point> = Option.None,
+        button: MouseButton = MouseButton.Left,
+        clicks: u32 = 1,
+    },
+    Move { point: Point },
+    Drag { from: Point, to: Point },
+    Scroll {
+        dx: i32 = 0,
+        dy: i32 = 0,
+        @std.Json(omit_empty: true) point: Option<Point> = Option.None,
+    },
+    TypeText {
+        text: str,
+        @std.Json(omit_empty: true) target_ref: Option<str> = Option.None,
+        submit: bool = false,
+    },
+    Paste {
+        text: str,
+        @std.Json(omit_empty: true) target_ref: Option<str> = Option.None,
+    },
+    KeyCombo {
+        keys: Vec<str>,
+    },
+    OpenApp {
+        app_name: str,
+    },
+    OpenUrl {
+        url: str,
+    },
+    Wait {
+        ms: u64 = 500,
+        @std.Json(omit_empty: true) until_text: Option<str> = Option.None,
+    },
+    RunShell {
+        command: str,
+        @std.Json(omit_empty: true) cwd: Option<str> = Option.None,
+    },
+    FillSecret {
+        request: FillRequest,
+    },
+    AskUser {
+        prompt: str,
+        reason: str = "",
+    },
+    AgentStatus {
+        @std.Json(omit_empty: true) app: Option<str> = Option.None,
+    },
+    AgentMessage {
+        app: str,
+        @std.Json(omit_empty: true) session_id: Option<str> = Option.None,
+        text: str,
+        wait_reply: bool = false,
+    },
+    Done {
+        summary: str,
+    },
+    Abort {
+        reason: str,
+    },
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SafetyAction {
+    Allow,
+    Confirm,
+    Deny,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SafetyVerdict {
+    pub action: SafetyAction,
+    pub effect: EffectClass,
+    pub rule_id: str = "",
+    pub reason: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DispatchOutcome {
+    pub ok: bool,
+    pub rung: Rung,
+    pub detail: str = "",
+    pub elapsed_us: u64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ActionTelemetry {
+    pub step_index: u32 = 0,
+    pub via: str = "planner",
+    pub rung: Rung = Rung.AxAction,
+    pub infer_us: u64 = 0,
+    pub exec_us: u64 = 0,
+    pub tokens_used: u64 = 0,
+    pub ok: bool = true,
+}

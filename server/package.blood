@@ -1,0 +1,15 @@
+Package {
+    name: "server"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "protocol" }
+        Dep { name: "safety" }
+        Dep { name: "perception" }
+        Dep { name: "execution", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "engine", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

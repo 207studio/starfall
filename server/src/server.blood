@@ -1,0 +1,5 @@
+namespace server
+
+pub fn placeholder_ok() -> bool {
+    true
+}

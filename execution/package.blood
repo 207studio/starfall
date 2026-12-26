@@ -1,0 +1,9 @@
+Package {
+    name: "execution"
+    src: "src"
+    caps: [.Clock, .Fs, .Process]
+    test_caps: [.Clock, .Fs, .Process]
+    deps: [
+        Dep { name: "protocol" }
+    ]
+}

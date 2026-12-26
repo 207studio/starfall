@@ -1,0 +1,122 @@
+namespace protocol
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum UiRole {
+    Window,
+    Button,
+    TextField,
+    TextArea,
+    SearchField,
+    Link,
+    MenuItem,
+    Tab,
+    CheckBox,
+    RadioButton,
+    ComboBox,
+    List,
+    ListItem,
+    StaticText,
+    Image,
+    Group,
+    ScrollArea,
+    Toolbar,
+    Dialog,
+    Unknown,
+}
+
+pub fn UiRole.short_tag(role: UiRole) -> str {
+    match role {
+        .Window => "win",
+        .Button => "btn",
+        .TextField => "input",
+        .TextArea => "textarea",
+        .SearchField => "search",
+        .Link => "link",
+        .MenuItem => "menu",
+        .Tab => "tab",
+        .CheckBox => "check",
+        .RadioButton => "radio",
+        .ComboBox => "select",
+        .List => "list",
+        .ListItem => "item",
+        .StaticText => "text",
+        .Image => "img",
+        .Group => "group",
+        .ScrollArea => "scroll",
+        .Toolbar => "toolbar",
+        .Dialog => "dialog",
+        .Unknown => "node",
+    }
+}
+
+pub fn UiRole.is_interactive(role: UiRole) -> bool {
+    match role {
+        .Button | .TextField | .TextArea | .SearchField | .Link | .MenuItem | .Tab | .CheckBox | .RadioButton | .ComboBox | .ListItem => true,
+        _ => false,
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UiNode {
+    pub id: str,
+    pub role: UiRole,
+    pub title: str = "",
+    @std.Json(omit_empty: true) pub value: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub placeholder: Option<str> = Option.None,
+    pub bounds: Rect,
+    pub enabled: bool = true,
+    pub focused: bool = false,
+    pub secure: bool = false,
+    pub actions: Vec<str> = [],
+    pub depth: u32 = 0,
+    @std.Json(omit_empty: true) pub parent_id: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub som_mark: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UiTreeSnapshot {
+    pub seq: u64 = 0,
+    pub timestamp_ms: i64 = 0,
+    pub app_name: str = "",
+    pub app_pid: u32 = 0,
+    pub window_title: str = "",
+    pub window_bounds: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub display: DisplayInfo = DisplayInfo {},
+    pub nodes: Vec<UiNode> = [],
+    pub content_hash: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum UiDelta {
+    Added { node: UiNode },
+    Removed { id: str },
+    Changed { node: UiNode },
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PerceptionTier {
+    AxOnly,
+    AxPlusSom,
+    ZeroAxGrid,
+    VisionFull,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PerceptionPacket {
+    pub seq: u64 = 0,
+    pub timestamp_ms: i64 = 0,
+    pub tier: PerceptionTier = PerceptionTier.AxOnly,
+    pub app_name: str = "",
+    pub window_title: str = "",
+    pub display: DisplayInfo = DisplayInfo {},
+    pub compact_tree: str = "",
+    pub deltas: Vec<UiDelta> = [],
+    pub som_labels: Vec<str> = [],
+    pub changed_tiles: u32 = 0,
+    pub frame_changed: bool = true,
+    @std.Json(omit_empty: true) pub image_b64: Option<str> = Option.None,
+    pub redacted_rects: Vec<Rect> = [],
+}

@@ -1,0 +1,5 @@
+namespace perception
+
+pub fn placeholder_ok() -> bool {
+    true
+}

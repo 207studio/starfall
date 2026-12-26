@@ -1,0 +1,59 @@
+namespace execution
+
+test "mock os backend works across all 3 platforms" {
+    for plat in [protocol.Platform.Macos, protocol.Platform.Windows, protocol.Platform.Linux] {
+        let state = std.sync.Shared.new(std.sync.Mutex.new(MockOsState.for_platform(plat)))
+        defer { std.sync.Shared.release_mutex(move state) }
+        provide { MockOsBackend(state) } {
+            assert OsBackend.platform() == plat
+            let tree = OsBackend.observe_tree()?
+            assert tree.nodes.len() == 2
+            let click_out = OsBackend.click(protocol.Point { x: 140, y: 116 }, .Left, 1)?
+            assert click_out.ok
+            let app_out = OsBackend.open_app("Notes")?
+            assert app_out.ok
+            assert OsBackend.observe_tree()?.app_name == "Notes"
+        }
+        assert state.with_mutex { mut g => g.log.len() } == 2
+    }
+}
+
+test "display lock table enforces exclusivity only for drive mode" {
+    assert DisplayLockTable.requires_lease(.Drive)
+    assert !DisplayLockTable.requires_lease(.Background)
+    assert !DisplayLockTable.requires_lease(.Guide)
+    assert !DisplayLockTable.requires_lease(.DryRun)
+
+    let table = DisplayLockTable.new()
+    defer { DisplayLockTable.close(move table) }
+    let owner = table.acquire(0, "run-1", 100)?
+    assert owner.holder_id == "run-1"
+    let conflict = try {
+        let _ = table.acquire(0, "run-2", 200)?
+        false
+    } catch {
+        LeaseError.Conflict { .. } => true
+    }
+    assert conflict
+    assert table.release(0, "run-1")
+    let next = table.acquire(0, "run-2", 300)?
+    assert next.holder_id == "run-2"
+}
+
+test "latch store receipt sink and secret filler defaults" {
+    provide { MemoryLatchStore(), MemoryReceiptSink(), DenyAllSecretFiller() } {
+        assert LatchStore.admit("k1", 10, "step") == .Fresh
+        assert LatchStore.admit("k1", 11, "step") == .Duplicate
+        ReceiptSink.append(AuditReceipt { run_id: "r1", step_index: 0, phase: .Executed, summary: "ok", at_ms: 10 })
+        assert ReceiptSink.recent(5).len() == 1
+        let fill = SecretFiller.fill(protocol.FillRequest { slot: .Password, domain: "example.com", target_ref: "n1" })
+        assert !fill.filled
+        assert fill.refusal == .Some(.DeniedByPolicy)
+    }
+}
+
+test "peer message framing is idempotent" {
+    let framed = frame_peer_message("hello")
+    assert framed.starts_with("[From Starfall, acting on owner's behalf]\n")
+    assert frame_peer_message(framed) == framed
+}

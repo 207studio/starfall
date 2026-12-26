@@ -1,0 +1,5 @@
+namespace runtime
+
+pub fn placeholder_ok() -> bool {
+    true
+}

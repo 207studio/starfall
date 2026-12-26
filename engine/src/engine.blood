@@ -1,0 +1,5 @@
+namespace engine
+
+pub fn placeholder_ok() -> bool {
+    true
+}

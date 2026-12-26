@@ -1,0 +1,85 @@
+namespace protocol
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum OverlayPhase {
+    Observing,
+    Thinking,
+    Acting,
+    SkillReplay,
+    Confirming,
+    Done,
+    Error,
+}
+
+pub fn OverlayPhase.code(phase: OverlayPhase) -> u8 {
+    match phase {
+        .Observing => 0,
+        .Thinking => 1,
+        .Acting => 2,
+        .SkillReplay => 3,
+        .Confirming => 4,
+        .Done => 5,
+        .Error => 6,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum VoiceState {
+    Idle,
+    Listening,
+    Speaking,
+    Thinking,
+    Muted,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum GuideAdvance {
+    ClickInRect,
+    TreeChanged,
+    ManualNext,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuideStep {
+    pub index: u32,
+    pub total: u32,
+    @std.Json(omit_empty: true) pub target_ref: Option<str> = Option.None,
+    pub rect: Rect,
+    pub title: str,
+    pub hint: str,
+    pub advance_on: GuideAdvance = GuideAdvance.ClickInRect,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum OverlayCommand {
+    Show {
+        display: Rect,
+        @std.Json(omit_empty: true) window: Option<Rect> = Option.None,
+        @std.Json(omit_empty: true) target: Option<Rect> = Option.None,
+        @std.Json(omit_empty: true) cursor: Option<Point> = Option.None,
+        click_ripple: bool = false,
+        @std.Json(omit_empty: true) gaze: Option<Point> = Option.None,
+        phase: OverlayPhase = OverlayPhase.Observing,
+        label: str = "",
+        elapsed_ms: u64 = 0,
+    },
+    Summon {
+        @std.Json(omit_empty: true) display: Option<Rect> = Option.None,
+        @std.Json(omit_empty: true) at: Option<Point> = Option.None,
+    },
+    Dismiss,
+    VoiceState {
+        state: VoiceState,
+        @std.Json(omit_empty: true) audio_level: Option<u8> = Option.None,
+    },
+    Guide {
+        display: Rect,
+        step: GuideStep,
+    },
+    Hide,
+    Quit,
+}

@@ -1,0 +1,287 @@
+namespace execution
+
+@derive(std.Eq, std.Show)
+pub struct MockOsState {
+    pub platform: protocol.Platform,
+    pub permissions: protocol.PermissionState,
+    pub tree: protocol.UiTreeSnapshot,
+    pub frame: RawFrame,
+    pub log: Vec<str>,
+    pub ax_supported: bool,
+}
+
+pub fn MockOsState.for_platform(platform: protocol.Platform) -> MockOsState {
+    let display = protocol.DisplayInfo {
+        id: 0,
+        width_px: 1440,
+        height_px: 900,
+        width_pt: 1440.0,
+        height_pt: 900.0,
+        scale_factor: 1.0,
+        origin_x: 0,
+        origin_y: 0,
+    }
+    MockOsState {
+        platform: platform,
+        permissions: protocol.PermissionState {
+            accessibility: true,
+            screen_recording: true,
+            input_monitoring: true,
+            note: "mock",
+        },
+        tree: protocol.UiTreeSnapshot {
+            seq: 1,
+            timestamp_ms: 1000,
+            app_name: "Finder",
+            app_pid: 42,
+            window_title: "Desktop",
+            window_bounds: protocol.Rect.new(0, 0, 1440, 900),
+            display: display,
+            nodes: [
+                protocol.UiNode {
+                    id: "n1",
+                    role: .Button,
+                    title: "Save",
+                    bounds: protocol.Rect.new(100, 100, 80, 32),
+                    actions: ["AXPress"],
+                },
+                protocol.UiNode {
+                    id: "n2",
+                    role: .TextField,
+                    title: "Search",
+                    bounds: protocol.Rect.new(200, 100, 200, 32),
+                    actions: ["AXSetValue"],
+                },
+            ],
+            content_hash: "mock-h1",
+        },
+        frame: RawFrame {
+            width: 1440,
+            height: 900,
+            scale_factor: 1.0,
+            bytes_b64: "",
+            content_hash: "frame-1",
+        },
+        log: [],
+        ax_supported: true,
+    }
+}
+
+pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): OsBackend {
+    fn platform() -> protocol.Platform {
+        state.with_mutex { mut g => g.platform }
+    }
+
+    fn permissions() -> protocol.PermissionState {
+        state.with_mutex { mut g => g.permissions.clone() }
+    }
+
+    fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError } {
+        state.with_mutex { mut g => g.tree.clone() }
+    }
+
+    fn capture_frame() -> RawFrame fails { OsError } {
+        state.with_mutex { mut g => g.frame.clone() }
+    }
+
+    fn click(point: protocol.Point, _button: protocol.MouseButton, clicks: u32) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.log.push("click:${point.x},${point.y}:${clicks}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate, detail: "clicked" }
+    }
+
+    fn move_cursor(point: protocol.Point) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.log.push("move:${point.x},${point.y}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate, detail: "moved" }
+    }
+
+    fn drag(from: protocol.Point, to: protocol.Point) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.log.push("drag:${from.x},${from.y}->${to.x},${to.y}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate, detail: "dragged" }
+    }
+
+    fn scroll(dx: i32, dy: i32, _point: Option<protocol.Point>) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.log.push("scroll:${dx},${dy}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate, detail: "scrolled" }
+    }
+
+    fn type_text(text: str, submit: bool) -> ExecOutcome fails { OsError } {
+        let suffix = if submit { ":enter" } else { "" }
+        state.with_mutex { mut g =>
+            g.log.push("type:${text}${suffix}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate, detail: "typed" }
+    }
+
+    fn paste(text: str) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.log.push("paste:${text}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate, detail: "pasted" }
+    }
+
+    fn key_combo(keys: Vec<str>) -> ExecOutcome fails { OsError } {
+        let joined = ""
+        let i: u64 = 0
+        while i < keys.len() {
+            if i > 0 { joined.push("+") }
+            joined.push(keys[i])
+            i = i + 1
+        }
+        state.with_mutex { mut g =>
+            g.log.push("keys:${joined}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate, detail: "keys" }
+    }
+
+    fn open_app(app_name: str) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.tree.app_name = app_name.clone()
+            g.log.push("open_app:${app_name}")
+        }
+        ExecOutcome { ok: true, rung: .PostToPid, detail: "opened ${app_name}" }
+    }
+
+    fn open_url(url: str) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.log.push("open_url:${url}")
+        }
+        ExecOutcome { ok: true, rung: .Browser, detail: "opened ${url}" }
+    }
+
+    fn ax_action(node_id: str, action: str) -> ExecOutcome fails { OsError } {
+        let supported = state.with_mutex { mut g =>
+            if !g.ax_supported { return false }
+            g.log.push("ax_action:${node_id}:${action}")
+            true
+        }
+        if !supported {
+            fail OsError.Unsupported { detail: "ax disabled" }
+        }
+        ExecOutcome { ok: true, rung: .AxAction, detail: "ax_action ${node_id}" }
+    }
+
+    fn ax_set_value(node_id: str, value: str) -> ExecOutcome fails { OsError } {
+        let supported = state.with_mutex { mut g =>
+            if !g.ax_supported { return false }
+            g.log.push("ax_set_value:${node_id}:${value}")
+            true
+        }
+        if !supported {
+            fail OsError.Unsupported { detail: "ax disabled" }
+        }
+        ExecOutcome { ok: true, rung: .AxAttribute, detail: "ax_set_value ${node_id}" }
+    }
+}
+
+pub layer AllowAllSurfacePolicy(): SurfacePolicy {
+    fn check_surface(_app_name: str, _window_title: str) -> SurfaceVerdict {
+        .Allow
+    }
+}
+
+pub layer MemoryLatchStore(): LatchStore {
+    let entries: std.sync.Mutex<Map<str, LatchRecord>> = std.sync.Mutex.new(Map.new())
+
+    fn admit(key: str, now_ms: i64, summary: str) -> LatchAdmit {
+        entries.with { mut g =>
+            if g.contains_str(key) { return .Duplicate }
+            g.insert(key.clone(), LatchRecord { key: key.clone(), recorded_at_ms: now_ms, summary: summary.clone() })
+            .Fresh
+        }
+    }
+
+    fn contains(key: str) -> bool {
+        entries.with { mut g => g.contains_str(key) }
+    }
+}
+
+pub layer MemoryReceiptSink(): ReceiptSink {
+    let items: std.sync.Mutex<Vec<AuditReceipt>> = std.sync.Mutex.new([])
+
+    fn append(receipt: AuditReceipt) {
+        items.with { mut g => g.push(receipt.clone()) }
+    }
+
+    fn recent(limit: u64) -> Vec<AuditReceipt> {
+        items.with { mut g =>
+            let n = g.len()
+            if limit == 0 || n == 0 { return [] }
+            let start = if n > limit { n - limit } else { 0 }
+            let out: Vec<AuditReceipt> = []
+            let i = start
+            while i < n {
+                out.push(g[i].clone())
+                i = i + 1
+            }
+            out
+        }
+    }
+}
+
+pub layer DenyAllSecretFiller(): SecretFiller {
+    fn fill(req: protocol.FillRequest) -> protocol.FillReceipt {
+        protocol.FillReceipt {
+            filled: false,
+            slot: req.slot,
+            refusal: .Some(.DeniedByPolicy),
+            note: "no vault configured",
+        }
+    }
+}
+
+pub layer NoopBrowserExecutor(): BrowserExecutor {
+    fn execute(_action: BrowserAction) -> ExecOutcome fails { OsError } {
+        fail OsError.Unsupported { detail: "browser executor not attached" }
+    }
+}
+
+pub layer NoopShellExecutor(): ShellExecutor {
+    fn run(_command: str, _cwd: Option<str>) -> ExecOutcome fails { OsError } {
+        fail OsError.Unsupported { detail: "shell executor not attached" }
+    }
+}
+
+pub layer NoopAudioBridge(): AudioBridge {
+    fn capabilities() -> protocol.AudioCapabilities {
+        protocol.AudioCapabilities {
+            mic_available: false,
+            loopback_available: false,
+            local_stt_ready: false,
+            note: .Some("audio bridge not configured"),
+        }
+    }
+
+    fn set_enabled(_source: protocol.AudioSourceKind, _enabled: bool) fails { OsError } {
+        fail OsError.Unsupported { detail: "audio bridge not configured" }
+    }
+
+    fn is_enabled(_source: protocol.AudioSourceKind) -> bool {
+        false
+    }
+
+    fn recent_transcript(_source: Option<protocol.AudioSourceKind>, _window_sec: u32) -> Vec<protocol.AudioTranscriptSegment> {
+        []
+    }
+}
+
+pub layer NoopPeerAgentBus(): PeerAgentBus {
+    fn list(_app: Option<str>) -> Vec<protocol.PeerSessionSummary> fails { OsError } {
+        []
+    }
+
+    fn read(_app: str, _session_id: str, _limit: u64) -> Vec<protocol.PeerMessage> fails { OsError } {
+        []
+    }
+
+    fn send(_app: str, _session_id: Option<str>, _text: str, _wait_reply: bool) -> protocol.PeerMessage fails { OsError } {
+        fail OsError.Unsupported { detail: "peer agent bus not configured" }
+    }
+}

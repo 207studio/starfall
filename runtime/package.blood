@@ -1,0 +1,13 @@
+Package {
+    name: "runtime"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "protocol" }
+        Dep { name: "safety" }
+        Dep { name: "perception" }
+        Dep { name: "execution", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "engine", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

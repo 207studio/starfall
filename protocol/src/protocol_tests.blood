@@ -1,0 +1,57 @@
+namespace protocol
+
+test "rect center area and contains" {
+    let r = Rect.new(10, 20, 100, 50)
+    assert r.center() == Point { x: 60, y: 45 }
+    assert r.area() == 5000
+    assert r.contains(Point { x: 10, y: 20 })
+    assert r.contains(Point { x: 109, y: 69 })
+    assert !r.contains(Point { x: 110, y: 20 })
+    assert !r.contains(Point { x: 9, y: 20 })
+}
+
+test "overlay command ndjson roundtrip matches cstl contract" {
+    let step = GuideStep {
+        index: 0,
+        total: 3,
+        target_ref: .Some("@m1"),
+        rect: Rect.new(100, 200, 80, 32),
+        title: "Click Save",
+        hint: "Press to save settings",
+        advance_on: .ClickInRect,
+    }
+    let guide_cmd = OverlayCommand.Guide { display: Rect.new(0, 0, 1920, 1080), step: step }
+    let wire = std.json.encode(guide_cmd)
+    assert wire.contains(r#""type":"guide""#)
+    assert wire.contains(r#""advance_on":"click_in_rect""#)
+    assert std.json.decode<OverlayCommand>(wire)? == guide_cmd
+
+    let summon_cmd = OverlayCommand.Summon { display: .None, at: .Some(Point { x: 400, y: 300 }) }
+    let summon_wire = std.json.encode(summon_cmd)
+    assert summon_wire.contains(r#""type":"summon""#)
+    assert std.json.decode<OverlayCommand>(summon_wire)? == summon_cmd
+}
+
+test "task run request defaults allow_reflex true" {
+    let req = std.json.decode<TaskRunRequest>(r#"{"goal":"scroll down"}"#)?
+    assert req.allow_reflex
+    assert req.allow_skill_cache
+    assert req.mode == .Drive
+    assert req.max_steps == 30
+}
+
+test "local model health and peer messages roundtrip" {
+    let health = LocalModelHealth {
+        endpoint: "http://127.0.0.1:11434/v1",
+        active_model: .Some("qwen2.5-vl:7b"),
+        context_window: .Some(32768),
+        context_ok: true,
+        supports_vision: true,
+        remote_lan_unencrypted: false,
+    }
+    let wire = std.json.encode(health)
+    assert std.json.decode<LocalModelHealth>(wire)? == health
+
+    let msg = PeerMessage { role: "peer", text: "[From Starfall, acting on owner's behalf]\nstatus?", at_ms: 1234, sender: .Some("starfall") }
+    assert std.json.decode<PeerMessage>(std.json.encode(msg))? == msg
+}

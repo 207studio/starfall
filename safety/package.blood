@@ -1,0 +1,8 @@
+Package {
+    name: "safety"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "protocol" }
+    ]
+}

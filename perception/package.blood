@@ -1,0 +1,8 @@
+Package {
+    name: "perception"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "protocol" }
+    ]
+}

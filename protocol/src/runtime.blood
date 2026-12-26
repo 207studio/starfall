@@ -1,0 +1,194 @@
+namespace protocol
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EngineTransport {
+    OpenAiCompat,
+    CliSubprocess,
+    AcpStdio,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct LocalModelHealth {
+    pub endpoint: str,
+    @std.Json(omit_empty: true) pub active_model: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub context_window: Option<u32> = Option.None,
+    pub context_ok: bool = false,
+    pub supports_vision: bool = false,
+    pub remote_lan_unencrypted: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct EngineStatus {
+    pub id: str,
+    pub name: str,
+    pub transport: EngineTransport,
+    pub available: bool = false,
+    @std.Json(omit_empty: true) pub model: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub local: Option<LocalModelHealth> = Option.None,
+    pub detail: str = "",
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AudioSourceKind {
+    Mic,
+    SystemLoopback,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AudioCapabilities {
+    pub mic_available: bool = false,
+    pub loopback_available: bool = false,
+    pub local_stt_ready: bool = false,
+    @std.Json(omit_empty: true) pub note: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AudioTranscriptSegment {
+    pub source: AudioSourceKind,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub text: str,
+    @std.Json(omit_empty: true) pub app_name: Option<str> = Option.None,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PeerState {
+    Working,
+    Idle,
+    NeedsUser,
+    Done,
+    Unavailable,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PeerSessionSummary {
+    pub app: str,
+    pub session_id: str,
+    pub title: str,
+    pub state: PeerState,
+    pub updated_at_ms: i64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PeerMessage {
+    pub role: str,
+    pub text: str,
+    pub at_ms: i64 = 0,
+    @std.Json(omit_empty: true) pub sender: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PermissionState {
+    pub accessibility: bool = false,
+    pub screen_recording: bool = false,
+    pub input_monitoring: bool = false,
+    pub note: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DoctorReport {
+    pub platform: Platform,
+    pub permissions: PermissionState,
+    pub engines: Vec<EngineStatus> = [],
+    pub overlay_ready: bool = false,
+    pub audio: AudioCapabilities = AudioCapabilities {},
+    pub ok: bool = false,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum StopReason {
+    Completed,
+    UserCancelled,
+    KillSwitch,
+    SafetyDenied,
+    MaxSteps,
+    NeedsHumanInput,
+    Error,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RunState {
+    Idle,
+    Running,
+    Paused,
+    WaitingConfirmation,
+    WaitingHumanInput,
+    Guiding,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TaskRunRequest {
+    pub goal: str,
+    pub mode: InputMode = InputMode.Drive,
+    pub max_steps: u32 = 30,
+    pub allow_reflex: bool = true,
+    pub allow_skill_cache: bool = true,
+    @std.Json(omit_empty: true) pub engine_id: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub target_app: Option<str> = Option.None,
+    pub guide_steps: Vec<GuideStep> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TaskRunStatus {
+    pub run_id: str,
+    pub state: RunState,
+    pub mode: InputMode,
+    pub steps_taken: u32 = 0,
+    pub max_steps: u32 = 30,
+    @std.Json(omit_empty: true) pub stop_reason: Option<StopReason> = Option.None,
+    pub summary: str = "",
+    pub elapsed_ms: u64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(tag: "event", rename_all: "snake_case")
+pub enum SessionEvent {
+    RunStarted {
+        run_id: str,
+        goal: str,
+        mode: InputMode,
+    },
+    StepPlanned {
+        run_id: str,
+        step_index: u32,
+        action: ActionCommand,
+        via: str,
+    },
+    StepExecuted {
+        run_id: str,
+        telemetry: ActionTelemetry,
+        detail: str,
+    },
+    SafetyDecision {
+        run_id: str,
+        verdict: SafetyVerdict,
+    },
+    NeedsHumanInput {
+        run_id: str,
+        prompt: str,
+        reason: str,
+    },
+    Overlay {
+        command: OverlayCommand,
+    },
+    GuideStepChanged {
+        run_id: str,
+        step: GuideStep,
+    },
+    GuideAdvanced {
+        run_id: str,
+        from_index: u32,
+        to_index: u32,
+    },
+    RunFinished {
+        status: TaskRunStatus,
+    },
+}

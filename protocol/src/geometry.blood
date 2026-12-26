@@ -1,0 +1,77 @@
+namespace protocol
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Platform {
+    Macos,
+    Windows,
+    Linux,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub fn Rect.new(x: i32, y: i32, w: u32, h: u32) -> Rect {
+    Rect { x: x, y: y, w: w, h: h }
+}
+
+pub fn Rect.center(r: Rect) -> Point {
+    let half_w: i64 = r.w.to_i64() / 2
+    let half_h: i64 = r.h.to_i64() / 2
+    Point {
+        x: (r.x.to_i64() + half_w).to_i32(),
+        y: (r.y.to_i64() + half_h).to_i32(),
+    }
+}
+
+pub fn Rect.area(r: Rect) -> u64 {
+    r.w.to_u64() * r.h.to_u64()
+}
+
+pub fn Rect.contains(r: Rect, p: Point) -> bool {
+    if p.x < r.x || p.y < r.y { return false }
+    let dx: i64 = p.x.to_i64() - r.x.to_i64()
+    let dy: i64 = p.y.to_i64() - r.y.to_i64()
+    dx < r.w.to_i64() && dy < r.h.to_i64()
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct WindowSummary {
+    pub pid: u32,
+    pub app_name: str,
+    pub title: str,
+    pub bounds: Rect,
+    pub layer: i32 = 0,
+    pub is_target: bool = false,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct DisplayInfo {
+    pub id: u32 = 0,
+    pub width_px: u32 = 1280,
+    pub height_px: u32 = 800,
+    pub width_pt: f64 = 1280.0,
+    pub height_pt: f64 = 800.0,
+    pub scale_factor: f64 = 1.0,
+    pub origin_x: i32 = 0,
+    pub origin_y: i32 = 0,
+}
+
+pub fn DisplayInfo.default_display() -> DisplayInfo {
+    DisplayInfo {}
+}
+
+pub fn DisplayInfo.bounds(d: DisplayInfo) -> Rect {
+    Rect { x: d.origin_x, y: d.origin_y, w: d.width_px, h: d.height_px }
+}

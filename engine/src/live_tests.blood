@@ -173,3 +173,50 @@ test "CLI planners run without write access" {
     assert cli_command("aether", "p").args == ["run", "--sandbox", "strict", "--sandbox-policy", "read-only", "--max-turns", "1", "p"]
     assert cli_command("my-planner", "p").args == ["p"]
 }
+
+test "Korean list goal carries progress and minimal click rules" {
+    let goal = "사이드바 항목을 하나씩 읽고 요약해 줘"
+    let prompt = build_planner_prompt(goal, view(), ["서울: 완료", "부산: 확인 중"])
+    for part in [goal, "서울: 완료", "부산: 확인 중", "one by one", "completed vs remaining", "Scroll", "per-item findings", "ask_user only", r#""submit":true"#] {
+        assert prompt.contains(part)
+    }
+}
+
+test "noisy AX preserves late focused controls and visible OCR" {
+    let tree = ""
+    for i in 0..1500 { tree.push("AXGroup container ${i}\n") }
+    tree.push("AXButton hidden=true secret\nAXTextField focused=true 검색\nAXButton #42 저장\nOCR visible 결과")
+    let ui = compact_ui(tree)
+    assert ui.len() <= PROMPT_TREE_LIMIT
+    assert !ui.contains("secret")
+    for part in ["검색", "#42 저장", "결과"] { assert ui.contains(part) }
+    assert clipped("한글테스트", 8) == "한..."
+}
+
+test "configured discovery failure stops before chat" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeProcess("", 1) } {
+        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: OLLAMA_MODELS }, 401, "")
+        provide { LivePlanner(LivePlannerConfig { endpoint: "http://127.0.0.1:11434/v1" }) } {
+            assert plan_error() == "unavailable: HTTP 401 from ${OLLAMA_MODELS}"
+            assert http.ClientStubCtrl.requests().len() == 1
+        }
+    }
+}
+
+test "discovery skips empty models and stops at the first usable server" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeProcess("", 1) } {
+        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: OLLAMA_MODELS }, 200, r#"{"data":[]}"#)
+        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: "http://127.0.0.1:1234/v1/models" }, 200, r#"{"data":[{"id":"m"}]}"#)
+        assert resolve_provider(LivePlannerConfig {})? == Option.Some(("http://127.0.0.1:1234/v1", "m"))
+        assert http.ClientStubCtrl.requests().len() == 2
+    }
+}
+
+test "long traversal retains earlier findings and selected row position" {
+    let history: Vec<str> = ["인천: 3건"]
+    for i in 0..15 { history.push("checked ${i}") }
+    let tree = "AXRow A\nAXRow B selected=true\nAXRow C"
+    let prompt = build_planner_prompt("Check each city", protocol.PerceptionPacket { compact_tree: tree.clone() }, history)
+    assert prompt.contains("인천: 3건")
+    assert prompt.contains(tree)
+}

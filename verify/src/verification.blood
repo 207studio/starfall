@@ -1,6 +1,6 @@
-namespace runtime
+namespace verify
 
-const STALE_TARGET: str = "대상 창이나 탭이 바뀌어 실행을 멈췄어요. 화면을 다시 확인해 주세요."
+pub const STALE_TARGET: str = "대상 창이나 탭이 바뀌어 실행을 멈췄어요. 화면을 다시 확인해 주세요."
 pub const STALE_APPROVAL: str = "승인 대기 중 화면 대상이 바뀌어 실행을 취소했어요. 다시 확인해 주세요."
 
 priv fn fresh_target(action: protocol.ActionCommand, node: Option<protocol.UiNode>, before: protocol.UiTreeSnapshot, mut receipt: protocol.StepReceipt) -> Option<protocol.UiTreeSnapshot> needs { execution.OsBackend } {
@@ -29,7 +29,7 @@ priv fn frame() -> str needs { execution.OsBackend } {
     try { execution.OsBackend.frame_hash()? } catch { _ => "" }
 }
 
-fn evidence(step: u32, action: protocol.ActionCommand, tree: protocol.UiTreeSnapshot) -> protocol.StepReceipt {
+pub fn evidence(step: u32, action: protocol.ActionCommand, tree: protocol.UiTreeSnapshot) -> protocol.StepReceipt {
     let digest = engine.tree_digest(tree)
     protocol.StepReceipt {
         step_index: step,
@@ -52,16 +52,19 @@ priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str,
     let previous = ""
     let start = std.sys.Clock.now()
     let elapsed: u64 = 0
+    let interval: u64 = 20
     while elapsed < wait_ms && !kill_switch.is_tripped() {
         let remaining = wait_ms - elapsed
-        let delay: u64 = if remaining < 45 { remaining } else { 45 }
+        let delay = if remaining < interval { remaining } else { interval }
         std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
-        if kill_switch.is_tripped() { return false }
+        if kill_switch.is_tripped() || (std.sys.Clock.now() - start) / 1000000 > wait_ms { return false }
         let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
         let .Ok(tree) = observed else { return false }
+        if kill_switch.is_tripped() { return false }
         let digest = engine.tree_digest(tree)
         let image = if pre_frame.is_empty() { "" } else { frame() }
         receipt.post_hash = "${digest}:${image}"
+        if kill_switch.is_tripped() || (std.sys.Clock.now() - start) / 1000000 > wait_ms { return false }
         let changed = digest != pre_tree || (!image.is_empty() && image != pre_frame)
         if until_text is .Some(wanted) {
             for node in tree.nodes {
@@ -69,6 +72,7 @@ priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str,
             }
         } else if changed && receipt.post_hash == previous { return true }
         previous = receipt.post_hash.clone()
+        if interval < 50 { interval = interval + 15 }
         elapsed = elapsed + delay
         let wall = (std.sys.Clock.now() - start) / 1000000
         if wall > elapsed { elapsed = wall }
@@ -76,7 +80,7 @@ priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str,
     false
 }
 
-fn checked_step(
+pub fn checked_step(
     step: u32,
     action: protocol.ActionCommand,
     node: Option<protocol.UiNode>,
@@ -86,13 +90,13 @@ fn checked_step(
     mut receipts: Vec<protocol.StepReceipt>,
 ) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
     let receipt = evidence(step, action, tree)
-    let result = verify(action, node, tree, mode, kill_switch, mut receipt)
+    let result = verify_step(action, node, tree, mode, kill_switch, mut receipt)
     receipt.reason = result.detail.clone()
     receipts.push(receipt.clone())
     result
 }
 
-priv fn verify(
+priv fn verify_step(
     action: protocol.ActionCommand,
     node: Option<protocol.UiNode>,
     tree: protocol.UiTreeSnapshot,

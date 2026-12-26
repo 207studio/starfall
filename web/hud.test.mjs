@@ -15,6 +15,7 @@ function node() {
     addEventListener(type, fn) { this[type] = fn; },
     setAttribute(name, value) { this[name] = value; },
     focus() { this.focused = true; }, blur() { this.focused = false; },
+    prepend(...children) { this.children.unshift(...children); },
     append(...children) { this.children.push(...children); },
     replaceChildren() { this.children = []; },
   };
@@ -66,7 +67,7 @@ test("both picker buttons, live preview, ordered removal and stepped focus resto
   h.window.__starfallTargets([element], true);
   assert.equal(chips.children[0].title, "Safari · 시작 페이지");
   h.window.__starfallTargets([element, region, element], false);
-  chips.children[0].children[1].click();
+  chips.children[0].click();
   assert.equal(h.messages.at(-1).index, 0);
   h.escape();
   assert.equal(h.messages.at(-1).index, 1);
@@ -198,7 +199,8 @@ test("permission refusals show alternatives without retry", async () => {
     await h.submit();
     h.fire(15000);
     const text = h.nodes["whisper-text"].textContent;
-    assert.ok(text.includes(missing_permission) && text.includes("denied"));
+    assert.match(text, /권한이 필요/);
+    assert.doesNotMatch(text, /[a-zA-Z{}]/);
     assert.ok(text.includes(fallback === "manual" ? "직접" : "읽기 전용"));
     assert.deepEqual(h.calls.filter(c => ["ask", "run"].includes(c.path)).map(c => c.path), ["ask"]);
     assert.equal(h.messages.at(-1).running, false);
@@ -213,8 +215,51 @@ test("stale approval and uncertain submit are terminal", async () => {
     await flush();
     h.nodes["confirm-yes"].click();
     await flush();
-    assert.match(h.nodes["whisper-text"].textContent, /stale|uncertain/);
+    assert.match(h.nodes["whisper-text"].textContent, /만료|확실하지/);
     assert.equal(h.calls.filter(c => c.path === "approve").length, 1);
     assert.equal(h.nodes["ask-actions"].hidden, true);
+  }
+});
+
+test("open and picker commit focus immediately; Enter sends once outside IME composition", async () => {
+  let finish;
+  const h = await hud({ ask: () => new Promise(resolve => { finish = resolve; }) });
+  const input = h.nodes["pill-input"];
+  const badge = h.nodes.whisper.children[0];
+  assert.equal(input.focused, true);
+  h.escape();
+  assert.equal(input.focused, false);
+  h.window.__starfallFocus();
+  assert.equal(input.focused, true);
+  input.blur();
+  h.window.__starfallTargets([region], false);
+  assert.equal(input.focused, true);
+  input.value = "보내기";
+  const enter = { key: "Enter", preventDefault() {} };
+  input.keydown({ ...enter, isComposing: true });
+  input.keydown({ ...enter, keyCode: 229 });
+  input.keydown({ ...enter, repeat: true });
+  assert.equal(h.calls.some(c => c.path === "ask"), false);
+  input.keydown(enter);
+  assert.equal(h.calls.at(-1).path, "ask");
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, "확인 중");
+  h.fire(15000);
+  assert.equal(badge.textContent, "응답 대기 중");
+  finish({ answer: "완료" });
+  await flush();
+  assert.equal(badge.hidden, true);
+  assert.equal(h.calls.filter(c => c.path === "ask").length, 1);
+});
+
+test("failed responses hide backend diagnostics and clear progress", async () => {
+  const raw = '{"error":"connection refused"}';
+  for (const result of [{ httpStatus: 500, error: raw }, { state: "failed", summary: raw, answer: raw }, { ok: false, reason: raw }]) {
+    const h = await hud({ ask: () => result });
+    await h.submit();
+    const text = h.nodes["whisper-text"].textContent;
+    assert.match(text, /처리하지 못했어요/);
+    assert.doesNotMatch(text, /[a-zA-Z{}]/);
+    assert.equal(h.nodes.whisper.children[0].hidden, true);
   }
 });

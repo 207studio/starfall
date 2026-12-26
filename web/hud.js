@@ -5,6 +5,12 @@
   const input = $("pill-input");
   const banner = $("whisper");
   const bannerText = $("whisper-text");
+  const badge = document.createElement("span");
+  badge.id = "hud-progress";
+  badge.hidden = true;
+  badge.setAttribute("role", "status");
+  badge.setAttribute("style", "align-self:flex-start;padding:2px 9px;border-radius:12px;background:var(--me);color:white;font-size:12px;font-weight:600");
+  banner.prepend(badge);
   const actions = $("ask-actions");
   const yesBtn = $("confirm-yes");
   const noBtn = $("confirm-no");
@@ -18,7 +24,7 @@
   const micBtn = $("btn-mic");
   const waveBtn = $("btn-wave");
   const tray = $("composer-tray");
-  const placeholder = input.placeholder;
+  let placeholder = input.placeholder;
 
   const face = window.BotFace
     ? window.BotFace.mount($("bar-face"), { shape: "star", color: "#7b86eb", size: 36, state: "idle" })
@@ -52,7 +58,7 @@
     clearTimeout(slot.timer);
     let data = null;
     try { data = JSON.parse(text); } catch {}
-    if (ok) slot.resolve(data || {});
+    if (ok && data && !data.error && data.ok !== false) slot.resolve(data);
     else slot.reject(Object.assign(new Error((data && data.error) || `HTTP ${status}`), { status }));
   };
 
@@ -86,7 +92,8 @@
         face.update({ shape: look.shape || "star", color: look.color || "#7b86eb" });
       }
       const title = (look && look.title) ? `키위 · ${look.title}에게 메시지 보내기` : "키위에게 메시지 보내기";
-      input.placeholder = title;
+      placeholder = title;
+      if (!replyId) input.placeholder = title;
       input.setAttribute("aria-label", title);
     } catch {
       cstlConnected = false;
@@ -102,34 +109,29 @@
 
   function captureRegionAttachment(target, index) {
     const b = target && target.bounds;
-    const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.starfallHud;
     if (!bridge || !b || !(b.w > 1 && b.h > 1)) return Promise.resolve(null);
     const id = ++bridgeSeq;
     const label = target.title || `선택한 영역 ${b.w}x${b.h}`;
     const name = `${label}-${index + 1}.png`;
-    return new Promise((resolve) => {
-      bridgePending.set(id, {
-        resolve: (data) => resolve(data && data.id ? data.id : null),
-        reject: () => resolve(null),
-      });
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => cancelBridge(id), 20000);
+      bridgePending.set(id, { resolve, reject, timer, current: turn });
       bridge.postMessage({ op: "captureUpload", id, x: b.x, y: b.y, w: b.w, h: b.h, name });
-      setTimeout(() => {
-        if (!bridgePending.has(id)) return;
-        bridgePending.delete(id);
-        resolve(null);
-      }, 15000);
-    });
+    }).then(data => data.id);
   }
 
   async function askConstellation(text, current, before) {
     const prevBot = (before.chatMessages || []).filter((m) => m.kind === "bot" && !m.projectId).map((m) => m.id);
     const seenIds = new Set(prevBot);
     const attachments = [];
-    for (let idx = 0; idx < selectedTargets.length; idx += 1) {
-      const attId = await captureRegionAttachment(selectedTargets[idx], idx);
+    for (const [index, target] of selectedTargets.entries()) {
+      progress(`화면 첨부 중 ${index + 1}/${selectedTargets.length}`);
+      const id = await captureRegionAttachment(target, index).catch(() => null);
       if (current !== turn) return;
-      if (attId) attachments.push(attId);
+      if (!id) throw Object.assign(new Error(), { capture: true });
+      attachments.push(id);
     }
+    progress("전송 중");
     const payload = { text, computerId: "local" };
     if (attachments.length) payload.attachments = attachments;
     if (selectedTargets.length) {
@@ -154,6 +156,7 @@
     }
     await cstlApi("POST", "/api/chat", payload);
     if (current !== turn) return;
+    progress("처리 중");
     if (runActions.hidden) showWhisper("별채가 처리하고 있어요...");
     setFace("working");
     for (let i = 0; i < 360; i += 1) {
@@ -171,6 +174,7 @@
       const active = (next.liveWorkers || []).find((w) => w.phase !== "done" && w.phase !== "error" && !w.stopped);
       if (active && runActions.hidden) {
         const lastStep = Array.isArray(active.steps) && active.steps.length ? active.steps[active.steps.length - 1].text : "";
+        progress(active.steps?.length ? `${active.steps.length}단계 진행 중` : "진행 중");
         const liveText = lastStep || active.title || "";
         if (liveText && bannerText.textContent !== liveText) showWhisper(liveText);
       }
@@ -184,15 +188,20 @@
       : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
     if (request && ["ask", "run", "observe", "events", "respond", "approve"].includes(path)) options.signal = request.signal;
     const res = await fetch(`${apiBase}/v1/starfall/${path}`, options);
+    if (res.status === 204) return {};
     const data = await res.json().catch(() => null);
     if (data?.missing_permission) {
       const alternative = data.fallback === "read_only" ? "읽기 전용으로 확인해 주세요." : "직접 진행해 주세요.";
-      const error = new Error(`${data.missing_permission}: ${data.reason} ${alternative}`);
+      const permission = new Map([
+        ["accessibility", "손쉬운 사용"], ["screen_recording", "화면 기록"],
+        ["automation", "자동화"], ["microphone", "마이크"],
+      ]).get(data.missing_permission) || "시스템 접근";
+      const error = new Error(`${permission} 권한이 필요해요. ${alternative}`);
       error.status = 403;
       error.permission = true;
       throw error;
     }
-    if (!res.ok || data?.ok === false) {
+    if (!res.ok || !data || typeof data !== "object" || data.ok === false || data.error) {
       const error = new Error(data?.summary || data?.reason || data?.error || `HTTP ${res.status}`);
       error.status = res.status;
       throw error;
@@ -206,6 +215,11 @@
     if (settleMs) faceTimer = setTimeout(() => setFace(voiceOn ? "listening" : "idle"), settleMs);
   }
 
+  function progress(label) {
+    badge.hidden = !label;
+    if (badge.textContent !== label) badge.textContent = label;
+  }
+
   function hideWhisper() {
     clearTimeout(fadeTimer);
     banner.classList.remove("show");
@@ -215,7 +229,8 @@
   }
 
   function showWhisper(text, fadeMs) {
-    hideWhisper();
+    clearTimeout(fadeTimer);
+    actions.hidden = runActions.hidden = true;
     bannerText.textContent = text;
     bannerText.scrollTop = 0;
     banner.classList.add("show");
@@ -235,7 +250,13 @@
   function fail(err) {
     setFace("idle");
     if (err.permission) return showWhisper(err.message);
-    showWhisper(err.status ? `처리하지 못했어요. ${err.message}` : "연결하지 못했어요. 잠시 후 다시 시도해 주세요.", 6000);
+    if (err.capture) return showWhisper("화면을 첨부하지 못했어요. 화면 기록 권한과 연결 상태를 확인해 주세요.");
+    const messages = {
+      403: "권한이 없어요. 시스템 설정에서 접근 권한을 확인해 주세요.",
+      409: "요청이 만료됐어요. 화면을 다시 확인해 주세요.",
+      429: "요청이 많아요. 잠시 후 다시 시도해 주세요.",
+    };
+    showWhisper(messages[err.status] || (err.status ? "요청을 처리하지 못했어요. 잠시 후 다시 시도해 주세요." : "연결하지 못했어요. 잠시 후 다시 시도해 주세요."), 6000);
   }
 
   function present(data, current) {
@@ -245,7 +266,11 @@
     if (uncertain) {
       lastGoal = "";
       setFace("waiting");
-      showWhisper(uncertain.reason || data.summary || "실행 결과를 확인해 주세요.");
+      showWhisper("실행 결과가 확실하지 않아요. 화면을 직접 확인해 주세요.");
+      return;
+    }
+    if (data.state === "failed" || data.state === "error" || data.error || data.ok === false) {
+      fail({ status: 500 });
       return;
     }
     if (data.state === "waiting_confirmation") {
@@ -269,14 +294,14 @@
       return;
     }
     if (data.state === "running" || data.state === "guiding") {
+      progress("진행 중");
       showWhisper(data.summary || "진행하고 있어요...");
       setFace("working");
       return follow(data.run_id, current);
     }
-    const failed = data.state === "failed";
-    const text = data.summary || (failed ? "끝까지 처리하지 못했어요." : "다 끝났어요.");
+    const text = data.summary || "다 끝났어요.";
     showWhisper(text, readingTime(text));
-    setFace(failed ? "idle" : "happy", failed ? 0 : 1200);
+    setFace("happy", 1200);
   }
 
   async function follow(runId, current, asked = 0) {
@@ -295,6 +320,7 @@
       }
       const guides = events.filter((ev) => ev.event === "guide_step_changed" && ev.run_id === runId);
       if (guides.length) {
+        progress(`${guides.length}단계 안내 중`);
         const step = guides[guides.length - 1].step;
         showWhisper([step.title, step.hint].filter(Boolean).join("\n"));
       }
@@ -317,6 +343,7 @@
 
   function setRunning(running) {
     busy = running;
+    progress(running ? "확인 중" : "");
     request = running ? new AbortController() : null;
     pickBtn.disabled = regionBtn.disabled = running;
     bridge?.postMessage({ op: "setRunning", running });
@@ -324,6 +351,7 @@
   }
 
   function showRunAction(text, paused) {
+    if (!paused) progress("응답 대기 중");
     showWhisper(text);
     runActions.hidden = false;
     resumeBtn.hidden = !paused;
@@ -510,17 +538,18 @@
     const targets = pinned ? selectedTargets : lastCursorContext ? [lastCursorContext] : [];
     chips.replaceChildren();
     targets.forEach((target, index) => {
-      const chip = document.createElement("div");
+      const chip = document.createElement("button");
+      chip.type = "button";
       chip.className = pinned ? "att-pill pinned" : "att-pill";
       const label = document.createElement("span");
       label.className = "ctx-label";
       label.textContent = chip.title = targetLabel(target);
-      const remove = document.createElement("button");
-      remove.type = "button";
+      const remove = document.createElement("span");
+      remove.setAttribute("aria-hidden", "true");
       remove.className = "x-btn";
       remove.textContent = "×";
-      remove.setAttribute("aria-label", `${chip.title} 빼기`);
-      remove.addEventListener("click", () => {
+      chip.setAttribute("aria-label", `${chip.title} 빼기`);
+      chip.addEventListener("click", () => {
         if (busy) return;
         if (pinned) removeTarget(index);
         else {
@@ -545,6 +574,7 @@
 
   window.__starfallTargets = (targets, preview) => {
     picking = preview;
+    if (!preview) input.focus();
     selectedTargets = targets.filter(target => !target.secure);
     lastCursorContext = null;
     pickBtn.setAttribute("aria-pressed", String(preview));
@@ -606,10 +636,12 @@
     submit();
   });
   input.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && (ev.isComposing || ev.keyCode === 229)) ev.preventDefault();
+    if (ev.key !== "Enter" || ev.isComposing || ev.keyCode === 229) return;
+    ev.preventDefault();
+    if (!ev.repeat) submit();
   });
   window.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape" || ev.repeat) return;
+    if (ev.key !== "Escape" || ev.repeat || ev.isComposing) return;
     ev.preventDefault();
     if (pickTimer) {
       clearTimeout(pickTimer);
@@ -617,7 +649,9 @@
       pickBtn.setAttribute("aria-pressed", "false");
       if (!busy) turn += 1;
     }
-    if (busy || confirmId || replyId || voiceOn) {
+    if (picking) {
+      bridge?.postMessage({ op: "restoreFocus" });
+    } else if (busy || confirmId || replyId || voiceOn) {
       stop();
     } else if (selectedTargets.length) {
       removeTarget(selectedTargets.length - 1);
@@ -640,8 +674,12 @@
   tray.addEventListener("mouseenter", () => (hovering = true));
   tray.addEventListener("mouseleave", () => (hovering = false));
 
+  window.__starfallFocus = () => {
+    tray.hidden = false;
+    if (!picking) input.focus();
+  };
+  window.__starfallFocus();
   loadAudio();
   syncConstellationLook();
   pollContext();
-  input.focus();
 })();

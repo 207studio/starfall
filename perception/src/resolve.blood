@@ -11,15 +11,15 @@ pub enum ResolveOutcome {
 priv fn tokens(s: str) -> Vec<str> {
     let flat = std.text.lower(s)
     for mark in [".", ",", ":", ";", "!", "?", "\"", "'", "(", ")", "-", "_", "/", "…"] {
-        flat = flat.replace(mark, " ")
+        if flat.contains(mark) { flat = flat.replace(mark, " ") }
     }
     words(flat)
 }
 
 priv fn canonical(t: str) -> str {
     match t {
-        "저장" => "save",
-        "취소" => "cancel",
+        "저장" | "저장하기" => "save",
+        "취소" | "취소하기" => "cancel",
         "닫기" => "close",
         "열기" => "open",
         "삭제" | "remove" => "delete",
@@ -28,8 +28,11 @@ priv fn canonical(t: str) -> str {
         "뒤로" => "back",
         "앞으로" => "forward",
         "새로고침" | "refresh" => "reload",
-        "검색" | "찾기" | "find" => "search",
-        "설정" | "환경설정" | "preferences" => "settings",
+        "검색" | "검색하기" | "찾기" | "find" => "search",
+        "설정" | "setting" | "환경설정" | "preferences" => "settings",
+        "실행취소" | "되돌리기" => "undo",
+        "다시실행" => "redo",
+        "전체선택" | "모두선택" => "selectall",
         "복사" => "copy",
         "붙여넣기" => "paste",
         "전송" | "보내기" | "제출" | "submit" => "send",
@@ -74,37 +77,89 @@ priv fn role_matches(role: protocol.UiRole, hint: str) -> bool {
     tag == hint
 }
 
-priv fn canonical_key(ts: Vec<str>) -> str {
-    let out: Vec<str> = []
-    for t in ts {
-        out.push(canonical(t))
-    }
-    std.text.join(out, " ")
+priv struct LabelQuery {
+    full: str,
+    text: str,
+    compact: str,
+    alias: str,
+    key: str,
+    terms: Vec<str>,
 }
 
-priv fn label_score(label: str, full: Vec<str>, content: Vec<str>) -> u32 {
+priv fn next_char(s: str, at: u64) -> u64 {
+    if at >= s.len() { return at }
+    let b = s.byte(at)
+    if b < 128 { return at + 1 }
+    if b < 224 { return at + 2 }
+    if b < 240 { return at + 3 }
+    at + 4
+}
+
+priv fn has_digit(s: str) -> bool {
+    for k in 0..s.len() {
+        let b = s.byte(k)
+        if b >= 48 && b <= 57 { return true }
+    }
+    false
+}
+
+priv fn near_label(a: str, b: str) -> bool {
+    let n = a.len()
+    let m = b.len()
+    if n < 4 || m < 4 || n > m + 4 || m > n + 4 || n > 96 { return false }
+    if has_digit(a) || has_digit(b) { return false }
+    let i: u64 = 0
+    let shared: u64 = 0
+    loop {
+        if i >= n || i >= m { break }
+        let j = next_char(a, i)
+        if j != next_char(b, i) || a[i..j] != b[i..j] { break }
+        i = j
+        shared += 1
+    }
+    let x = next_char(a, i)
+    let y = next_char(b, i)
+    let tail = a[x..n]
+    let rest = b[y..m]
+    if tail == rest || tail == b[i..m] || a[i..n] == rest {
+        let k: u64 = 0
+        loop {
+            if shared >= 3 || k >= tail.len() { break }
+            k = next_char(tail, k)
+            shared += 1
+        }
+        return shared >= 3
+    }
+    if x >= n || y >= m { return false }
+    let xx = next_char(a, x)
+    let yy = next_char(b, y)
+    a[i..x] == b[y..yy] && a[x..xx] == b[i..y] && a[xx..n] == b[yy..m] && (shared > 0 || xx < n)
+}
+
+priv fn label_score(label: str, q: LabelQuery) -> u32 {
+    if label.is_empty() { return 0 }
     let ts = tokens(label)
     if ts.is_empty() { return 0 }
     let joined = std.text.join(ts, " ")
-    if joined == std.text.join(full, " ") { return 100 }
-    if content.is_empty() { return 0 }
-    if joined == std.text.join(content, " ") { return 95 }
-    let key = canonical_key(ts)
-    if key == canonical_key(content) { return 88 }
+    if joined == q.full { return 100 }
+    if q.terms.is_empty() { return 0 }
+    if joined == q.text { return 95 }
+    let compact = std.text.join(ts, "")
+    if compact == q.compact { return 94 }
     let have: Vec<str> = []
-    for t in ts {
-        have.push(canonical(t))
-    }
-    for t in content {
-        if !have.contains(canonical(t)) { return 0 }
+    for t in ts { have.push(canonical(t)) }
+    if std.text.join(have, "") == q.key || canonical(compact) == q.alias { return 88 }
+    if near_label(compact, q.compact) { return 81 }
+    for t in q.terms {
+        if !have.contains(t) { return 0 }
     }
     70
 }
 
-priv fn node_score(n: protocol.UiNode, full: Vec<str>, content: Vec<str>, hints: Vec<str>) -> u32 {
-    let score = label_score(n.title, full, content)
+priv fn node_score(n: protocol.UiNode, q: LabelQuery, hints: Vec<str>) -> u32 {
+    let score = label_score(n.title, q)
     if n.placeholder is .Some(p) {
-        let alt = label_score(p, full, content)
+        let alt = label_score(p, q)
         if alt > score { score = alt }
     }
     if score == 100 { return score }
@@ -112,9 +167,9 @@ priv fn node_score(n: protocol.UiNode, full: Vec<str>, content: Vec<str>, hints:
     for h in hints {
         if role_matches(n.role, h) { fits = true }
     }
-    if content.is_empty() {
+    if q.terms.is_empty() {
         if fits { return 65 }
-        if full.len() == 1 && full[0] == n.role.short_tag() { return 65 }
+        if q.full == n.role.short_tag() { return 65 }
         return score
     }
     if score == 0 || hints.is_empty() { return score }
@@ -166,11 +221,22 @@ pub fn resolve_target(snap: protocol.UiTreeSnapshot, query: str) -> ResolveOutco
             content.push(t.clone())
         }
     }
+    let terms: Vec<str> = []
+    for t in content { terms.push(canonical(t)) }
+    let compact = std.text.join(content, "")
+    let spec = LabelQuery {
+        full: std.text.join(full, " "),
+        text: std.text.join(content, " "),
+        alias: canonical(compact),
+        compact: move compact,
+        key: std.text.join(terms, ""),
+        terms: move terms,
+    }
     let scores: Vec<u32> = []
     let best: u32 = 0
     for n in marked.0.nodes {
         let score = if is_candidate(n) {
-            node_score(n, full, content, hints)
+            node_score(n, spec, hints)
         } else {
             0
         }

@@ -17,5 +17,5 @@ compile() {
   fi
 }
 compile "$out/starfall-overlay" "$src/OverlayMain.swift" "$src/OverlayProtocol.swift" "$src/StarRenderer.swift"
-compile "$out/starfall-hud" "$src/HudMain.swift" "$src/OsBridge.swift" "$src/OverlayProtocol.swift" "$src/StarRenderer.swift"
+compile "$out/starfall-hud" "$src"/Hud*.swift "$src/OsBridge.swift" "$src/OverlayProtocol.swift" "$src/StarRenderer.swift"
 compile "$out/starfall-os-macos" "$src/OsBridgeMain.swift" "$src/OsBridge.swift" "$src/OverlayProtocol.swift" "$src/StarRenderer.swift"

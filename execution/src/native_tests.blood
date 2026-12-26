@@ -308,3 +308,79 @@ test "local peer agent bus falls back cleanly" {
         assert unsupported
     }
 }
+
+priv const INTERRUPTED_BRIDGE: str = r#"#!/bin/sh
+if [ "$1" != "--daemon" ]; then echo rpc >> "$0.log"; exit 1; fi
+while IFS= read -r request; do
+  case "$request" in
+    *'"op":"permissions"'*) echo '{"accessibility":true}' ;;
+    *'"op":"observe"'*)
+      echo observe >> "$0.log"
+      if [ ! -e "$0.observed" ]; then touch "$0.observed"; exit 1; fi
+      echo '{"seq":9,"app_name":"Recovered","nodes":[]}' ;;
+    *'"op":"frame_hash"'*)
+      echo hash >> "$0.log"
+      if [ ! -e "$0.hashed" ]; then touch "$0.hashed"; exit 1; fi
+      echo '{"width":1,"height":1,"content_hash":"fresh"}' ;;
+    *'"op":"click"'*) echo click >> "$0.log"; exit 1 ;;
+    *'"op":"type_text"'*) echo submit >> "$0.log"; exit 1 ;;
+  esac
+done
+"#
+
+test "daemon retries interrupted observations and hashes once" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("interrupted", INTERRUPTED_BRIDGE)?
+        provide { NativeOsBackend(bin, .Macos) } {
+            assert OsBackend.observe_tree()?.seq == 9
+            assert OsBackend.frame_hash()? == "fresh"
+        }
+        assert std.sys.Fs.read_text("${bin}.log")? == "observe\nobserve\nhash\nhash\n"
+        remove_script(bin)?
+    }
+}
+
+test "daemon never repeats interrupted clicks or submissions" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("interrupted-input", INTERRUPTED_BRIDGE)?
+        provide { NativeOsBackend(bin, .Linux) } {
+            assert error_of(try OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1)) is .Failed { .. }
+            assert error_of(try OsBackend.type_text("hello", true)) is .Failed { .. }
+        }
+        assert std.sys.Fs.read_text("${bin}.log")? == "click\nsubmit\n"
+        remove_script(bin)?
+    }
+}
+
+test "daemon retry exhaustion does not issue a third one-shot request" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("exhausted", r#"#!/bin/sh
+if [ "$1" != "--daemon" ]; then echo rpc >> "$0.log"; exit 1; fi
+read -r probe
+echo '{"accessibility":true}'
+read -r request
+echo lost >> "$0.log"
+"#)?
+        provide { NativeOsBackend(bin, .Linux) } {
+            let result = try OsBackend.observe_tree()
+            assert result is .Err(_)
+        }
+        assert std.sys.Fs.read_text("${bin}.log")? == "lost\nlost\n"
+        remove_script(bin)?
+    }
+}
+
+test "permission denial during daemon handshake stops input" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("denied", r#"#!/bin/sh
+read -r probe
+echo '{"ok":false,"error":"permission_denied","detail":"accessibility denied"}'
+if read -r request; then echo input >> "$0.log"; fi
+"#)?
+        provide { NativeOsBackend(bin, .Macos) } {
+            assert error_of(try OsBackend.type_text("hello", true)) == OsError.PermissionDenied { what: "accessibility denied" }
+        }
+        assert !std.sys.Fs.exists("${bin}.log")?
+        remove_script(bin)?
+    }
+}

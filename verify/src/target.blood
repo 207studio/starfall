@@ -1,6 +1,6 @@
-namespace runtime
+namespace verify
 
-priv fn find_ref(snap: protocol.UiTreeSnapshot, wanted: str) -> Option<protocol.UiNode> {
+pub fn find_ref(snap: protocol.UiTreeSnapshot, wanted: str) -> Option<protocol.UiNode> {
     for node in snap.nodes {
         if node.id == wanted { return .Some(node.clone()) }
         if node.som_mark is .Some(mark) {
@@ -10,7 +10,7 @@ priv fn find_ref(snap: protocol.UiTreeSnapshot, wanted: str) -> Option<protocol.
     .None
 }
 
-priv fn node_at(snap: protocol.UiTreeSnapshot, p: protocol.Point) -> Option<protocol.UiNode> {
+pub fn node_at(snap: protocol.UiTreeSnapshot, p: protocol.Point) -> Option<protocol.UiNode> {
     let best: Option<protocol.UiNode> = .None
     let best_area: u64 = 0
     for node in snap.nodes {
@@ -22,14 +22,14 @@ priv fn node_at(snap: protocol.UiTreeSnapshot, p: protocol.Point) -> Option<prot
     best
 }
 
-priv fn focused_node(snap: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
+pub fn focused_node(snap: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
     for node in snap.nodes {
         if node.focused { return .Some(node.clone()) }
     }
     .None
 }
 
-priv fn explicit_ref(action: protocol.ActionCommand) -> Option<str> {
+pub fn explicit_ref(action: protocol.ActionCommand) -> Option<str> {
     match action {
         .Click { target_ref, .. } => target_ref.clone(),
         .TypeText { target_ref, .. } => target_ref.clone(),
@@ -38,7 +38,7 @@ priv fn explicit_ref(action: protocol.ActionCommand) -> Option<str> {
     }
 }
 
-priv fn target_node(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
+pub fn target_node(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
     if explicit_ref(action) is .Some(wanted) { return find_ref(snap, wanted) }
     match action {
         .Click { point, .. } => if point is .Some(p) { node_at(snap, p) } else { .None },
@@ -48,12 +48,12 @@ priv fn target_node(action: protocol.ActionCommand, snap: protocol.UiTreeSnapsho
     }
 }
 
-priv fn is_stale_replay(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot) -> bool {
+pub fn is_stale_replay(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot) -> bool {
     let .Some(wanted) = explicit_ref(action) else { return false }
     find_ref(snap, wanted).is_none()
 }
 
-priv fn canonical_action(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> protocol.ActionCommand {
+pub fn canonical_action(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> protocol.ActionCommand {
     if explicit_ref(action).is_none() { return action.clone() }
     let .Some(found) = node else { return action.clone() }
     match action {
@@ -76,13 +76,13 @@ priv fn canonical_action(action: protocol.ActionCommand, node: Option<protocol.U
     }
 }
 
-priv fn click_point(point: Option<protocol.Point>, node: Option<protocol.UiNode>) -> Option<protocol.Point> {
+pub fn click_point(point: Option<protocol.Point>, node: Option<protocol.UiNode>) -> Option<protocol.Point> {
     if point is .Some(p) { return .Some(p) }
     if node is .Some(found) { return .Some(found.bounds.center()) }
     .None
 }
 
-priv fn touched_points(action: protocol.ActionCommand, node: Option<protocol.UiNode>, mode: protocol.InputMode) -> Vec<protocol.Point> {
+pub fn touched_points(action: protocol.ActionCommand, node: Option<protocol.UiNode>, mode: protocol.InputMode) -> Vec<protocol.Point> {
     let points: Vec<protocol.Point> = []
     match action {
         .Click { point, .. } => {

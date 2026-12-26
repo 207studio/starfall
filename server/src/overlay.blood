@@ -67,13 +67,16 @@ priv fn write_child(mut slot: Option<std.sys.IoChild>, bin: str, line: str) -> b
         .None => spawn_overlay(bin),
     }
     let .Some(child) = move running else { return false }
+    let busy = false
     let written = try {
-        child.write_all(std.bytes.of_str(line))?
-        true
+        child.write_some(std.bytes.of_str(line))? == line.len()
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { kind, .. } => {
+            busy = kind == std.sys.IoKind.WouldBlock
+            false
+        },
     }
-    if written {
+    if written || busy {
         let vacated = std.mem.replace(mut slot, Option.Some(move child))
         match move vacated {
             .Some(stale) => stale.abort(),
@@ -91,6 +94,7 @@ pub fn OverlayDriver.send_command(driver: OverlayDriver, cmd: protocol.OverlayCo
 }
 
 fn deliver(driver: OverlayDriver, cmd: protocol.OverlayCommand) -> bool needs { std.sys.Process } {
+    if driver.sink == .Noop { return false }
     let line = encode_overlay_ndjson(cmd)
     match driver.sink {
         .Noop => false,

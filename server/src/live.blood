@@ -1,6 +1,7 @@
 namespace server
 
 struct Session {
+    summons: std.sync.Atomic<u64>,
     state: std.sync.Mutex<RouteState>,
     modes: std.sync.Mutex<Map<str, protocol.InputMode>>,
     approvals: runtime.ApprovalQueue,
@@ -9,6 +10,7 @@ struct Session {
 
 fn Session.new() -> Session {
     Session {
+        summons: std.sync.Atomic.new(0),
         state: std.sync.Mutex.new(RouteState {
             cache: runtime.SkillCache.new(SKILL_CACHE_ENTRIES),
             loaded: false,
@@ -114,7 +116,8 @@ fn overlay_command(req: http.Request) -> Option<protocol.OverlayCommand> {
 }
 
 fn Session.close(move session: Session) {
-    let Session { state, modes, approvals, broker } = move session
+    let Session { summons, state, modes, approvals, broker } = move session
+    let _ = std.sync.Atomic.into_inner(move summons)
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move modes)
     runtime.ApprovalQueue.close(move approvals)
@@ -282,7 +285,7 @@ priv fn guarded(element: execution.CursorElement) -> execution.CursorElement {
 
 priv fn admit(element: execution.CursorElement) -> Result<execution.CursorElement, Answer> needs { execution.SurfacePolicy } {
     if execution.SurfacePolicy.check_surface(element.app_name, element.window_title) == execution.SurfaceVerdict.Deny {
-        return Result.Err(refusal(403, "surface denied by policy"))
+        return Result.Err(refusal(403, "보안 정책에 따라 이 화면에 접근할 수 없어요."))
     }
     Result.Ok(guarded(element))
 }
@@ -291,13 +294,13 @@ priv fn visible_tree() -> Result<protocol.UiTreeSnapshot, Answer> needs { execut
     try {
         let tree = execution.OsBackend.observe_tree()?
         if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
-            Result.Err(refusal(403, "surface denied by policy"))
+            Result.Err(refusal(403, "보안 정책에 따라 이 화면에 접근할 수 없어요."))
         } else {
             let redacted = safety.redact_snapshot(tree)
             Result.Ok(redacted.0.clone())
         }
     } catch {
-        e => Result.Err(refusal(500, "observe failed: $e")),
+        _ => Result.Err(refusal(500, "화면을 읽지 못했어요. 화면 기록 권한을 확인해 주세요.")),
     }
 }
 
@@ -612,13 +615,52 @@ fn ask_request(text: str, area: Option<protocol.Rect>, targets: Vec<SelectedTarg
     })
 }
 
+priv fn auth_message(text: str) -> bool {
+    mentions(std.text.lower(text), ["unauthorized", "unauthenticated", "authentication", "autherror", "auth failed", "forbidden", "401", "403", "api_key", "api key", "apikey", "invalid token", "login required", "sign in"])
+}
+
+priv fn unsafe_message(text: str) -> bool {
+    auth_message(text) || mentions(text, ["{", "}", "[\"", "```", "Bearer "])
+}
+
+fn localized_status(status: protocol.TaskRunStatus) -> protocol.TaskRunStatus {
+    let out = status.clone()
+    let text = status.summary.trim()
+    out.summary = match status.state {
+        .Completed => {
+            if status.mode == .DryRun { "실행하지 않고 작업 계획만 확인했어요." }
+            else if status.mode == .Guide { "화면 안내를 마쳤어요." }
+            else if text.is_empty() || text.starts_with("reflex ") || text == "skill replay completed" || unsafe_message(text) { "작업을 완료했어요." }
+            else { "작업을 완료했어요. $text" }
+        },
+        .WaitingConfirmation => "계속하려면 작업을 승인해 주세요.",
+        .WaitingHumanInput => {
+            if unsafe_message(text) { "계속하려면 추가 정보가 필요해요." }
+            else { "답변이 필요해요. $text" }
+        },
+        .Cancelled => "작업을 취소했어요.",
+        _ => {
+            if status.stop_reason == .Some(.SafetyDenied) { "안전을 위해 작업을 중단했어요." }
+            else if status.stop_reason == .Some(.MaxSteps) { "단계 제한에 도달해 작업을 중단했어요." }
+            else if auth_message(text) { "AI 서비스에 로그인하거나 API 키를 확인해 주세요." }
+            else if text.contains("display lease") { "다른 작업이 화면을 사용 중이에요. 잠시 후 다시 시도해 주세요." }
+            else if text.contains("planner") || text.contains("engine") { "작업 계획을 만들지 못했어요. AI 서비스 연결을 확인해 주세요." }
+            else { "작업을 마치지 못했어요. 화면 상태를 확인하고 다시 시도해 주세요." }
+        },
+    }
+    for i in 0..out.receipts.len() {
+        if unsafe_message(out.receipts[i].reason) { out.receipts[i].reason = "단계 결과를 확인해 주세요." }
+    }
+    out
+}
+
 fn guide_summary(status: protocol.TaskRunStatus, steps: Vec<protocol.GuideStep>) -> protocol.TaskRunStatus {
     let out = status.clone()
     if out.mode == protocol.InputMode.Guide && out.state == protocol.RunState.Completed {
         if steps.is_empty() {
             out.summary = "화면에서 해당 항목을 찾지 못했어요. 항목 이름을 함께 말씀해 주세요."
         } else {
-            let title = steps[0].title.clone()
+            let title = if unsafe_message(steps[0].title) { "선택한 항목" } else { clipped(steps[0].title) }
             out.summary = "「${title}」 위치를 표시했어요."
         }
     }
@@ -639,9 +681,10 @@ fn permission_refusal(acting: bool) -> Option<Answer> needs { execution.OsBacken
         else if acting && !permissions.automation { "automation" }
         else { return .None }
     let fallback = if permissions.accessibility { "read_only" } else { "manual" }
+    let label = if missing == "accessibility" { "손쉬운 사용" } else if missing == "automation" { "자동화" } else { "화면 기록" }
     let detail = PermissionRefusal {
         missing_permission: missing.clone(),
-        reason: "${missing} 권한이 없어서 실행할 수 없어요.",
+        reason: "시스템 설정에서 ${label} 권한을 허용해 주세요.",
         fallback: fallback.clone(),
     }
     .Some(Answer { status: 403, body: std.json.encode(detail) })

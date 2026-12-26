@@ -1,5 +1,5 @@
 Workspace {
-    members: ["protocol", "safety", "perception", "execution", "engine", "runtime", "server", "cli"]
+    members: ["protocol", "safety", "perception", "execution", "engine", "verify", "runtime", "server", "cli"]
     toolchain: "0.0.22"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

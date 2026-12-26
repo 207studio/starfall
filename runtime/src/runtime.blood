@@ -117,6 +117,52 @@ priv fn enter_target_app(
     }
 }
 
+priv fn traversal_goal(goal: str) -> bool {
+    let text = " ${std.text.lower(goal)} "
+    for phrase in ["one by one", "one at a time", " each ", " every ", " all items", " all tabs", " all rows", "through the list", "through the sidebar", "in order", "하나씩", "차례로", "순서대로", "각각", "모든 항목", "하나하나", "순차적으로", "한 개씩"] {
+        if text.contains(phrase) { return true }
+    }
+    false
+}
+
+priv fn brief(text: str) -> str {
+    let line = text.trim().replace("\n", " ").replace("\r", " ")
+    if line.len() <= 120 { return line }
+    line[0..line.floor_char_boundary(120)].clone()
+}
+
+priv fn target_label(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> str {
+    if node is .Some(item) {
+        if item.secure { return "[secure]" }
+        if !item.title.is_empty() { return brief(item.title) }
+        return "at ${item.bounds.x},${item.bounds.y}"
+    }
+    if action is .Click { point, .. } {
+        if point is .Some(at) { return "at ${at.x},${at.y}" }
+    }
+    ""
+}
+
+priv fn visit_key(tree: protocol.UiTreeSnapshot, action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> str {
+    if action is .Click { .. } {
+        let scope_key = "${tree.app_pid}:${tree.window_id}"
+        if node is .Some(item) {
+            if !item.secure && !item.title.trim().is_empty() {
+                let title = std.text.lower(item.title.trim())
+                for other in tree.nodes {
+                    if !other.secure && other.bounds != item.bounds && other.title == item.title {
+                        return "$scope_key:$title:${item.bounds.x},${item.bounds.y}"
+                    }
+                }
+                return "$scope_key:$title"
+            }
+        }
+        let label = target_label(action, node)
+        if !label.is_empty() { return "$scope_key:$label" }
+    }
+    ""
+}
+
 priv fn drive_loop(
     req: protocol.TaskRunRequest,
     run_id: str,
@@ -129,8 +175,10 @@ priv fn drive_loop(
     mut receipts: Vec<protocol.StepReceipt>,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
     let history: Vec<str> = []
+    let traversal = traversal_goal(req.goal)
+    let visited: Vec<str> = []
     let recorded: Vec<protocol.ActionCommand> = []
-    let cacheable = true
+    let cacheable = req.allow_skill_cache && !traversal
     let origin_app = ""
     let previous: Option<protocol.UiTreeSnapshot> = .None
     let replay: Vec<protocol.ActionCommand> = []
@@ -162,8 +210,6 @@ priv fn drive_loop(
             return ending(.Failed, .SafetyDenied, "surface denied by policy", step)
         }
         let marked = perception.assign_som_marks(redacted.0)
-        let packet = perception.build_packet(previous, redacted.0, true, 0, redacted.1)
-        previous = .Some(redacted.0.clone())
 
         if step == 0 {
             for target in req.selected {
@@ -171,14 +217,14 @@ priv fn drive_loop(
                     receipts.push(protocol.StepReceipt {
                         step_index: step, action: "selection", target_app: target.app_name.clone(),
                         target_window_id: target.window_id, pre_hash: "", post_hash: engine.tree_digest(tree),
-                        outcome: .Uncertain, reason: STALE_TARGET,
+                        outcome: .Uncertain, reason: verify.STALE_TARGET,
                     })
-                    record(run_id, step, .Blocked, STALE_TARGET)
-                    return failed(STALE_TARGET, step)
+                    record(run_id, step, .Blocked, verify.STALE_TARGET)
+                    return failed(verify.STALE_TARGET, step)
                 }
             }
             origin_app = tree.app_name.clone()
-            if req.allow_skill_cache {
+            if cacheable {
                 if cache.lookup(tree.app_name, req.goal) is .Some(entry) {
                     replay = entry.actions.clone()
                     replaying = !replay.is_empty()
@@ -191,14 +237,14 @@ priv fn drive_loop(
         let infer_us: u64 = 0
         if replaying {
             let cursor = step.to_u64()
-            if is_stale_replay(replay[cursor], marked.0) {
+            if verify.is_stale_replay(replay[cursor], marked.0) {
                 replaying = false
             } else {
                 chosen = .Some(replay[cursor].clone())
                 via = "skill_cache"
             }
         }
-        if chosen.is_none() && step == 0 && req.allow_reflex {
+        if chosen.is_none() && step == 0 && !traversal && req.allow_reflex {
             if perception.match_reflex(req.goal, marked.0) is .Some(reflex) {
                 chosen = .Some(reflex.clone())
                 via = "reflex"
@@ -210,22 +256,50 @@ priv fn drive_loop(
                     return failed("engine '$wanted' is not available", step)
                 }
             }
-            let asked_ns = std.sys.Clock.now()
-            let planned: Result<protocol.ActionCommand, engine.EngineError> = try engine.Planner.plan_step(req.goal, packet, history)
-            infer_us = micros_since(asked_ns)
-            match planned {
-                .Ok(command) => chosen = .Some(command.clone()),
-                .Err(error) => {
-                    if error == engine.EngineError.Cancelled {
-                        return ending(.Cancelled, .UserCancelled, "planner cancelled", step)
+            if !history.is_empty() {
+                let last = history.len() - 1
+                for focused in redacted.0.nodes {
+                    if focused.focused && !focused.secure && !focused.title.is_empty() {
+                        history[last] = "${history[last]}; focus: ${brief(focused.title)}"
+                        break
                     }
-                    return failed("planner failed: $error", step)
-                },
+                }
             }
+            let packet = perception.build_packet(previous, redacted.0, true, 0, redacted.1)
+            let asked_ns = std.sys.Clock.now()
+            for attempt in 0..2 {
+                if kill_switch.is_tripped() { return killed(step) }
+                let planned: Result<protocol.ActionCommand, engine.EngineError> = try engine.Planner.plan_step(req.goal, packet, history)
+                match planned {
+                    .Ok(command) => {
+                        if traversal && !visited.is_empty() {
+                            let target = verify.target_node(command, marked.0)
+                            let key = visit_key(redacted.0, command, target)
+                            if visited.contains(key) {
+                                if attempt == 1 {
+                                    record(run_id, step, .Blocked, "repeated traversal target")
+                                    return failed("repeated traversal target", step)
+                                }
+                                history.push("Already visited ${target_label(command, target)}. Choose an unvisited item or finish.")
+                                continue
+                            }
+                        }
+                        chosen = .Some(command.clone())
+                        break
+                    },
+                    .Err(error) => {
+                        if error == engine.EngineError.Cancelled {
+                            return ending(.Cancelled, .UserCancelled, "planner cancelled", step)
+                        }
+                        return failed("planner failed: $error", step)
+                    },
+                }
+            }
+            infer_us = micros_since(asked_ns)
         }
         let action = chosen ?? protocol.ActionCommand.Abort { reason: "no action selected" }
-        let name = action_name(action)
-        let node = target_node(action, marked.0)
+        let name = verify.action_name(action)
+        let node = verify.target_node(action, marked.0)
 
         EventSink.emit(protocol.SessionEvent.StepPlanned {
             run_id: run_id.clone(),
@@ -239,11 +313,11 @@ priv fn drive_loop(
             .Deny => {
                 EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: run_id.clone(), verdict: verdict.clone() })
                 record(run_id, step, .Blocked, "$name blocked: ${verdict.rule_id}")
-                let denied = evidence(step, action, tree)
+                let denied = verify.evidence(step, action, tree)
                 denied.reason = verdict.reason.clone()
                 if verdict.rule_id == "stale_target" {
                     denied.outcome = .Uncertain
-                    denied.reason = STALE_TARGET
+                    denied.reason = verify.STALE_TARGET
                 }
                 receipts.push(denied.clone())
                 if verdict.rule_id == "kill_switch" { return killed(step) }
@@ -280,7 +354,7 @@ priv fn drive_loop(
             .Allow => {},
         }
 
-        for point in touched_points(action, node, req.mode) {
+        for point in verify.touched_points(action, node, req.mode) {
             if shield.is_shielded(point) {
                 EventSink.emit(protocol.SessionEvent.SafetyDecision {
                     run_id: run_id.clone(),
@@ -291,6 +365,9 @@ priv fn drive_loop(
                         reason: "Target is under a shielded HUD region",
                     },
                 })
+                let blocked = verify.evidence(step, action, tree)
+                blocked.reason = "dispatch_shield"
+                receipts.push(blocked.clone())
                 record(run_id, step, .Blocked, "$name blocked: dispatch_shield")
                 return ending(.Failed, .SafetyDenied, "target is under a shielded HUD region", step)
             }
@@ -312,7 +389,7 @@ priv fn drive_loop(
         }
 
         let exec_ns = std.sys.Clock.now()
-        let outcome = checked_step(step, action, node, tree, req.mode, kill_switch, mut receipts)
+        let outcome = verify.checked_step(step, action, node, tree, req.mode, kill_switch, mut receipts)
         let exec_us = micros_since(exec_ns)
 
         EventSink.emit(protocol.SessionEvent.StepExecuted {
@@ -334,7 +411,7 @@ priv fn drive_loop(
         let cursor_point: Option<protocol.Point> = .None
         let ripple = false
         if action is .Click { point, .. } {
-            cursor_point = click_point(point, node)
+            cursor_point = verify.click_point(point, node)
             ripple = outcome.ok
         }
         let phase: protocol.OverlayPhase = if replaying { .SkillReplay } else { .Acting }
@@ -357,14 +434,15 @@ priv fn drive_loop(
             return failed(outcome.detail, step + 1)
         }
         record(run_id, step, .Executed, "$name via $via")
-        history.push("$via $name: ${outcome.detail}")
 
         let finished: Option<str> = .None
         if action is .Done(summary) {
             finished = .Some(summary.clone())
         } else {
-            if !is_replayable(action) || safety.high_impact(action, node) { cacheable = false }
-            recorded.push(canonical_action(action, node))
+            if cacheable {
+                cacheable = verify.is_replayable(action) && !safety.high_impact(action, node)
+                if cacheable { recorded.push(verify.canonical_action(action, node)) }
+            }
             if via == "reflex" {
                 finished = .Some("reflex $name completed")
             } else if replaying && step.to_u64() + 1 == replay.len() {
@@ -372,11 +450,23 @@ priv fn drive_loop(
             }
         }
         if finished is .Some(summary) {
-            if req.allow_skill_cache && cacheable && !recorded.is_empty() {
+            if cacheable && !recorded.is_empty() {
                 cache.promote(origin_app, req.goal, recorded)
             }
             return ending(.Completed, .Completed, summary, step + 1)
         }
+        let label = target_label(action, node)
+        let key = if traversal { visit_key(redacted.0, action, node) } else { "" }
+        let result = if traversal && !key.is_empty() {
+            visited.push(key.clone())
+            "visited; do not repeat"
+        } else { "ok" }
+        let detail = if receipts.len() > 0 && receipts[receipts.len() - 1].step_index == step {
+            let receipt = receipts[receipts.len() - 1].clone()
+            if receipt.outcome == .Verified { "verified" } else { brief(receipt.reason) }
+        } else { brief(outcome.detail) }
+        history.push("#$step ${brief(redacted.0.app_name)} $via $name [$label]: $result; $detail")
+        previous = .Some(redacted.0.clone())
     }
     ending(.Failed, .MaxSteps, "step budget exhausted", req.max_steps)
 }

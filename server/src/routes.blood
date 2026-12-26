@@ -39,7 +39,6 @@ struct RouteState {
     loaded: bool,
     mode: protocol.InputMode,
     runs: u64,
-    summon_seq: u64 = 0,
 }
 
 priv fn load_cache(path: str) -> runtime.SkillCache needs { std.sys.Fs } {
@@ -125,7 +124,7 @@ priv fn trim_events(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionE
     events.with_mutex { mut g =>
         let count = g.len()
         if count > EVENTS_KEPT {
-            g = g.slice(count - EVENTS_KEPT, count)
+            g = g.slice(count - EVENTS_RECENT, count)
         }
     }
 }
@@ -171,10 +170,12 @@ priv fn launch(
     if status.state == protocol.RunState.WaitingConfirmation {
         session.modes.with { mut g => g.insert(run_id.clone(), status.mode) }
     }
-    save_cache(cache, config.skill_cache_path)
+    if req.allow_skill_cache && status.state == .Completed && req.mode != .Guide && req.mode != .DryRun {
+        save_cache(cache, config.skill_cache_path)
+    }
     session.state.with { mut g => g.cache = cache }
     trim_events(events)
-    status
+    localized_status(status)
 }
 
 priv fn dispatch(
@@ -187,7 +188,7 @@ priv fn dispatch(
     driver: std.sync.Shared<OverlayDriver>,
 ) -> http.Outcome needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !request_allowed(req, config) {
-        return http.Outcome.Reply(reply_json(refusal(403, "loopback requests only")))
+        return http.Outcome.Reply(reply_json(refusal(403, "이 컴퓨터에서 보낸 요청만 허용돼요.")))
     }
     if http.unmatched_response(req) is .Some(response) {
         return http.Outcome.Reply(response)
@@ -208,13 +209,16 @@ priv fn dispatch(
         RUN_ROUTE => {
             let fallback = session.state.with { mut g => g.mode }
             if run_request(req, fallback) is .Some(request) {
+                if request.goal.trim().is_empty() && request.guide_steps.is_empty() {
+                    return http.Outcome.Reply(reply_json(refusal(400, "작업 내용을 입력해 주세요.")))
+                }
                 if permission_refusal(request.mode == .Drive || request.mode == .Background) is .Some(denied) {
                     return http.Outcome.Reply(reply_json(denied))
                 }
                 let status = launch(request, config, session, locks, kill_switch, events, driver)
                 reply_json(answer(std.json.encode(status)))
             } else {
-                reply_json(refusal(400, "invalid run request"))
+                reply_json(refusal(400, "실행 요청 형식을 확인해 주세요."))
             }
         },
         STOP_ROUTE => {
@@ -261,16 +265,16 @@ priv fn dispatch(
         },
         OVERLAY_ROUTE => {
             if overlay_command(req) is .Some(command) {
-                if command is .Summon { session.state.with { mut g => g.summon_seq += 1 } }
+                if command is .Summon { let _ = session.summons.fetch_add(1, .Relaxed) }
                 let out = overlay_answer(driver, command)
                 trim_events(events)
                 reply_json(out)
             } else {
-                reply_json(refusal(400, "invalid overlay command"))
+                reply_json(refusal(400, "화면 표시 명령을 확인해 주세요."))
             }
         },
         SUMMON_ROUTE => {
-            let seq = session.state.with { mut g => g.summon_seq }
+            let seq = session.summons.load(.Relaxed)
             reply_json(answer("{\"seq\":${seq}}"))
         },
         AUDIO_ROUTE => reply_json(audio_answer()),
@@ -286,9 +290,9 @@ priv fn dispatch(
             if ask_body(req) is .Some(body) {
                 let text = (body.text ?? body.goal ?? "").trim().clone()
                 if text.is_empty() {
-                    reply_json(refusal(400, "text is required"))
+                    reply_json(refusal(400, "질문이나 작업 내용을 입력해 주세요."))
                 } else if denied_targets(body.targets) {
-                    reply_json(refusal(403, "surface denied by policy"))
+                    reply_json(refusal(403, "보안 정책에 따라 이 화면에 접근할 수 없어요."))
                 } else if permission_refusal(classify_auto_mode(text) == .Drive) is .Some(denied) {
                     reply_json(denied)
                 } else if is_screen_question(text) {
@@ -303,7 +307,7 @@ priv fn dispatch(
                     }
                 }
             } else {
-                reply_json(refusal(400, "invalid ask request"))
+                reply_json(refusal(400, "질문 형식을 확인해 주세요."))
             }
         },
         INDEX_ROUTE => static_answer(config, "index.html", "text/html; charset=utf-8"),

@@ -1,10 +1,10 @@
-namespace runtime
+namespace verify
 
-priv fn refused(detail: str) -> execution.ExecOutcome {
+pub fn refused(detail: str) -> execution.ExecOutcome {
     execution.ExecOutcome { ok: false, rung: .AxAction, detail: detail.clone() }
 }
 
-priv fn done_outcome(detail: str) -> execution.ExecOutcome {
+pub fn done_outcome(detail: str) -> execution.ExecOutcome {
     execution.ExecOutcome { ok: true, rung: .AxAction, detail: detail.clone() }
 }
 
@@ -47,7 +47,7 @@ priv fn hid(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> ex
     }
 }
 
-priv fn perform(
+pub fn perform(
     action: protocol.ActionCommand,
     node: Option<protocol.UiNode>,
     mode: protocol.InputMode,
@@ -80,7 +80,7 @@ priv fn perform(
     }
 }
 
-priv fn action_name(action: protocol.ActionCommand) -> str {
+pub fn action_name(action: protocol.ActionCommand) -> str {
     match action {
         .Click { .. } => "click",
         .Move { .. } => "move",
@@ -102,7 +102,7 @@ priv fn action_name(action: protocol.ActionCommand) -> str {
     }
 }
 
-priv fn is_replayable(action: protocol.ActionCommand) -> bool {
+pub fn is_replayable(action: protocol.ActionCommand) -> bool {
     match action {
         .Click { .. } | .Move { .. } | .Drag { .. } | .Scroll { .. } | .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .OpenApp { .. } | .OpenUrl { .. } | .Wait { .. } => true,
         .RunShell { .. } | .FillSecret { .. } | .AskUser { .. } | .AgentStatus { .. } | .AgentMessage { .. } | .Done { .. } | .Abort { .. } => false,

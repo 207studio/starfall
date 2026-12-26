@@ -220,8 +220,8 @@ test "reflex navigation scroll and media" {
 test "reflex opens apps" {
     assert app("open Safari") == "Safari"
     assert app("switch to Visual Studio Code") == "Visual Studio Code"
-    assert app("사파리 열어") == "사파리"
-    assert app("카카오톡을 보여줘") == "카카오톡"
+    assert app("사파리 열어") == "Safari"
+    assert app("카카오톡을 보여줘") == "KakaoTalk"
     assert app("open the file menu") == ""
     assert app("새 탭 열어") == ""
     assert app("open example.com") == ""
@@ -264,4 +264,74 @@ test "reflex falls through on compound and free text" {
     ] {
         assert reflex(goal) == Option.None
     }
+}
+
+test "instant bilingual editing shortcuts" {
+    for g in ["copy", "복사", "복사해"] { assert keys(g) == "cmd+c" }
+    for g in ["PASTE", "붙여넣기", "붙여넣어", "붙여넣어줘"] { assert keys(g) == "cmd+v" }
+    for g in ["undo", "실행취소", "되돌려"] { assert keys(g) == "cmd+z" }
+    for g in ["redo", "다시실행"] { assert keys(g) == "cmd+shift+z" }
+    for g in ["Select All", "전체선택", "모두 선택"] { assert keys(g) == "cmd+a" }
+    for g in ["save", "저장", "저장해"] { assert keys(g) == "cmd+s" }
+    for g in ["Find", "검색", "찾기"] { assert keys(g) == "cmd+f" }
+}
+
+test "instant bilingual tabs windows and confirmation" {
+    for g in ["new tab", "새 탭"] { assert keys(g) == "cmd+t" }
+    for g in ["close tab", "탭 닫기"] { assert keys(g) == "cmd+w" }
+    for g in ["next tab", "다음 탭"] { assert keys(g) == "ctrl+tab" }
+    for g in ["previous tab", "prev tab", "이전 탭"] { assert keys(g) == "ctrl+shift+tab" }
+    for g in ["close window", "창 닫기"] { assert keys(g) == "cmd+shift+w" }
+    for g in ["minimize", "최소화"] { assert keys(g) == "cmd+m" }
+    for g in ["enter", "confirm", "엔터", "확인"] { assert keys(g) == "enter" }
+    for g in ["escape", "ESC", "취소"] { assert keys(g) == "escape" }
+}
+
+test "instant app aliases particles and launch verbs" {
+    assert app("크롬을 열어줘!") == "Google Chrome"
+    assert app("사파리켜줘") == "Safari"
+    assert app("파인더 실행해줘") == "Finder"
+    assert app("터미널 켜 줘") == "Terminal"
+    assert app("슬랙 열어줘") == "Slack"
+    assert app("메모를 켜줘") == "Notes"
+    assert app("카톡 실행해줘") == "KakaoTalk"
+    assert app("노션 열어줘") == "Notion"
+    assert app("피그마 켜줘") == "Figma"
+    assert app("비에스코드 열어줘") == "Visual Studio Code"
+    assert app("LAUNCH VSCode") == "Visual Studio Code"
+    assert app("별채 실행해줘") == "Constellation"
+    assert app("컨스털레이션 열어줘") == "Constellation"
+    assert app("안티그래비티 열어줘") == "Antigravity"
+    assert app("launch My Custom Editor") == "My Custom Editor"
+}
+
+test "instant web addresses preserve case and default to https" {
+    assert reflex("https://example.com/Ab?X=Y&z=1") == .Some(protocol.ActionCommand.OpenUrl { url: "https://example.com/Ab?X=Y&z=1" })
+    assert reflex("http://localhost:8080/Test!") == .Some(protocol.ActionCommand.OpenUrl { url: "http://localhost:8080/Test!" })
+    assert reflex("OPEN http://example.org/A") == .Some(protocol.ActionCommand.OpenUrl { url: "http://example.org/A" })
+    assert reflex("www.example.org") == .Some(protocol.ActionCommand.OpenUrl { url: "https://www.example.org" })
+    for host in ["example.com", "test.co.kr", "example.ai", "example.dev"] {
+        assert reflex("open ${host}") == .Some(protocol.ActionCommand.OpenUrl { url: "https://${host}" })
+        assert reflex("${host} 열어줘") == .Some(protocol.ActionCommand.OpenUrl { url: "https://${host}" })
+    }
+}
+
+test "reflex rejects unsafe or compound requests" {
+    for g in ["open example.com then save", "launch Mail & open Safari", "open Chrome && copy", "크롬 켜고 메모 열어줘", "크롬 열어서 검색해줘", "복사하고 붙여넣기", "paste Hello", "안녕 붙여넣어", "open https://", "open a..com", "open https://example.com:99999", "새\n탭", "open file:///tmp", "open user@example.com"] {
+        assert reflex(g) == Option.None
+    }
+}
+
+test "resolve spacing aliases and one edit without breaking ties" {
+    let snap = snapshot([node("pref", .Button, "Account Settings", 0), node("ko", .Button, "환경 설정", 50), node("login", .Button, "Sign In", 90)])
+    assert matched_id(snap, "ACCOUNTsettings") == "pref"
+    assert matched_id(snap, "account settigns") == "pref"
+    assert matched_id(snap, "환경설정") == "ko"
+    assert matched_id(snap, "환경설졍") == "ko"
+    assert matched_id(snap, "로그인") == "login"
+    assert matched_id(editor(), "SEARH") == "ambiguous:2"
+    assert matched_id(editor(), "searhc button") == "search_button"
+    assert matched_id(snapshot([node("one", .Button, "Draft 1", 0)]), "Draft 2") == "none"
+    assert matched_id(editor(), "취지") == "none"
+    assert reflex("click Saev") == reflex("click save")
 }

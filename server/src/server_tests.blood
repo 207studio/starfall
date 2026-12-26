@@ -679,6 +679,7 @@ test "overlay commands and guide runs reach the overlay driver" {
             assert body_of(response) == r#"{"ok":true,"sent":true}"#
         }
         assert posted("/v1/starfall/overlay", r#"{"type":"explode"}"#).status == 400
+        assert fetched(http.TestReq.get("/v1/starfall/summon")) == r#"{"seq":1}"#
         assert sent(driver).len() == 3
         assert fetched(http.TestReq.get("/v1/starfall/events")).contains("overlay")
         let guided = posted("/v1/starfall/run", r#"{"goal":"save","mode":"guide","guide_steps":[{"index":0,"total":1,"rect":{"x":1,"y":2,"w":3,"h":4},"title":"Run step","hint":"Press"}]}"#)
@@ -872,10 +873,12 @@ test "ask answers screen questions without acting and runs commands" {
         assert scrolled.mode == protocol.InputMode.Drive
         assert scrolled.state == protocol.RunState.Completed
         assert scrolled.steps_taken == 1
+        assert scrolled.summary == "작업을 완료했어요."
         assert clicks(state) == ["scroll:0,-600"]
 
         let risky = status_of(posted("/v1/starfall/ask", r#"{"text":"tidy things up"}"#))
         assert risky.state == protocol.RunState.WaitingConfirmation
+        assert risky.summary.contains("승인")
         assert fetched(http.TestReq.get("/v1/starfall/approvals")).contains(risky.run_id)
         assert clicks(state).len() == 1
 
@@ -1050,4 +1053,20 @@ test "stale actions, approval invalidation, frozen submit and missing permission
         }
     }
     provide { std.sys.SystemProcess } { release_driver(move driver) }
+}
+
+test "run and ask summaries hide provider failures without changing run metadata" {
+    let status = protocol.TaskRunStatus {
+        run_id: "auth", mode: .Drive, state: .Failed, steps_taken: 1, max_steps: 5,
+        stop_reason: .Some(.Error), elapsed_ms: 42, receipts: [],
+        summary: r#"planner failed: 401 Unauthorized {"error":"private"}"#,
+    }
+    let clean = localized_status(status)
+    assert clean.summary.contains("로그인")
+    assert !clean.summary.contains("Unauthorized") && !clean.summary.contains("private")
+    assert clean.run_id == status.run_id && clean.elapsed_ms == 42 && clean.stop_reason == status.stop_reason
+    status.state = .Completed
+    status.stop_reason = .Some(.Completed)
+    status.summary = r#"{"raw":"private"}"#
+    assert localized_status(status).summary == "작업을 완료했어요."
 }

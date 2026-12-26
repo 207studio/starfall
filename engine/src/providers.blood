@@ -102,7 +102,7 @@ pub fn parse_openai_models_json(body: str) -> Vec<str> {
         let list = std.json.decode<ModelList>(body)?
         let ids: Vec<str> = []
         for entry in list.data {
-            ids.push(entry.id.clone())
+            if !entry.id.trim().is_empty() { ids.push(entry.id.clone()) }
         }
         ids
     } catch {
@@ -129,7 +129,7 @@ priv fn first_model(body: Vec<u8>) -> Option<str> {
 }
 
 pub fn probe_local_provider(spec: LocalProviderSpec) -> protocol.EngineStatus needs { http.Client } {
-    let limits = http.ClientTimeout { connect_ms: 500, headers_ms: 2_000, total_ms: 2_000, idle_ms: 2_000 }
+    let limits = http.ClientTimeout { connect_ms: 250, headers_ms: 750, total_ms: 750, idle_ms: 750 }
     let url = "${spec.default_endpoint}/models"
     try {
         let request = http.ClientRequest.get(url).with_timeout(limits).with_max_response_bytes(1_048_576)
@@ -138,6 +138,7 @@ pub fn probe_local_provider(spec: LocalProviderSpec) -> protocol.EngineStatus ne
             unavailable(spec, "HTTP ${response.status} from ${url}")
         } else {
             let model = first_model(response.body)
+            if model.is_none() { return unavailable(spec, "No usable model at ${url}; check server or load a model") }
             protocol.EngineStatus {
                 id: spec.id.clone(),
                 name: spec.name.clone(),
@@ -149,6 +150,7 @@ pub fn probe_local_provider(spec: LocalProviderSpec) -> protocol.EngineStatus ne
             }
         }
     } catch {
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => unavailable(spec, "cannot reach ${url}"),
+        http.ClientError.Request { .. } => unavailable(spec, "GET ${url} failed (750ms limit)"),
+        http.ClientError.Response { .. } => unavailable(spec, "Failed reading ${url} (750ms, 1 MiB limit)"),
     }
 }

@@ -25,12 +25,12 @@ priv fn trim_punctuation(s: str) -> str {
     out
 }
 
-priv fn is_compound(goal: str) -> bool {
-    let padded = " ${trim_punctuation(normalize_text(goal))} "
-    for joiner in [" and ", " then ", "하고", "한 뒤", "한 다음", "한 후", "그리고", "열고", "누르고", ";", ",", "，", ". "] {
+priv fn is_compound(g: str) -> bool {
+    let padded = " ${g} "
+    for joiner in [" and ", " then ", " after ", " afterwards ", " before ", " also ", " followed by ", " & ", "&&", "|", " + ", "열어 놓고", "열어두고", "열어주고", "켜주고", "해주고", "켜고", "닫고", "열어서", "켜서", "한뒤", "한다음", "한후", "하고", "한 뒤", "한 다음", "한 후", "그리고", "열고", "누르고", ";", ",", "，", ". ", "! ", "? "] {
         if padded.contains(joiner) { return true }
     }
-    goal.trim().contains("\n")
+    false
 }
 
 priv fn is_free_text(g: str) -> bool {
@@ -58,6 +58,21 @@ priv fn scroll(snap: protocol.UiTreeSnapshot, dy: i32) -> Option<protocol.Action
 
 priv fn fixed_command(g: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
     match g {
+        "copy" | "복사" | "복사해" | "복사해줘" => combo(["cmd", "c"]),
+        "paste" | "붙여넣기" | "붙여 넣기" | "붙여넣어" | "붙여넣어줘" | "붙여 넣어줘" => combo(["cmd", "v"]),
+        "undo" | "실행취소" | "실행 취소" | "되돌려" | "되돌려줘" => combo(["cmd", "z"]),
+        "redo" | "다시실행" | "다시 실행" => combo(["cmd", "shift", "z"]),
+        "select all" | "전체선택" | "전체 선택" | "모두 선택" | "모두선택" => combo(["cmd", "a"]),
+        "save" | "저장" | "저장해" | "저장해줘" => combo(["cmd", "s"]),
+        "find" | "search" | "검색" | "찾기" => combo(["cmd", "f"]),
+        "new tab" | "open new tab" | "open a new tab" | "새 탭" | "새탭" | "새 탭 열어" | "새 탭 열어줘" => combo(["cmd", "t"]),
+        "close tab" | "탭 닫기" | "탭 닫아" | "탭 닫아줘" => combo(["cmd", "w"]),
+        "next tab" | "다음 탭" | "다음탭" => combo(["ctrl", "tab"]),
+        "previous tab" | "prev tab" | "이전 탭" | "이전탭" => combo(["ctrl", "shift", "tab"]),
+        "close window" | "창 닫기" | "창 닫아" | "창 닫아줘" => combo(["cmd", "shift", "w"]),
+        "minimize" | "minimize window" | "최소화" | "창 최소화" => combo(["cmd", "m"]),
+        "enter" | "return" | "confirm" | "엔터" | "확인" => combo(["enter"]),
+        "escape" | "esc" | "cancel" | "취소" => combo(["escape"]),
         "back" | "go back" | "뒤로" | "뒤로 가" | "뒤로 가기" => combo(["cmd", "["]),
         "forward" | "go forward" | "앞으로" | "앞으로 가" | "앞으로 가기" => combo(["cmd", "]"]),
         "reload" | "refresh" | "새로고침" | "새로고침 해줘" => combo(["cmd", "r"]),
@@ -103,49 +118,121 @@ priv fn click_command(snap: protocol.UiTreeSnapshot, label: str) -> Option<proto
 
 priv fn is_app_name(name: Vec<str>) -> bool {
     if name.is_empty() || name.len() > 4 { return false }
-    let blocked: Vec<str> = ["the", "a", "an", "new", "this", "that", "it", "to", "in", "on", "with", "for", "file", "folder", "tab", "window", "menu", "link", "page", "새", "파일", "폴더", "탭", "창", "메뉴", "링크", "페이지", "이", "그", "저"]
+    let blocked: Vec<str> = ["open", "launch", "click", "type", "paste", "save", "열어", "열어줘", "실행해줘", "켜줘", "실행해", "the", "a", "an", "new", "this", "that", "it", "to", "in", "on", "with", "for", "file", "folder", "tab", "window", "menu", "link", "page", "새", "파일", "폴더", "탭", "창", "메뉴", "링크", "페이지", "이", "그", "저"]
     for w in name {
         let folded = std.text.lower(w)
+        if folded.contains(":") || folded.contains("@") || folded.contains("&") { return false }
         if blocked.contains(folded) || folded.contains("/") || folded.contains(".") { return false }
     }
     true
 }
 
-priv fn open_command(goal: str) -> Option<protocol.ActionCommand> {
-    let original = words(trim_punctuation(goal))
-    let count = original.len()
-    if count < 2 { return Option.None }
-    let first = std.text.lower(original[0])
-    let last = original[count - 1].clone()
-    let from: u64 = 0
-    let to = count
-    if first == "open" {
-        from = 1
-    } else if first == "switch" && std.text.lower(original[1]) == "to" {
-        from = 2
-    } else if last == "열어" || last == "열어줘" || last == "보여줘" {
-        to = count - 1
-    } else {
-        return Option.None
+priv fn app_alias(name: str) -> str {
+    match std.text.lower(name) {
+        "크롬" | "구글 크롬" | "chrome" | "google chrome" => "Google Chrome",
+        "사파리" | "safari" => "Safari",
+        "파인더" | "finder" => "Finder",
+        "터미널" | "terminal" => "Terminal",
+        "슬랙" | "slack" => "Slack",
+        "메모" | "notes" => "Notes",
+        "카카오톡" | "카톡" | "kakaotalk" => "KakaoTalk",
+        "노션" | "notion" => "Notion",
+        "피그마" | "figma" => "Figma",
+        "비에스코드" | "vscode" | "vs code" | "visual studio code" => "Visual Studio Code",
+        "별채" | "컨스털레이션" | "constellation" => "Constellation",
+        "안티그래비티" | "antigravity" => "Antigravity",
+        _ => name.clone(),
     }
-    let name: Vec<str> = []
-    for i in from..to {
-        name.push(original[i].clone())
-    }
-    if !is_app_name(name) { return Option.None }
-    let app = std.text.join(name, " ")
-    for particle in ["을", "를"] {
-        if to < count {
-            if strip_end(app, particle) is .Some(bare) { app = bare }
+}
+
+priv fn web_url(target: str) -> Option<protocol.ActionCommand> {
+    let lower = std.text.lower(target)
+    let explicit = lower.starts_with("https://") || lower.starts_with("http://")
+    let start: u64 = if lower.starts_with("https://") { 8 } else if explicit { 7 } else { 0 }
+    let rest = lower[start..lower.len()]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            end = i
+            break
         }
     }
-    .Some(protocol.ActionCommand.OpenApp { app_name: move app })
+    let authority = rest[0..end].clone()
+    let parts = authority.split(":")
+    if parts.is_empty() || parts.len() > 2 { return Option.None }
+    if parts.len() == 2 {
+        let port = parts[1].clone()
+        if port.is_empty() || port.len() > 5 { return Option.None }
+        let value: u32 = 0
+        for i in 0..port.len() {
+            let b = port.byte(i)
+            if b < 48 || b > 57 { return Option.None }
+            value = value * 10 + b.to_u32() - 48
+        }
+        if value == 0 || value > 65535 { return Option.None }
+    }
+    let host = parts[0].clone()
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") || host.contains("..") { return Option.None }
+    if host.starts_with("-") || host.ends_with("-") || host.contains(".-") || host.contains("-.") { return Option.None }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !(b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b == 46 || b >= 128) { return Option.None }
+    }
+    if explicit { return .Some(protocol.ActionCommand.OpenUrl { url: target.clone() }) }
+    if host.starts_with("www.") || host.ends_with(".com") || host.ends_with(".kr") || host.ends_with(".ai") || host.ends_with(".dev") {
+        return .Some(protocol.ActionCommand.OpenUrl { url: "https://${target}" })
+    }
+    Option.None
+}
+
+priv fn open_command(goal: str) -> Option<protocol.ActionCommand> {
+    let original = words(goal)
+    let count = original.len()
+    if count == 0 { return Option.None }
+    let first = std.text.lower(original[0])
+    let target = std.text.join(original, " ")
+    let requested = false
+    if first == "open" || first == "launch" || first == "switch" && count > 1 && std.text.lower(original[1]) == "to" {
+        let from: u64 = if first == "switch" { 2 } else { 1 }
+        let parts: Vec<str> = []
+        for i in from..count { parts.push(original[i].clone()) }
+        target = std.text.join(parts, " ")
+        requested = true
+    } else {
+        if count == 1 && (first.contains("://") || first.starts_with("www.")) { return web_url(target) }
+        let clean = trim_punctuation(target)
+        for suffix in ["열어줘", "열어 줘", "열어", "켜줘", "켜 줘", "켜", "실행해줘", "실행해 줘", "실행해", "보여줘"] {
+            if strip_end(clean, suffix) is .Some(name) {
+                target = name
+                for particle in ["을", "를"] {
+                    if strip_end(target, particle) is .Some(bare) {
+                        target = bare
+                        break
+                    }
+                }
+                requested = true
+                break
+            }
+        }
+    }
+    if !target.contains(" ") && (target.contains(".") || target.contains("://")) {
+        if !target.contains("/") && !target.contains("?") && !target.contains("#") { return web_url(trim_punctuation(target)) }
+        return web_url(target)
+    }
+    if !requested { return Option.None }
+    let app = trim_punctuation(target)
+    if !is_app_name(words(app)) { return Option.None }
+    .Some(protocol.ActionCommand.OpenApp { app_name: app_alias(app) })
 }
 
 pub fn match_reflex(goal: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
-    let g = trim_punctuation(normalize_text(goal))
-    if g.is_empty() || is_compound(goal) || is_free_text(g) { return Option.None }
+    let raw = goal.trim()
+    if raw.is_empty() || raw.contains("\n") || raw.contains("\r") { return Option.None }
+    let g = trim_punctuation(normalize_text(raw))
+    if g.is_empty() { return Option.None }
     if fixed_command(g, snap) is .Some(command) { return .Some(move command) }
+    if is_compound(g) || is_free_text(g) { return Option.None }
     if click_label(g) is .Some(label) { return click_command(snap, label) }
     open_command(goal)
 }

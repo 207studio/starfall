@@ -177,6 +177,14 @@ test "cached skill replays on the next run" {
     assert trace.status.state == .Completed
     assert via_of(trace).len() == 1
     assert via_of(trace)[0] == "skill_cache"
+    assert trace.status.steps_taken == 1
+    assert trace.status.receipts.len() == 1
+    assert trace.status.receipts[0].outcome == .Verified
+    for event in trace.events {
+        if event is .StepExecuted { telemetry, .. } {
+            assert telemetry.via == "skill_cache" && telemetry.infer_us == 0 && telemetry.ok
+        }
+    }
     assert trace.log.len() == 1
     let .Some(entry) = cache.lookup("Finder", goal) else {
         assert false
@@ -346,6 +354,8 @@ test "dispatch shield blocks clicks on the hud" {
         assert trace.status.state == .Failed
         assert trace.status.stop_reason == .Some(.SafetyDenied)
         assert denial_rule(trace) == "dispatch_shield"
+        assert trace.status.receipts.len() == 1
+        assert trace.status.receipts[0].reason == "dispatch_shield"
         assert trace.log.is_empty()
     }
 }
@@ -433,7 +443,7 @@ test "focus or window changes between click, typing and enter stop further input
         let cache = SkillCache.new(4)
         let trace = run_scene(setup, request("write the draft and send", .Drive), mut cache)
         assert trace.status.receipts[0].outcome == .Uncertain
-        assert trace.status.summary == STALE_TARGET
+        assert trace.status.summary == verify.STALE_TARGET
         if between == 4 { assert trace.log == ["click:300,116:1"] }
         else { assert trace.log == ["click:300,116:1", "type:hello"] }
     }
@@ -456,4 +466,39 @@ test "delayed tree change settles and a later failure retains verified evidence"
     assert second.step_index == 1 && second.outcome == .Uncertain
     assert second.pre_hash == first.post_hash
     assert trace.log.len() == 2
+}
+
+test "traversal replans a duplicate without dispatching or caching it" {
+    let setup = scene()
+    setup.steps = [click_save(), click_save(), protocol.ActionCommand.Done { summary: "visited" }]
+    let cache = SkillCache.new(4)
+    let goal = "visit each item one by one"
+    let trace = run_scene(setup, request(goal, .Drive), mut cache)
+    assert trace.status.state == .Completed
+    assert trace.status.steps_taken == 2
+    assert trace.log.len() == 1
+    assert cache.lookup("Finder", goal).is_none()
+}
+
+test "stale cache at step zero falls through to reflex without inference" {
+    let setup = scene()
+    setup.steps = [protocol.ActionCommand.Abort { reason: "unexpected planner" }]
+    let cache = SkillCache.new(4)
+    cache.promote("Finder", "click Save", [protocol.ActionCommand.Click { target_ref: .Some("gone"), point: .None }])
+    let req = request("click Save", .Drive)
+    req.max_steps = 1
+    let trace = run_scene(setup, req, mut cache)
+    assert trace.status.state == .Completed
+    assert via_of(trace) == ["reflex"]
+    assert trace.status.receipts.len() == 1 && trace.status.receipts[0].outcome == .Verified
+}
+
+test "persistent duplicate traversal cannot issue another click" {
+    let setup = scene()
+    setup.steps = [click_save(), click_save(), click_save()]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("사이드바 항목을 하나씩 클릭", .Drive), mut cache)
+    assert trace.status.state == .Failed
+    assert trace.status.steps_taken == 1 && trace.status.receipts.len() == 1
+    assert trace.log.len() == 1 && via_of(trace).len() == 1
 }

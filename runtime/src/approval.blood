@@ -1,5 +1,7 @@
 namespace runtime
 
+pub const STALE_APPROVAL: str = verify.STALE_APPROVAL
+
 @derive(std.Eq, std.Show, std.Json)
 pub struct PendingApproval {
     pub run_id: str,
@@ -65,7 +67,7 @@ priv fn approval_detail(action: protocol.ActionCommand) -> str {
         .Paste { text, .. } => text.clone(),
         .OpenUrl { url } => url.clone(),
         .KeyCombo { keys } => std.text.join(keys, "+"),
-        _ => action_name(action),
+        _ => verify.action_name(action),
     }
 }
 
@@ -89,7 +91,7 @@ priv fn finish(approval: PendingApproval, mode: protocol.InputMode, result: Endi
 }
 
 priv fn block(approval: PendingApproval, move result: Ending, rule: str) -> Ending needs { execution.ReceiptSink, std.sys.Clock } {
-    let name = action_name(approval.action)
+    let name = verify.action_name(approval.action)
     record(approval.run_id, approval.step_index, .Blocked, "$name blocked: $rule")
     result
 }
@@ -101,7 +103,7 @@ priv fn refuse(approval: PendingApproval, summary: str, rule: str) -> Ending nee
 priv fn invalidate(mut approval: PendingApproval, post_hash: str) -> Ending needs { execution.ReceiptSink, std.sys.Clock } {
     approval.receipts.push(protocol.StepReceipt {
         step_index: approval.step_index,
-        action: action_name(approval.action),
+        action: verify.action_name(approval.action),
         target_app: approval.app_name.clone(),
         target_window_id: approval.window_id,
         pre_hash: approval.pre_hash.clone(),
@@ -147,8 +149,8 @@ priv fn run_approved(
     let redacted = safety.redact_snapshot(tree)
     let marked = perception.assign_som_marks(redacted.0)
     let action = approval.action.clone()
-    let name = action_name(action)
-    let node = target_node(action, marked.0)
+    let name = verify.action_name(action)
+    let node = verify.target_node(action, marked.0)
     if !engine.same_element(approval.target, node) || approval_detail(action) != approval.action_summary || approval.reversible == safety.high_impact(action, node) {
         return invalidate(mut approval, engine.tree_digest(tree))
     }
@@ -162,7 +164,7 @@ priv fn run_approved(
         EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: approval.run_id.clone(), verdict: fresh.clone() })
         return refuse(approval, "approval no longer matches the screen: ${fresh.reason}", fresh.rule_id)
     }
-    for point in touched_points(action, node, mode) {
+    for point in verify.touched_points(action, node, mode) {
         if shield.is_shielded(point) {
             return refuse(approval, "target is under a shielded HUD region", "dispatch_shield")
         }
@@ -174,8 +176,8 @@ priv fn run_approved(
     if kill_switch.is_tripped() { return block(approval, move killed(step), "kill_switch") }
 
     let exec_ns = std.sys.Clock.now()
-    let outcome = checked_step(step, action, node, tree, mode, kill_switch, mut approval.receipts)
-    if outcome.detail == STALE_TARGET { return refuse(approval, STALE_APPROVAL, "target_changed") }
+    let outcome = verify.checked_step(step, action, node, tree, mode, kill_switch, mut approval.receipts)
+    if outcome.detail == verify.STALE_TARGET { return refuse(approval, STALE_APPROVAL, "target_changed") }
     EventSink.emit(protocol.SessionEvent.StepExecuted {
         run_id: approval.run_id.clone(),
         telemetry: protocol.ActionTelemetry {

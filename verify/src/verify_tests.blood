@@ -1,0 +1,184 @@
+namespace verify
+
+priv fn sample_tree() -> protocol.UiTreeSnapshot {
+    protocol.UiTreeSnapshot {
+        app_name: "Editor", window_id: 42,
+        nodes: [
+            protocol.UiNode { id: "field", role: .TextField, focused: true, bounds: protocol.Rect.new(0, 0, 100, 100) },
+            protocol.UiNode { id: "save", role: .Button, title: "Save", som_mark: .Some("7"), bounds: protocol.Rect.new(10, 10, 20, 20) },
+        ],
+    }
+}
+
+priv fn pt(n: i32) -> protocol.Point {
+    protocol.Point { x: n, y: n }
+}
+
+test "find_ref resolves ids and marks but not titles" {
+    let tree = sample_tree()
+    assert find_ref(tree, "field") == .Some(tree.nodes[0].clone())
+    assert find_ref(tree, "7") == .Some(tree.nodes[1].clone())
+    assert find_ref(tree, "Save").is_none()
+}
+
+test "node_at selects the smallest containing node" {
+    let tree = sample_tree()
+    assert node_at(tree, pt(10)) == .Some(tree.nodes[1].clone())
+    assert node_at(tree, pt(40)) == .Some(tree.nodes[0].clone())
+    assert node_at(tree, pt(150)).is_none()
+}
+
+test "target_node gives explicit refs precedence without stale fallback" {
+    let tree = sample_tree()
+    assert target_node(.Click { target_ref: .Some("7"), point: .Some(pt(1)) }, tree) == .Some(tree.nodes[1].clone())
+    assert target_node(.Click { target_ref: .Some("gone"), point: .Some(pt(1)) }, tree).is_none()
+    assert target_node(.TypeText { target_ref: .Some("gone"), text: "x" }, tree).is_none()
+}
+
+test "target_node resolves click coordinates and drag origins" {
+    let tree = sample_tree()
+    assert target_node(.Click { point: .Some(pt(12)) }, tree) == .Some(tree.nodes[1].clone())
+    assert target_node(.Drag { from: pt(1), to: pt(12) }, tree) == .Some(tree.nodes[0].clone())
+    assert target_node(.Click {}, tree).is_none()
+    assert target_node(.Move { point: pt(12) }, tree).is_none()
+}
+
+test "target_node uses focus for untargeted keyboard input" {
+    let tree = sample_tree()
+    assert target_node(.TypeText { text: "x" }, tree) == .Some(tree.nodes[0].clone())
+    assert target_node(.Paste { text: "x" }, tree) == .Some(tree.nodes[0].clone())
+    assert target_node(.KeyCombo { keys: ["enter"] }, tree) == .Some(tree.nodes[0].clone())
+    assert target_node(.Paste { text: "x" }, protocol.UiTreeSnapshot {}).is_none()
+}
+
+test "is_stale_replay rejects only missing explicit targets" {
+    let tree = sample_tree()
+    assert is_stale_replay(.Click { target_ref: .Some("old") }, tree)
+    assert is_stale_replay(.Paste { text: "x", target_ref: .Some("old") }, tree)
+    assert is_stale_replay(.TypeText { text: "x", target_ref: .Some("old"), submit: true }, tree)
+    assert !is_stale_replay(.Click { target_ref: .Some("7") }, tree)
+    assert !is_stale_replay(.Click { point: .Some(pt(150)) }, tree)
+}
+
+test "canonical_action preserves click parameters and pins the id" {
+    let click = protocol.ActionCommand.Click { target_ref: .Some("7"), point: .Some(pt(12)), button: .Right, clicks: 2 }
+    let node = find_ref(sample_tree(), "7")
+    assert canonical_action(click, node) == protocol.ActionCommand.Click { target_ref: .Some("save"), point: .Some(pt(12)), button: .Right, clicks: 2 }
+    assert canonical_action(click, .None) == click
+}
+
+test "canonical_action preserves text submit and implicit focus" {
+    let node = find_ref(sample_tree(), "7")
+    assert canonical_action(.TypeText { text: "x", target_ref: .Some("7"), submit: true }, node) == protocol.ActionCommand.TypeText { text: "x", target_ref: .Some("save"), submit: true }
+    assert canonical_action(.Paste { text: "x", target_ref: .Some("7") }, node) == protocol.ActionCommand.Paste { text: "x", target_ref: .Some("save") }
+    let implicit = protocol.ActionCommand.Paste { text: "x" }
+    assert canonical_action(implicit, node) == implicit
+}
+
+test "touched_points includes the semantic center for background clicks" {
+    let node = find_ref(sample_tree(), "save")
+    let click = protocol.ActionCommand.Click { point: .Some(pt(12)) }
+    assert touched_points(click, node, .Drive) == [pt(12)]
+    assert touched_points(click, node, .Background) == [pt(12), pt(20)]
+    assert touched_points(.Click {}, node, .Drive) == [pt(20)]
+    assert touched_points(.Click {}, .None, .Drive).is_empty()
+}
+
+test "touched_points distinguishes explicit and implicit text targets" {
+    let node = find_ref(sample_tree(), "field")
+    assert touched_points(.TypeText { text: "x", target_ref: .Some("field") }, node, .Drive) == [pt(50)]
+    assert touched_points(.Paste { text: "x", target_ref: .Some("field") }, node, .Background) == [pt(50)]
+    assert touched_points(.Paste { text: "x" }, node, .Drive).is_empty()
+}
+
+test "touched_points retains drag order and optional scroll position" {
+    assert touched_points(.Drag { from: pt(1), to: pt(2) }, .None, .Drive) == [pt(1), pt(2)]
+    assert touched_points(.Move { point: pt(3) }, .None, .Drive) == [pt(3)]
+    assert touched_points(.Scroll { point: .Some(pt(4)) }, .None, .Drive) == [pt(4)]
+    assert touched_points(.Scroll {}, .None, .Drive).is_empty()
+    assert touched_points(.Wait {}, .None, .Drive).is_empty()
+}
+
+priv fn check_action(action: protocol.ActionCommand, name: str, replayable: bool) {
+    assert action_name(action) == name
+    assert is_replayable(action) == replayable
+}
+
+test "replayable actions have stable names" {
+    check_action(.Click {}, "click", true)
+    check_action(.Move { point: pt(1) }, "move", true)
+    check_action(.Drag { from: pt(1), to: pt(2) }, "drag", true)
+    check_action(.Scroll {}, "scroll", true)
+    check_action(.TypeText { text: "x" }, "type_text", true)
+    check_action(.Paste { text: "x" }, "paste", true)
+    check_action(.KeyCombo { keys: ["enter"] }, "key_combo", true)
+    check_action(.OpenApp { app_name: "Editor" }, "open_app", true)
+    check_action(.OpenUrl { url: "about:blank" }, "open_url", true)
+    check_action(.Wait {}, "wait", true)
+}
+
+test "non replayable actions have stable names" {
+    check_action(.RunShell { command: "pwd" }, "run_shell", false)
+    check_action(.FillSecret { request: protocol.FillRequest { slot: .Password, domain: "example.org", target_ref: "field" } }, "fill_secret", false)
+    check_action(.AskUser { prompt: "Continue?" }, "ask_user", false)
+    check_action(.AgentStatus {}, "agent_status", false)
+    check_action(.AgentMessage { app: "Editor", text: "x" }, "agent_message", false)
+    check_action(.Done { summary: "ok" }, "done", false)
+    check_action(.Abort { reason: "stop" }, "abort", false)
+}
+
+test "evidence starts failed with matching baseline digests" {
+    let tree = sample_tree()
+    let r = evidence(3, .Click {}, tree)
+    assert r.step_index == 3 && r.action == "click"
+    assert r.target_app == "Editor" && r.target_window_id == 42
+    assert r.pre_hash == engine.tree_digest(tree) && r.post_hash == r.pre_hash
+    assert r.outcome == .Failed && r.reason.is_empty()
+}
+
+priv fn check_settle(os: execution.MockOsState, baseline: str, until: Option<str>, limit: u64, stopped: bool, expected: bool, elapsed_ms: u64, polls: u64) {
+    let receipt = evidence(1, .Wait {}, os.tree)
+    let state = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let switch = safety.KillSwitch.new()
+    if stopped { switch.trip() }
+    provide { execution.MockOsBackend(state), std.sys.Clock.Test } {
+        let start = std.sys.Clock.now()
+        assert settle(mut receipt, baseline, "", limit, until, switch) == expected
+        assert std.sys.Clock.now() - start == elapsed_ms * 1000000
+    }
+    assert state.with_mutex { mut g => g.observations } == polls
+    assert state.with_mutex { mut g => g.log.is_empty() }
+}
+
+test "settle verifies a stable change after 55 ms but not on one observation" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    check_settle(os, "before", .None, 900, false, true, 55, 2)
+    check_settle(os, "before", .None, 15, false, false, 15, 1)
+}
+
+test "settle restarts stability on a different second hash" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    os.replace_at = 2
+    os.replacement = .Some(sample_tree())
+    check_settle(os, "before", .None, 900, false, true, 105, 3)
+}
+
+test "settle caps the last sleep and rejects an unchanged screen" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    check_settle(os, engine.tree_digest(os.tree), .None, 120, false, false, 120, 4)
+}
+
+test "settle matches text immediately and never substitutes stable hashes" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    os.tree = sample_tree()
+    check_settle(os, engine.tree_digest(os.tree), .Some("Save"), 900, false, true, 20, 1)
+    os.tree.nodes[1].secure = true
+    check_settle(os, "before", .Some("Save"), 80, false, false, 80, 3)
+}
+
+test "settle skips observation for zero budget or a tripped kill switch" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    check_settle(os, "before", .None, 0, false, false, 0, 0)
+    check_settle(os, "before", .None, 900, true, false, 0, 0)
+}

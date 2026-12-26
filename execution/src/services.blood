@@ -76,6 +76,7 @@ pub shareable service OsBackend {
     fn platform() -> protocol.Platform
     fn permissions() -> protocol.PermissionState
     fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError }
+    fn frame_hash() -> str fails { OsError }
     fn capture_frame() -> RawFrame fails { OsError }
     fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32) -> ExecOutcome fails { OsError }
     fn move_cursor(point: protocol.Point) -> ExecOutcome fails { OsError }

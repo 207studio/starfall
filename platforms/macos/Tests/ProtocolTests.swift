@@ -16,6 +16,7 @@ func object(_ text: String) -> NSDictionary? {
 @main
 enum ProtocolTests {
     static func main() {
+        captureChecks()
         roundtrips()
         rejections()
         stage()
@@ -105,5 +106,47 @@ enum ProtocolTests {
         expect(StarShape.path.contains(StarShape.center), "star is solid")
         let box = StarShape.path.boundingBoxOfPath
         expect(abs(box.minX) < 0.01 && abs(box.minY) < 0.01, "long arm is the tip")
+    }
+}
+
+extension ProtocolTests {
+    static func captureChecks() {
+        let rect = CGRect(x: -300, y: 50, width: 200, height: 100)
+        let windows: [[String: Any]] = ["starfall-hud", "Notes", "starfall-overlay", "Other"].enumerated().map { i, owner in
+            [kCGWindowOwnerPID as String: NSNumber(value: i + 10), kCGWindowNumber as String: NSNumber(value: i + 1),
+             kCGWindowLayer as String: 0, kCGWindowOwnerName as String: owner, kCGWindowBounds as String: rect.dictionaryRepresentation]
+        }
+        expect(OsBridge.captureIDs(windows, ownPID: 13) == [2], "HUD, overlay and local windows excluded")
+        var snapshot = UiTreeSnapshot(app_pid: 11)
+        OsBridge.identifyWindow(&snapshot, window: nil, windows: windows)
+        expect(snapshot.window_id == 2 && snapshot.window_bounds.quartzRect == rect, "window without AX")
+        snapshot.window_id = OsBridge.windowID(pid: 11, bounds: snapshot.window_bounds, title: "", windows: windows)
+        expect(snapshot.window_id == 2, "window identity")
+        let button = UiNode(id: "button", role: "button", title: "", bounds: snapshot.window_bounds, enabled: true,
+                            focused: false, secure: false, actions: [], depth: 1)
+        snapshot.nodes = Array(repeating: button, count: 7)
+        var reads = 0
+        func read(_ area: CGRect) -> [(String, CGRect)] {
+            expect(area == rect, "window crop")
+            reads += 1
+            return [("전송", CGRect(x: 0.25, y: 0.5, width: 0.5, height: 0.25))]
+        }
+        OsBridge.appendOCR(to: &snapshot, read: read)
+        expect(snapshot.nodes.last?.title == "전송" && snapshot.nodes.last?.bounds == WireRect(x: -250, y: 75, w: 100, h: 25), "OCR global points")
+        snapshot.nodes.append(button)
+        OsBridge.appendOCR(to: &snapshot, read: read)
+        expect(reads == 1, "OCR skipped at eight controls")
+        snapshot.nodes.removeLast()
+        snapshot.nodes[0].secure = true
+        OsBridge.appendOCR(to: &snapshot, read: read)
+        expect(snapshot.nodes.count == 8 && reads == 2, "OCR skips secure fields")
+        let context = CGContext(data: nil, width: 96, height: 60, bitsPerComponent: 8, bytesPerRow: 96,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+        let before = OsBridge.frameHash(context.makeImage()!)
+        expect(before == OsBridge.fnv1a(Data(count: 48 * 30)), "48 by 30 gray samples")
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 20, y: 10, width: 30, height: 20))
+        let after = OsBridge.frameHash(context.makeImage()!)
+        expect(before != after && after == OsBridge.frameHash(context.makeImage()!), "changed then stable frame")
     }
 }

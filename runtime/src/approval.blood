@@ -7,6 +7,16 @@ pub struct PendingApproval {
     pub action: protocol.ActionCommand,
     pub verdict: protocol.SafetyVerdict,
     pub prompt: str,
+    pub app_name: str = "",
+    pub app_pid: u32 = 0,
+    pub window_id: u64 = 0,
+    pub window_title: str = "",
+    pub window_bounds: protocol.Rect = protocol.Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub target: Option<protocol.UiNode> = Option.None,
+    pub pre_hash: str = "",
+    pub action_summary: str = "",
+    pub reversible: bool = false,
+    pub receipts: Vec<protocol.StepReceipt> = [],
 }
 
 pub struct ApprovalQueue {
@@ -67,6 +77,7 @@ priv fn finish(approval: PendingApproval, mode: protocol.InputMode, result: Endi
     let status = protocol.TaskRunStatus {
         run_id: approval.run_id.clone(),
         state: result.state,
+        receipts: approval.receipts.clone(),
         mode: mode,
         steps_taken: result.steps,
         stop_reason: .Some(result.reason),
@@ -87,8 +98,22 @@ priv fn refuse(approval: PendingApproval, summary: str, rule: str) -> Ending nee
     block(approval, ending(.Failed, .SafetyDenied, summary, approval.step_index), rule)
 }
 
+priv fn invalidate(mut approval: PendingApproval, post_hash: str) -> Ending needs { execution.ReceiptSink, std.sys.Clock } {
+    approval.receipts.push(protocol.StepReceipt {
+        step_index: approval.step_index,
+        action: action_name(approval.action),
+        target_app: approval.app_name.clone(),
+        target_window_id: approval.window_id,
+        pre_hash: approval.pre_hash.clone(),
+        post_hash: post_hash.clone(),
+        outcome: .Uncertain,
+        reason: STALE_APPROVAL,
+    })
+    refuse(approval, STALE_APPROVAL, "target_changed")
+}
+
 priv fn run_approved(
-    approval: PendingApproval,
+    mut approval: PendingApproval,
     mode: protocol.InputMode,
     kill_switch: safety.KillSwitch,
     shield: DispatchShield,
@@ -110,7 +135,11 @@ priv fn run_approved(
     }
     let tree = match observed {
         .Ok(snapshot) => snapshot.clone(),
-        .Err(message) => return block(approval, failed(message, step), "observe_failed"),
+        .Err(_) => return invalidate(mut approval, ""),
+    }
+    if tree.app_name != approval.app_name || tree.app_pid != approval.app_pid || tree.window_title != approval.window_title ||
+        (approval.window_id != 0 && approval.window_id != tree.window_id) || tree.window_bounds != approval.window_bounds {
+        return invalidate(mut approval, engine.tree_digest(tree))
     }
     if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
         return refuse(approval, "surface denied by policy", "surface_denied")
@@ -120,6 +149,9 @@ priv fn run_approved(
     let action = approval.action.clone()
     let name = action_name(action)
     let node = target_node(action, marked.0)
+    if !engine.same_element(approval.target, node) || approval_detail(action) != approval.action_summary || approval.reversible == safety.high_impact(action, node) {
+        return invalidate(mut approval, engine.tree_digest(tree))
+    }
     let fresh = safety.evaluate(action, node, kill_switch.is_tripped())
     let changed = match fresh.action {
         .Deny => true,
@@ -142,11 +174,8 @@ priv fn run_approved(
     if kill_switch.is_tripped() { return block(approval, move killed(step), "kill_switch") }
 
     let exec_ns = std.sys.Clock.now()
-    let outcome = try {
-        perform(action, node, mode)?
-    } catch {
-        e => refused("$e"),
-    }
+    let outcome = checked_step(step, action, node, tree, mode, kill_switch, mut approval.receipts)
+    if outcome.detail == STALE_TARGET { return refuse(approval, STALE_APPROVAL, "target_changed") }
     EventSink.emit(protocol.SessionEvent.StepExecuted {
         run_id: approval.run_id.clone(),
         telemetry: protocol.ActionTelemetry {
@@ -173,8 +202,9 @@ pub fn execute_approved(
     shield: DispatchShield,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
     let started_ns = std.sys.Clock.now()
-    let result = run_approved(approval, mode, kill_switch, shield)
-    finish(approval, mode, result, started_ns)
+    let pending = approval.clone()
+    let result = run_approved(mut pending, mode, kill_switch, shield)
+    finish(pending, mode, result, started_ns)
 }
 
 pub fn reject_approval(approval: PendingApproval) -> protocol.TaskRunStatus needs { execution.ReceiptSink, EventSink, std.sys.Clock } {

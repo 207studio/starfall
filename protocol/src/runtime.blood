@@ -82,6 +82,7 @@ pub struct PeerMessage {
 
 @derive(std.Eq, std.Show, std.Json)
 pub struct PermissionState {
+    pub automation: bool = true,
     pub accessibility: bool = false,
     pub screen_recording: bool = false,
     pub input_monitoring: bool = false,
@@ -125,7 +126,18 @@ pub enum RunState {
 }
 
 @derive(std.Eq, std.Show, std.Json)
+pub struct SelectedElement {
+    pub app_name: str,
+    pub window_id: u64 = 0,
+    pub window_title: str,
+    pub title: str,
+    pub bounds: Rect,
+    pub window: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
 pub struct TaskRunRequest {
+    pub selected: Vec<SelectedElement> = [],
     pub goal: str,
     pub mode: InputMode = InputMode.Drive,
     pub max_steps: u32 = 30,
@@ -137,7 +149,28 @@ pub struct TaskRunRequest {
 }
 
 @derive(std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum StepOutcome {
+    Verified,
+    Failed,
+    Uncertain,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct StepReceipt {
+    pub step_index: u32,
+    pub action: str,
+    pub target_app: str,
+    pub target_window_id: u64,
+    pub pre_hash: str,
+    pub post_hash: str,
+    pub outcome: StepOutcome,
+    pub reason: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
 pub struct TaskRunStatus {
+    pub receipts: Vec<StepReceipt> = [],
     pub run_id: str,
     pub state: RunState,
     pub mode: InputMode,

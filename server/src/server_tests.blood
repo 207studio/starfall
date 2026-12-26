@@ -963,3 +963,91 @@ test "ask text picks question, guide or drive" {
         assert classify_auto_mode(text) == protocol.InputMode.Drive
     }
 }
+
+test "stale actions, approval invalidation, frozen submit and missing permission stop before retry" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let driver = std.sync.Shared.new(OverlayDriver.buffer())
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([
+            protocol.ActionCommand.Click { target_ref: .Some("n1") },
+            protocol.ActionCommand.Click { target_ref: .Some("n1") },
+            protocol.ActionCommand.Click { target_ref: .Some("n1") },
+            protocol.ActionCommand.Click { target_ref: .Some("n1") },
+            protocol.ActionCommand.Click { target_ref: .Some("n1") },
+        ]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallDrivenRoutes(ServerConfig {}, move locks, move kill, events, driver),
+    } {
+        let picked = status_of(posted("/v1/starfall/ask", r#"{"text":"click Save","targets":[{"app_name":"Finder","window_title":"Desktop","window_id":999,"title":"Save","bounds":{"x":100,"y":100,"w":80,"h":32}}]}"#))
+        assert picked.state == .Failed && picked.receipts[0].outcome == .Uncertain
+        assert clicks(state).is_empty()
+        for fault in ["move", "tab", "element"] {
+            state.with_mutex { mut g =>
+                g.tree.window_id = 71
+                let replacement = g.tree.clone()
+                if fault == "move" { replacement.window_bounds.x = 100 }
+                if fault == "tab" { replacement.window_title = "Other tab" }
+                if fault == "element" { replacement.nodes[0].bounds.x = 45 }
+                g.replace_at = g.observations + 3
+                g.replacement = .Some(replacement.clone())
+            }
+            let stale = run_goal("drive")
+            assert stale.state == .Failed
+            assert stale.receipts.len() == 1
+            assert stale.receipts[0].outcome == .Uncertain
+            assert stale.receipts[0].target_window_id == 71
+            assert clicks(state).is_empty()
+        }
+        state.with_mutex { mut g => g.tree.nodes[0].title = "Submit" }
+        let pending = run_goal("drive")
+        assert pending.state == .WaitingConfirmation
+        state.with_mutex { mut g => g.tree.window_id = 72 }
+        let denied = decide(pending.run_id, true)
+        assert denied.status == 409
+        assert status_of(denied).summary == runtime.STALE_APPROVAL
+        assert status_of(denied).receipts[0].outcome == .Uncertain
+        assert decide(pending.run_id, true).status == 404
+        assert clicks(state).is_empty()
+        state.with_mutex { mut g => g.frozen = true }
+        let delayed = run_goal("drive")
+        let result = status_of(decide(delayed.run_id, true))
+        assert result.state == .Failed
+        assert result.receipts.len() == 1
+        assert result.receipts[0].outcome == .Uncertain
+        assert result.receipts[0].pre_hash == result.receipts[0].post_hash
+        assert decide(delayed.run_id, true).status == 404
+        assert clicks(state).len() == 1
+        for missing in ["accessibility", "screen_recording", "automation"] {
+            state.with_mutex { mut g =>
+                g.permissions.accessibility = missing != "accessibility"
+                g.permissions.screen_recording = missing != "screen_recording"
+                g.permissions.automation = missing != "automation"
+            }
+            let reply = posted("/v1/starfall/ask", r#"{"text":"click Save"}"#)
+            assert reply.status == 403
+            assert body_of(reply).contains(missing)
+            assert body_of(reply).contains("missing_permission")
+            assert body_of(reply).contains("fallback")
+            assert clicks(state).len() == 1
+        }
+    }
+    provide { std.sys.SystemProcess } { release_driver(move driver) }
+}

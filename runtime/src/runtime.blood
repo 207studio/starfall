@@ -126,6 +126,7 @@ priv fn drive_loop(
     started_ns: u64,
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
+    mut receipts: Vec<protocol.StepReceipt>,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
     let history: Vec<str> = []
     let recorded: Vec<protocol.ActionCommand> = []
@@ -165,6 +166,17 @@ priv fn drive_loop(
         previous = .Some(redacted.0.clone())
 
         if step == 0 {
+            for target in req.selected {
+                if !engine.selection_matches(target, tree) {
+                    receipts.push(protocol.StepReceipt {
+                        step_index: step, action: "selection", target_app: target.app_name.clone(),
+                        target_window_id: target.window_id, pre_hash: "", post_hash: engine.tree_digest(tree),
+                        outcome: .Uncertain, reason: STALE_TARGET,
+                    })
+                    record(run_id, step, .Blocked, STALE_TARGET)
+                    return failed(STALE_TARGET, step)
+                }
+            }
             origin_app = tree.app_name.clone()
             if req.allow_skill_cache {
                 if cache.lookup(tree.app_name, req.goal) is .Some(entry) {
@@ -227,8 +239,15 @@ priv fn drive_loop(
             .Deny => {
                 EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: run_id.clone(), verdict: verdict.clone() })
                 record(run_id, step, .Blocked, "$name blocked: ${verdict.rule_id}")
+                let denied = evidence(step, action, tree)
+                denied.reason = verdict.reason.clone()
+                if verdict.rule_id == "stale_target" {
+                    denied.outcome = .Uncertain
+                    denied.reason = STALE_TARGET
+                }
+                receipts.push(denied.clone())
                 if verdict.rule_id == "kill_switch" { return killed(step) }
-                return ending(.Failed, .SafetyDenied, verdict.reason, step)
+                return ending(.Failed, .SafetyDenied, denied.reason, step)
             },
             .Confirm => {
                 EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: run_id.clone(), verdict: verdict.clone() })
@@ -239,6 +258,16 @@ priv fn drive_loop(
                     action: action.clone(),
                     verdict: verdict.clone(),
                     prompt: prompt.clone(),
+                    app_name: tree.app_name.clone(),
+                    app_pid: tree.app_pid,
+                    window_id: tree.window_id,
+                    window_title: tree.window_title.clone(),
+                    window_bounds: tree.window_bounds,
+                    target: node.clone(),
+                    pre_hash: engine.tree_digest(tree),
+                    action_summary: approval_detail(action),
+                    reversible: !safety.high_impact(action, node),
+                    receipts: receipts.clone(),
                 })
                 broker.request(run_id, prompt)
                 EventSink.emit(protocol.SessionEvent.NeedsHumanInput {
@@ -283,11 +312,7 @@ priv fn drive_loop(
         }
 
         let exec_ns = std.sys.Clock.now()
-        let outcome = try {
-            perform(action, node, req.mode)?
-        } catch {
-            e => refused("$e"),
-        }
+        let outcome = checked_step(step, action, node, tree, req.mode, kill_switch, mut receipts)
         let exec_us = micros_since(exec_ns)
 
         EventSink.emit(protocol.SessionEvent.StepExecuted {
@@ -326,6 +351,7 @@ priv fn drive_loop(
             },
         })
 
+        if kill_switch.is_tripped() { return killed(step + 1) }
         if !outcome.ok {
             record(run_id, step, .Failed, "$name failed: ${outcome.detail}")
             return failed(outcome.detail, step + 1)
@@ -337,7 +363,7 @@ priv fn drive_loop(
         if action is .Done(summary) {
             finished = .Some(summary.clone())
         } else {
-            if !is_replayable(action) { cacheable = false }
+            if !is_replayable(action) || safety.high_impact(action, node) { cacheable = false }
             recorded.push(canonical_action(action, node))
             if via == "reflex" {
                 finished = .Some("reflex $name completed")
@@ -365,6 +391,7 @@ priv fn drive_leased(
     started_ns: u64,
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
+    mut receipts: Vec<protocol.StepReceipt>,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
     if kill_switch.is_tripped() { return killed(0) }
     let observed: Result<u32, str> = try {
@@ -383,7 +410,7 @@ priv fn drive_leased(
         execution.LeaseError.Conflict { current_holder, .. } => Option.Some("display lease held by $current_holder"),
     }
     if conflict is .Some(message) { return failed(message, 0) }
-    let result = drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker)
+    let result = drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, mut receipts)
     let _ = locks.release(display_id, run_id)
     result
 }
@@ -415,16 +442,18 @@ pub fn run_task_with_approvals(
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
     let started_ns = std.sys.Clock.now()
     EventSink.emit(protocol.SessionEvent.RunStarted { run_id: run_id.clone(), goal: req.goal.clone(), mode: req.mode })
+    let receipts: Vec<protocol.StepReceipt> = []
     let result = if req.mode == protocol.InputMode.Guide {
         guide(req, run_id, kill_switch)
     } else if execution.DisplayLockTable.requires_lease(req.mode) {
-        drive_leased(req, run_id, locks, kill_switch, shield, mut cache, started_ns, approvals, broker)
+        drive_leased(req, run_id, locks, kill_switch, shield, mut cache, started_ns, approvals, broker, mut receipts)
     } else {
-        drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker)
+        drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, mut receipts)
     }
     let status = protocol.TaskRunStatus {
         run_id: run_id.clone(),
         state: result.state,
+        receipts: receipts.clone(),
         mode: req.mode,
         steps_taken: result.steps,
         max_steps: req.max_steps,

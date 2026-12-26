@@ -19,14 +19,9 @@ priv fn semantic(action: protocol.ActionCommand, node: Option<protocol.UiNode>) 
                 .Middle => refused("background mode has no middle-click rung"),
             }
         },
-        .TypeText { text, submit, .. } => {
+        .TypeText { text, .. } => {
             let .Some(found) = node else { return refused("background typing needs a resolved node") }
-            let written = execution.OsBackend.ax_set_value(found.id, text)?
-            if written.ok && submit {
-                execution.OsBackend.ax_action(found.id, "AXConfirm")?
-            } else {
-                written
-            }
+            execution.OsBackend.ax_set_value(found.id, text)?
         },
         .Paste { text, .. } => {
             let .Some(found) = node else { return refused("background paste needs a resolved node") }
@@ -34,13 +29,6 @@ priv fn semantic(action: protocol.ActionCommand, node: Option<protocol.UiNode>) 
         },
         _ => refused("background mode refuses raw HID input"),
     }
-}
-
-priv fn focus_target(target_ref: Option<str>, node: Option<protocol.UiNode>) -> execution.ExecOutcome needs { execution.OsBackend } fails { execution.OsError } {
-    if target_ref.is_none() { return done_outcome("focused") }
-    let .Some(found) = node else { return refused("input target is not resolved") }
-    if found.focused { return done_outcome("focused") }
-    execution.OsBackend.click(found.bounds.center(), .Left, 1)?
 }
 
 priv fn hid(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> execution.ExecOutcome needs { execution.OsBackend } fails { execution.OsError } {
@@ -52,16 +40,8 @@ priv fn hid(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> ex
         .Move { point } => execution.OsBackend.move_cursor(point)?,
         .Drag { from, to } => execution.OsBackend.drag(from, to)?,
         .Scroll { dx, dy, point } => execution.OsBackend.scroll(dx, dy, point)?,
-        .TypeText { text, target_ref, submit } => {
-            let focus = focus_target(target_ref, node)?
-            if !focus.ok { return focus }
-            execution.OsBackend.type_text(text, submit)?
-        },
-        .Paste { text, target_ref } => {
-            let focus = focus_target(target_ref, node)?
-            if !focus.ok { return focus }
-            execution.OsBackend.paste(text)?
-        },
+        .TypeText { text, .. } => execution.OsBackend.type_text(text, false)?,
+        .Paste { text, .. } => execution.OsBackend.paste(text)?,
         .KeyCombo { keys } => execution.OsBackend.key_combo(keys)?,
         _ => refused("unsupported input action"),
     }
@@ -92,11 +72,7 @@ priv fn perform(
             let reply = execution.PeerAgentBus.send(app, session_id, framed, wait_reply)?
             done_outcome("untrusted peer reply: ${reply.text}")
         },
-        .Wait { ms, .. } => {
-            let capped: u64 = if ms > 10000 { 10000 } else { ms }
-            std.sys.Clock.sleep(std.time.millis(capped.to_i64()))
-            done_outcome("waited")
-        },
+        .Wait { .. } => refused("wait requires observation"),
         .Done { summary } => done_outcome(summary),
         .AskUser { prompt, .. } => done_outcome(prompt),
         .Abort { reason } => refused(reason),

@@ -20,15 +20,15 @@ function node() {
   };
 }
 
-async function hud({ chat = false, ask, observe } = {}) {
+async function hud({ chat = false, ask, observe, approve } = {}) {
   const nodes = Object.fromEntries(Array.from(html.matchAll(/id="([\w-]+)"/g), ([, id]) => [id, node()]));
   const window = node();
   const calls = [], messages = [], timers = new Map();
   const fetch = async (url, options) => {
     const path = url.split("/").pop();
     calls.push({ path, ...options });
-    const data = await (path === "ask" ? ask?.() : path === "observe" ? (observe?.() ?? { nodes: [] }) : {});
-    return { ok: true, json: async () => data };
+    const data = await (path === "ask" ? ask?.() : path === "approve" ? approve?.() : path === "observe" ? (observe?.() ?? { nodes: [] }) : {});
+    return { ok: !data?.httpStatus, status: data?.httpStatus || 200, json: async () => data };
   };
   const postMessage = message => {
     messages.push(message);
@@ -171,4 +171,50 @@ test("resume refuses to act on a replaced element at the old coordinates", async
   assert.equal(h.calls.at(-1).path, "observe");
   assert.equal(h.nodes["pill-input"].value, "compare");
   assert.match(h.nodes["whisper-text"].textContent, /다시 선택/);
+});
+
+test("late answers and duplicate takeover IDs cannot interrupt a resumed generation", async () => {
+  const replies = [];
+  const h = await hud({ ask: () => new Promise(resolve => replies.push(resolve)) });
+  await h.submit();
+  h.window.__starfallUserIntervened(12);
+  await flush();
+  h.nodes["pause-resume"].click();
+  await flush();
+  h.window.__starfallUserIntervened(12);
+  h.window.__starfallUserIntervened(9);
+  replies[0]({ state: "waiting_confirmation", run_id: "old" });
+  await flush();
+  assert.equal(h.nodes["ask-actions"].hidden, true);
+  assert.equal(h.calls.filter(c => c.path === "stop").length, 1);
+  replies[1]({ answer: "fresh" });
+  await flush();
+  assert.equal(h.nodes["whisper-text"].textContent, "fresh");
+});
+
+test("permission refusals show alternatives without retry", async () => {
+  for (const [missing_permission, fallback] of [["accessibility", "manual"], ["screen_recording", "read_only"], ["automation", "read_only"]]) {
+    const h = await hud({ ask: () => ({ httpStatus: 403, missing_permission, reason: "denied", fallback }) });
+    await h.submit();
+    h.fire(15000);
+    const text = h.nodes["whisper-text"].textContent;
+    assert.ok(text.includes(missing_permission) && text.includes("denied"));
+    assert.ok(text.includes(fallback === "manual" ? "직접" : "읽기 전용"));
+    assert.deepEqual(h.calls.filter(c => ["ask", "run"].includes(c.path)).map(c => c.path), ["ask"]);
+    assert.equal(h.messages.at(-1).running, false);
+  }
+});
+
+test("stale approval and uncertain submit are terminal", async () => {
+  for (const result of [{ httpStatus: 409, state: "failed", summary: "stale" }, { receipts: [{ outcome: "uncertain", reason: "uncertain" }] }]) {
+    const h = await hud({ ask: () => ({ state: "waiting_confirmation", run_id: "r" }), approve: () => result });
+    await h.submit();
+    h.nodes["confirm-yes"].click();
+    await flush();
+    h.nodes["confirm-yes"].click();
+    await flush();
+    assert.match(h.nodes["whisper-text"].textContent, /stale|uncertain/);
+    assert.equal(h.calls.filter(c => c.path === "approve").length, 1);
+    assert.equal(h.nodes["ask-actions"].hidden, true);
+  }
 });

@@ -303,3 +303,15 @@ fn evaluate_url(effect: protocol.EffectClass, url: str) -> protocol.SafetyVerdic
         confirm(effect, "url_scheme", "Confirm opening a non-web URL")
     }
 }
+
+pub fn high_impact(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> bool {
+    if action is .TypeText { submit, .. } { if submit { return true } }
+    if action is .KeyCombo { keys } {
+        for key in keys {
+            let label = lower(key)
+            if label == "enter" || label == "return" || is_irreversible_label(label) { return true }
+        }
+    }
+    let effect = classify_effect(action, node)
+    targets_irreversible(node) || effect == .Irreversible || effect == .ExternalSideEffect
+}

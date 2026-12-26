@@ -4,7 +4,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 out="$here/build"
 "$here/build.sh"
 "$out/starfall-overlay" --self-test --snapshot "$out/guide.png"
-tests=("$here/Sources/OverlayProtocol.swift" "$here/Sources/StarRenderer.swift" "$here/Tests/ProtocolTests.swift")
+tests=("$here/Sources/OsBridge.swift" "$here/Sources/OverlayProtocol.swift" "$here/Sources/StarRenderer.swift" "$here/Tests/ProtocolTests.swift")
 stale=0
 for file in "$here/test.sh" "${tests[@]}"; do
   [[ -x "$out/protocol-tests" && ! "$file" -nt "$out/protocol-tests" ]] || stale=1

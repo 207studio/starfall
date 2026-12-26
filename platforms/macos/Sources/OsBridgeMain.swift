@@ -34,6 +34,7 @@ struct CursorPoint: Encodable {
 struct ElementInfo: Encodable {
     var app_name: String
     var window_title: String
+    var window_id: UInt64 = 0
     var role: String
     var title: String
     var value: String
@@ -133,13 +134,18 @@ enum Keys {
 }
 
 enum Input {
+    static var generation = InputGeneration.read
+    static var dispatch: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
+    static var started: UInt64 = 0
+    static var active: Bool { started & 1 == 0 && generation() == started }
     static let source = CGEventSource(stateID: .hidSystemState)
 
     static func post(_ event: CGEvent?, flags: CGEventFlags = []) -> Bool {
         guard let event else { return false }
         event.flags = flags
         event.setIntegerValueField(.eventSourceUserData, value: OsBridge.inputMarker)
-        event.post(tap: .cghidEventTap)
+        guard active else { return false }
+        dispatch(event)
         usleep(8_000)
         return true
     }
@@ -184,8 +190,7 @@ enum Input {
                 with: .systemDefined, location: .zero, modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state << 8)),
                 timestamp: 0, windowNumber: 0, context: nil, subtype: 8, data1: (key << 16) | (state << 8), data2: -1)
             guard let cg = event?.cgEvent else { return false }
-            cg.post(tap: .cghidEventTap)
-            usleep(8_000)
+            guard post(cg, flags: cg.flags) else { return false }
         }
         return true
     }
@@ -244,6 +249,27 @@ struct BridgeResponse {
 }
 
 enum BridgeOps {
+    static var observed: UiTreeSnapshot?
+    static var elements: [BridgeElement] = []
+    static var stale = false
+
+    static func current(_ point: CGPoint? = nil, keyboard: Bool = false) -> Bool {
+        guard let snapshot = observed else { return true }
+        guard OsBridge.activeWindowMatches(snapshot, point: point) else { stale = true; return false }
+        let candidate: BridgeElement?
+        if let point {
+            candidate = elements.filter { $0.node.bounds.quartzRect.contains(point) }.max { $0.node.depth < $1.node.depth }
+        } else if keyboard {
+            candidate = elements.last { $0.node.focused }
+        } else { return true }
+        guard let candidate else { return true }
+        let node = candidate.node
+        let live = OsBridge.node(candidate.element, id: node.id, parent: node.parent_id, depth: node.depth)
+        if live.title != node.title || live.bounds != node.bounds || live.role != node.role || live.secure != node.secure ||
+            live.enabled != node.enabled || (keyboard && !live.focused) { stale = true; return false }
+        return true
+    }
+
     static func respond<T: Encodable>(_ value: T, ok: Bool = true) -> BridgeResponse {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -262,13 +288,22 @@ enum BridgeOps {
     }
 
     static func handle(_ request: BridgeRequest) -> BridgeResponse {
+        Input.started = Input.generation()
+        stale = false
         switch request.op {
-        case "permissions": return respond(OsBridge.permissions())
+        case "permissions": return respond(OsBridge.permissions(automation: CGPreflightPostEventAccess()))
         case "audio_caps": return respond(audioCaps())
         case "observe": return observe()
         case "cursor_pos": return cursorPosition()
         case "element_at": return elementAt(request)
         case "capture": return capture()
+        case "frame_hash":
+            guard CGPreflightScreenCaptureAccess() else { return failure("permission_denied", "screen recording permission required") }
+            let window = observed?.window_bounds.quartzRect ?? .zero
+            let area = window.isEmpty ? CGDisplayBounds(CGMainDisplayID()) : window
+            guard let image = OsBridge.capture(area, nominal: true),
+                  let digest = OsBridge.frameHash(image) else { return failure("failed", "fingerprint unavailable") }
+            return respond(CaptureFrame(width: 48, height: 30, scale_factor: 1, bytes_b64: "", content_hash: digest))
         case "click": return click(request)
         case "move_cursor":
             guard let to = request.point("x", "y") else { return invalid("x and y required") }
@@ -338,6 +373,7 @@ enum BridgeOps {
         return ElementInfo(
             app_name: running?.localizedName ?? "",
             window_title: window.flatMap { OsBridge.text($0, "AXTitle") } ?? "",
+            window_id: window.map { OsBridge.windowID(pid: pid, bounds: OsBridge.bounds($0), title: OsBridge.text($0, "AXTitle") ?? "") } ?? 0,
             role: node.role, title: shielded ? "" : node.title,
             value: secure ? "" : (node.value ?? ""), bounds: node.bounds, secure: secure)
     }
@@ -348,8 +384,10 @@ enum BridgeOps {
 
     static func synthesize(_ detail: String, _ events: () -> Bool) -> BridgeResponse {
         guard AXIsProcessTrusted() else { return outcome(false, "hid_coordinate", "accessibility permission required") }
-        let ok = events()
-        usleep(30_000)
+        guard current(keyboard: ["typed", "pasted", "keys"].contains(detail)) else { return failure("stale_target", "target changed") }
+        guard Input.active else { return outcome(false, "hid_coordinate", "input cancelled") }
+        let ok = events() && Input.active
+        if stale { return failure("stale_target", "target changed") }
         return outcome(ok, "hid_coordinate", ok ? detail : "event creation failed")
     }
 
@@ -367,7 +405,8 @@ enum BridgeOps {
         return synthesize("clicked") {
             var ok = Input.mouse(.mouseMoved, at, button)
             for state in 1...Int64(clicks) {
-                ok = Input.mouse(down, at, button, state: state) && ok
+                guard ok, current(at) else { return false }
+                ok = Input.mouse(down, at, button, state: state)
                 ok = Input.mouse(up, at, button, state: state) && ok
             }
             return ok
@@ -379,15 +418,14 @@ enum BridgeOps {
             return invalid("from_x, from_y, to_x and to_y required")
         }
         return synthesize("dragged") {
-            var ok = Input.mouse(.mouseMoved, from, .left)
-            ok = Input.mouse(.leftMouseDown, from, .left, state: 1) && ok
+            guard Input.mouse(.mouseMoved, from, .left), current(from), Input.mouse(.leftMouseDown, from, .left, state: 1) else { return false }
             usleep(50_000)
             for step in 1...20 {
                 let t = Double(step) / 20
                 let at = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-                ok = Input.mouse(.leftMouseDragged, at, .left, state: 1) && ok
+                guard Input.mouse(.leftMouseDragged, at, .left, state: 1) else { return false }
             }
-            return Input.mouse(.leftMouseUp, to, .left, state: 1) && ok
+            return Input.mouse(.leftMouseUp, to, .left, state: 1)
         }
     }
 
@@ -429,11 +467,9 @@ enum BridgeOps {
 
     static func observe() -> BridgeResponse {
         guard AXIsProcessTrusted() else { return failure("permission_denied", "accessibility permission required") }
-        guard var (snapshot, _) = OsBridge.collect() else { return failure("target_not_found", "no frontmost application") }
-        if snapshot.nodes.count < 8 {
-            usleep(400_000)
-            if let (retried, _) = OsBridge.collect(), retried.nodes.count > snapshot.nodes.count { snapshot = retried }
-        }
+        guard let (snapshot, entries) = OsBridge.collect() else { return failure("target_not_found", "no frontmost application") }
+        observed = snapshot
+        elements = entries
         return respond(snapshot)
     }
 
@@ -448,6 +484,12 @@ enum BridgeOps {
         guard let target = OsBridge.collect()?.1.first(where: { $0.node.id == id }) else {
             return outcome(false, rung, "node not found: \(id)")
         }
+        guard current() else { return failure("stale_target", "target changed") }
+        if let observed {
+            guard let previous = observed.nodes.first(where: { $0.id == id }), previous.title == target.node.title,
+                  previous.bounds == target.node.bounds else { return failure("stale_target", "element changed") }
+        }
+        guard Input.active else { return outcome(false, rung, "input cancelled") }
         let error: AXError
         if setting {
             error = AXUIElementSetAttributeValue(target.element, "AXValue" as CFString, argument as CFString)
@@ -462,7 +504,7 @@ enum BridgeOps {
     static func capture() -> BridgeResponse {
         guard CGPreflightScreenCaptureAccess() else { return failure("permission_denied", "screen recording permission required") }
         let display = CGMainDisplayID()
-        guard let image = CGDisplayCreateImage(display) else { return failure("failed", "display capture failed") }
+        guard let image = OsBridge.capture(CGDisplayBounds(display)) else { return failure("failed", "display capture failed") }
         let points = CGDisplayBounds(display).width
         let width = max(1, min(image.width, min(1920, Int(points))))
         let height = max(1, image.height * width / image.width)
@@ -572,7 +614,7 @@ enum SelfTest {
             BridgeRequest.parse(Data(json.utf8)).map(BridgeOps.handle)
         }
         let permissions = send(#"{"op":"permissions","args":{}}"#)
-        check(permissions.map { Set(object($0).keys) } == ["accessibility", "screen_recording", "input_monitoring", "note"], "permissions keys")
+        check(permissions.map { Set(object($0).keys) } == ["accessibility", "screen_recording", "input_monitoring", "automation", "note"], "permissions keys")
         let audio = send(#"{"op":"audio_caps"}"#)
         check(audio.map { Set(object($0).keys) } == ["mic_available", "loopback_available", "local_stt_ready", "note"], "audio_caps keys")
         for url in ["file:///etc/passwd", "FILE:///etc/passwd", "javascript:alert(1)", "ssh://host", "https://", "example.com", ""] {
@@ -599,6 +641,23 @@ enum SelfTest {
         check(Keys.parse(["browser_back"]) == KeyStroke(flags: .maskCommand, codes: [33]), "shortcut mapping")
         check(Keys.parse([]) == nil && Keys.parse(["cmd", "mute"]) == nil, "key_combo rejection")
         let long = String(repeating: "a", count: 19) + "😀"
+        var epoch: UInt64 = 2
+        var emitted = 0
+        var released: [CGEventType] = []
+        Input.started = epoch
+        Input.generation = { epoch }
+        Input.dispatch = { _ in
+            emitted += 1
+            epoch += 1
+            OsBridge.releaseAllInputs { released.append($0.type) }
+        }
+        check(!Input.type(String(repeating: "x", count: 80)) && emitted == 1, "cancel during typing")
+        check(released.filter { $0 == .keyUp }.count == 8 && released.suffix(2) == [.leftMouseUp, .rightMouseUp], "release modifiers and buttons")
+        epoch += 1
+        Input.started = epoch
+        check(Input.mouse(.leftMouseDown, .zero, .left) && !Input.mouse(.leftMouseDragged, .zero, .left) && emitted == 2, "cancel during drag")
+        Input.generation = InputGeneration.read
+        Input.dispatch = { $0.post(tap: .cghidEventTap) }
         check(Input.chunks(long).map(\.count) == [19, 2], "surrogate-safe chunking")
         let entries = ["window", "static_text", "static_text", "button"].enumerated().map { index, role in
             BridgeElement(element: AXUIElementCreateSystemWide(), node: UiNode(

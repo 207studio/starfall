@@ -44,10 +44,6 @@ struct ScreenRegion {
 }
 
 extension WireRect {
-    var quartzRect: CGRect {
-        CGRect(x: Int(x), y: Int(y), width: Int(w), height: Int(h))
-    }
-
     func localRect(in screen: NSRect, primaryHeight: CGFloat) -> NSRect {
         let r = quartzRect
         return NSRect(x: r.minX - screen.minX, y: primaryHeight - r.maxY - screen.minY, width: r.width, height: r.height)
@@ -58,6 +54,7 @@ struct PickedTarget: Encodable, Equatable {
     let kind: String
     var appName = ""
     var windowTitle = ""
+    var windowId: UInt64 = 0
     var title = ""
     var role = ""
     let bounds: WireRect
@@ -72,6 +69,7 @@ struct PickedTarget: Encodable, Equatable {
                   let raw = info[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: raw as CFDictionary), rect.contains(point) else { continue }
             let app = info[kCGWindowOwnerName as String] as? String ?? ""
+            let windowId = (info[kCGWindowNumber as String] as? NSNumber)?.uint64Value ?? 0
             var name = info[kCGWindowName as String] as? String ?? ""
             if AXIsProcessTrusted() {
                 let application = AXUIElementCreateApplication(pid)
@@ -89,13 +87,13 @@ struct PickedTarget: Encodable, Equatable {
                     }
                     if bounds.quartzRect.contains(point) {
                         let title = ["AXTitle", "AXDescription", "AXPlaceholderValue"].lazy.compactMap { OsBridge.text(hit, $0) }.first { !$0.isEmpty }
-                        return PickedTarget(kind: "element", appName: app, windowTitle: name, title: title ?? name,
+                        return PickedTarget(kind: "element", appName: app, windowTitle: name, windowId: windowId, title: title ?? name,
                                             role: OsBridge.uiRole(role, subrole as? String), bounds: bounds)
                     }
                 }
             }
             let bounds = WireRect(x: Int32(rect.minX), y: Int32(rect.minY), w: UInt32(rect.width), h: UInt32(rect.height))
-            return PickedTarget(kind: "element", appName: app, windowTitle: name, title: name, role: "window", bounds: bounds)
+            return PickedTarget(kind: "element", appName: app, windowTitle: name, windowId: windowId, title: name, role: "window", bounds: bounds)
         }
         return nil
     }
@@ -288,12 +286,28 @@ struct ShiftChord {
     }
 }
 
+struct MotionTracker {
+    private var dx: CGFloat = 0
+    private var dy: CGFloat = 0
+    private var last: TimeInterval?
+
+    mutating func moved(x: CGFloat, y: CGFloat, at time: TimeInterval) -> Bool {
+        if let last, time >= last + 0.3 { dx = 0; dy = 0 }
+        last = time
+        dx += x
+        dy += y
+        return hypot(dx, dy) >= 40
+    }
+}
+
 final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     private let url: URL
     private var panel: HudPanel!
     private var web: WKWebView!
     private var previousApp: NSRunningApplication?
     private var agentRunning = false
+    private var generation: UInt64 = 0
+    private var motion = MotionTracker()
     private var overlays: [HudPanel] = []
     private var selection = SelectionStack()
     private var savedSelection: SelectionStack?
@@ -345,7 +359,11 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             }
         case "setRunning":
             agentRunning = body["running"] as? Bool ?? false
-            if agentRunning { clearOverlays() }
+            if agentRunning {
+                motion = MotionTracker()
+                InputGeneration.publish(stopped: false)
+                clearOverlays()
+            }
             else if panel.isVisible { displayOverlays(interactive: false) }
         case "constellation": handleConstellation(body)
         case "captureUpload": handleCaptureUpload(body)
@@ -393,9 +411,7 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         let name = (body["name"] as? String) ?? "region.png"
         let rect = CGRect(x: x, y: y, width: w, height: h)
         clearOverlays()
-        let below = CGWindowID(panel.windowNumber)
-        let image = CGWindowListCreateImage(rect, [.optionOnScreenBelowWindow], below, [.bestResolution, .boundsIgnoreFraming])
-            ?? CGWindowListCreateImage(rect, [.optionOnScreenOnly], kCGNullWindowID, [.bestResolution, .boundsIgnoreFraming])
+        let image = OsBridge.capture(rect)
         guard let cgImage = image,
               let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else {
             DispatchQueue.main.async { [weak self] in
@@ -594,13 +610,31 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             self?.flagsChanged(event)
             return event
         }
-        let intervention = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
-            guard let self, Self.shouldPause(running: self.agentRunning, ownWindow: event.window === self.panel,
-                                            source: event.cgEvent?.getIntegerValueField(.eventSourceUserData)) else { return }
-            self.agentRunning = false
-            self.web.evaluateJavaScript("window.__starfallUserIntervened && window.__starfallUserIntervened()", completionHandler: nil)
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .flagsChanged,
+                                          .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        let intervention = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.intervene(event)
         }
-        monitors = [global, local, intervention].compactMap { $0 }
+        let localInput = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.intervene(event)
+            return event
+        }
+        monitors = [global, local, intervention, localInput].compactMap { $0 }
+    }
+
+    private func intervene(_ event: NSEvent) {
+        guard Self.shouldPause(running: agentRunning, ownWindow: false,
+                               source: event.cgEvent?.getIntegerValueField(.eventSourceUserData)) else { return }
+        switch event.type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            guard motion.moved(x: event.deltaX, y: event.deltaY, at: event.timestamp) else { return }
+        default: break
+        }
+        agentRunning = false
+        generation += 1
+        InputGeneration.publish(stopped: true)
+        OsBridge.releaseAllInputs()
+        web.evaluateJavaScript("window.__starfallUserIntervened && window.__starfallUserIntervened(\(generation))", completionHandler: nil)
     }
 
     private func flagsChanged(_ event: NSEvent) {
@@ -726,6 +760,12 @@ enum HudSelfTest {
         stack.push(second)
         stack.remove(at: 0)
         check(stack.pop() == second && stack.pop() == nil, "individual removal then empty undo")
+        var movement = MotionTracker()
+        check(!movement.moved(x: 39, y: 0, at: 0), "jitter")
+        check(!movement.moved(x: -39, y: 0, at: 0.1), "net displacement")
+        check(!movement.moved(x: 24, y: 0, at: 0.2), "small move")
+        check(movement.moved(x: 0, y: 32, at: 0.3), "40pt displacement")
+        check(!movement.moved(x: 1, y: 0, at: 0.6), "idle reset")
         check(HudController.shouldPause(running: true, ownWindow: false, source: 0), "external intervention")
         check(!HudController.shouldPause(running: false, ownWindow: false, source: 0), "idle input")
         check(!HudController.shouldPause(running: true, ownWindow: true, source: 0), "HUD input")

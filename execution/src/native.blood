@@ -9,6 +9,7 @@ priv const DAEMON_PROBE: str = r#"{"op":"permissions","args":{}}"#
 @derive(std.Eq, std.Show, std.Json)
 pub struct CursorElement {
     pub app_name: str = "",
+    pub window_id: u64 = 0,
     pub window_title: str = "",
     pub role: str = "",
     pub title: str = "",
@@ -371,7 +372,7 @@ priv fn exchange(mut link: BridgeLink, bin: str, request: str, replayable: bool)
 }
 
 priv fn replayable_op(op: str) -> bool {
-    op == "permissions" || op == "observe" || op == "capture" || op == "element_at" || op == "cursor_pos"
+    op == "permissions" || op == "observe" || op == "capture" || op == "frame_hash" || op == "element_at" || op == "cursor_pos"
 }
 
 pub fn PersistentBridge.new(bridge_bin: str) -> PersistentBridge {
@@ -477,6 +478,11 @@ pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend n
 
     fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError } {
         parse_tree(PersistentBridge.request(bridge, "observe", std.json.encode(NoArgs {}))?)?
+    }
+
+    fn frame_hash() -> str fails { OsError } {
+        if plat != protocol.Platform.Macos { return "" }
+        parse_frame(PersistentBridge.request(bridge, "frame_hash", std.json.encode(NoArgs {}))?)?.content_hash
     }
 
     fn capture_frame() -> RawFrame fails { OsError } {

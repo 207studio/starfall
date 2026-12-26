@@ -1,0 +1,188 @@
+namespace runtime
+
+const STALE_TARGET: str = "대상 창이나 탭이 바뀌어 실행을 멈췄어요. 화면을 다시 확인해 주세요."
+pub const STALE_APPROVAL: str = "승인 대기 중 화면 대상이 바뀌어 실행을 취소했어요. 다시 확인해 주세요."
+
+priv fn fresh_target(action: protocol.ActionCommand, node: Option<protocol.UiNode>, before: protocol.UiTreeSnapshot, mut receipt: protocol.StepReceipt) -> Option<protocol.UiTreeSnapshot> needs { execution.OsBackend } {
+    let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
+    let .Ok(tree) = observed else {
+        receipt.post_hash = ""
+        return .None
+    }
+    receipt.post_hash = engine.tree_digest(tree)
+    if !engine.same_window(before, tree) { return .None }
+    let redacted = safety.redact_snapshot(tree)
+    let marked = perception.assign_som_marks(redacted.0)
+    let current = target_node(action, marked.0)
+    if !engine.same_element(node, current) || (explicit_ref(action).is_some() && current.is_none()) { return .None }
+    if action is .Click { point, .. } {
+        if point is .Some(p) {
+            if current is .Some(found) {
+                if !found.bounds.contains(p) { return .None }
+            }
+        }
+    }
+    .Some(tree.clone())
+}
+
+priv fn frame() -> str needs { execution.OsBackend } {
+    try { execution.OsBackend.frame_hash()? } catch { _ => "" }
+}
+
+fn evidence(step: u32, action: protocol.ActionCommand, tree: protocol.UiTreeSnapshot) -> protocol.StepReceipt {
+    let digest = engine.tree_digest(tree)
+    protocol.StepReceipt {
+        step_index: step,
+        action: action_name(action),
+        target_app: tree.app_name.clone(),
+        target_window_id: tree.window_id,
+        pre_hash: digest.clone(),
+        post_hash: digest.clone(),
+        outcome: .Failed,
+        reason: "",
+    }
+}
+
+priv fn uncertain(mut receipt: protocol.StepReceipt, reason: str) -> execution.ExecOutcome {
+    receipt.outcome = .Uncertain
+    refused(reason)
+}
+
+priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str, wait_ms: u64, until_text: Option<str>, kill_switch: safety.KillSwitch) -> bool needs { execution.OsBackend, std.sys.Clock } {
+    let previous = ""
+    let start = std.sys.Clock.now()
+    let elapsed: u64 = 0
+    while elapsed < wait_ms && !kill_switch.is_tripped() {
+        let remaining = wait_ms - elapsed
+        let delay: u64 = if remaining < 45 { remaining } else { 45 }
+        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+        if kill_switch.is_tripped() { return false }
+        let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
+        let .Ok(tree) = observed else { return false }
+        let digest = engine.tree_digest(tree)
+        let image = if pre_frame.is_empty() { "" } else { frame() }
+        receipt.post_hash = "${digest}:${image}"
+        let changed = digest != pre_tree || (!image.is_empty() && image != pre_frame)
+        if until_text is .Some(wanted) {
+            for node in tree.nodes {
+                if !node.secure && (node.title.contains(wanted) || (node.value ?? "").contains(wanted)) { return true }
+            }
+        } else if changed && receipt.post_hash == previous { return true }
+        previous = receipt.post_hash.clone()
+        elapsed = elapsed + delay
+        let wall = (std.sys.Clock.now() - start) / 1000000
+        if wall > elapsed { elapsed = wall }
+    }
+    false
+}
+
+fn checked_step(
+    step: u32,
+    action: protocol.ActionCommand,
+    node: Option<protocol.UiNode>,
+    tree: protocol.UiTreeSnapshot,
+    mode: protocol.InputMode,
+    kill_switch: safety.KillSwitch,
+    mut receipts: Vec<protocol.StepReceipt>,
+) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
+    let receipt = evidence(step, action, tree)
+    let result = verify(action, node, tree, mode, kill_switch, mut receipt)
+    receipt.reason = result.detail.clone()
+    receipts.push(receipt.clone())
+    result
+}
+
+priv fn verify(
+    action: protocol.ActionCommand,
+    node: Option<protocol.UiNode>,
+    tree: protocol.UiTreeSnapshot,
+    mode: protocol.InputMode,
+    kill_switch: safety.KillSwitch,
+    mut receipt: protocol.StepReceipt,
+) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
+    let mutates = engine.expects_change(action)
+    let waiting = action is .Wait { .. }
+    if action is .Click { clicks, .. } {
+        if clicks > 1 && safety.high_impact(action, node) { return refused("중복 실행을 막기 위해 여러 번 클릭할 수 없어요.") }
+    }
+    let baseline = tree.clone()
+    if mutates || action is .Move { .. } {
+        let .Some(current) = fresh_target(action, node, tree, mut receipt) else {
+            return uncertain(mut receipt, STALE_TARGET)
+        }
+        baseline = current.clone()
+    }
+    let typing = action is .TypeText { .. } || action is .Paste { .. }
+    if typing && mode == .Drive && explicit_ref(action).is_some() {
+        if node is .Some(found) {
+            if !found.focused && !kill_switch.is_tripped() {
+                let focus = try { execution.OsBackend.click(found.bounds.center(), .Left, 1)? } catch { e => refused("$e") }
+                if !focus.ok {
+                    return uncertain(mut receipt, focus.detail)
+                }
+            }
+            let .Some(focused) = fresh_target(action, node, tree, mut receipt) else {
+                return uncertain(mut receipt, STALE_TARGET)
+            }
+            if !engine.same_element(node, focused_node(focused)) {
+                return uncertain(mut receipt, STALE_TARGET)
+            }
+            baseline = focused.clone()
+        }
+    }
+    let digest = engine.tree_digest(baseline)
+    let pre_frame = if mutates || waiting { frame() } else { "" }
+    receipt.pre_hash = "${digest}:${pre_frame}"
+    receipt.post_hash = receipt.pre_hash.clone()
+    let outcome = if kill_switch.is_tripped() {
+        refused("kill switch tripped")
+    } else if action is .Wait { ms, until_text } {
+        let limit: u64 = if ms > 10000 { 10000 } else { ms }
+        let changed = settle(mut receipt, digest, pre_frame, limit, until_text, kill_switch)
+        if !changed && until_text.is_some() { return uncertain(mut receipt, "화면에서 기다리던 내용을 확인하지 못했어요.") }
+        done_outcome(if changed { "settled" } else { "wait expired" })
+    } else {
+        try { perform(action, node, mode)? } catch { e => refused("$e") }
+    }
+    if action is .TypeText { submit, .. } {
+        if submit && outcome.ok {
+            let .Some(typed) = fresh_target(action, node, tree, mut receipt) else {
+                return uncertain(mut receipt, STALE_TARGET)
+            }
+            digest = engine.tree_digest(typed)
+            pre_frame = frame()
+            receipt.pre_hash = "${digest}:${pre_frame}"
+            receipt.post_hash = receipt.pre_hash.clone()
+            if kill_switch.is_tripped() || (mode == .Drive && !engine.same_element(node, focused_node(typed))) {
+                outcome = refused(STALE_TARGET)
+            } else {
+                outcome = try {
+                    if mode == .Background {
+                        let .Some(found) = node else { return refused(STALE_TARGET) }
+                        execution.OsBackend.ax_action(found.id, "AXConfirm")?
+                    } else {
+                        execution.OsBackend.key_combo(["enter"])?
+                    }
+                } catch { e => refused("$e") }
+            }
+        }
+    }
+    if !outcome.ok && (outcome.detail.contains(STALE_TARGET) || outcome.detail.contains("stale_target")) {
+        outcome = uncertain(mut receipt, STALE_TARGET)
+    } else if outcome.ok {
+        if mutates && !settle(mut receipt, digest, pre_frame, 900, .None, kill_switch) {
+            let reason = if safety.high_impact(action, node) {
+                "결과를 확인하지 못했어요. 중복 실행을 막기 위해 다시 시도하지 않아요."
+            } else { "화면 변화를 확인하지 못했어요. 화면을 다시 확인해 주세요." }
+            outcome = uncertain(mut receipt, reason)
+        } else if kill_switch.is_tripped() {
+            outcome = uncertain(mut receipt, "kill switch tripped")
+        } else {
+            receipt.outcome = .Verified
+        }
+    } else if mutates && safety.high_impact(action, node) {
+        let reason = outcome.detail.clone()
+        outcome = uncertain(mut receipt, reason)
+    }
+    outcome
+}

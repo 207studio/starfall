@@ -399,3 +399,61 @@ test "doctor reports readiness" {
         assert !run_doctor([], false).ok
     }
 }
+
+test "unchanged submit cannot advance, replay or retry despite fresh timestamps" {
+    let setup = scene()
+    setup.os.frozen = true
+    setup.os.tree.nodes[1].focused = true
+    let later = setup.os.tree.clone()
+    later.timestamp_ms = 4096
+    later.seq = 18
+    setup.os.replace_at = 5
+    setup.os.replacement = .Some(later.clone())
+    let submit = protocol.ActionCommand.TypeText { target_ref: .Some("n2"), text: "hello", submit: true }
+    setup.steps = [submit.clone(), submit.clone()]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("write the draft and send", .Drive), mut cache)
+    assert trace.log == ["type:hello", "keys:enter"]
+    assert trace.status.receipts.len() == 1
+    assert trace.status.receipts[0].outcome == .Uncertain
+    assert trace.status.receipts[0].post_hash == trace.status.receipts[0].pre_hash
+    assert trace.status.state == .Failed
+    assert cache.lookup("Finder", "write the draft and send").is_none()
+}
+
+test "focus or window changes between click, typing and enter stop further inputs" {
+    for between in [4u64, 5u64] {
+        let setup = scene()
+        let switched = setup.os.tree.clone()
+        switched.window_id = 897
+        switched.window_title = "Another document"
+        setup.os.replacement = .Some(switched.clone())
+        setup.os.replace_at = between
+        setup.steps = [protocol.ActionCommand.TypeText { target_ref: .Some("n2"), text: "hello", submit: true }]
+        let cache = SkillCache.new(4)
+        let trace = run_scene(setup, request("write the draft and send", .Drive), mut cache)
+        assert trace.status.receipts[0].outcome == .Uncertain
+        assert trace.status.summary == STALE_TARGET
+        if between == 4 { assert trace.log == ["click:300,116:1"] }
+        else { assert trace.log == ["click:300,116:1", "type:hello"] }
+    }
+}
+
+test "delayed tree change settles and a later failure retains verified evidence" {
+    let setup = scene()
+    setup.os.frozen = true
+    let changed = setup.os.tree.clone()
+    changed.nodes[0].title = "Saved"
+    setup.os.replace_at = 6
+    setup.os.replacement = .Some(changed.clone())
+    setup.steps = [click_save(), protocol.ActionCommand.Scroll { dy: -2 }]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("file the weekly report now", .Drive), mut cache)
+    assert trace.status.receipts.len() == 2
+    let first = trace.status.receipts[0].clone()
+    assert first.outcome == .Verified && first.pre_hash != first.post_hash
+    let second = trace.status.receipts[1].clone()
+    assert second.step_index == 1 && second.outcome == .Uncertain
+    assert second.pre_hash == first.post_hash
+    assert trace.log.len() == 2
+}

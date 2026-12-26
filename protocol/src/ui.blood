@@ -80,6 +80,7 @@ pub struct UiTreeSnapshot {
     pub timestamp_ms: i64 = 0,
     pub app_name: str = "",
     pub app_pid: u32 = 0,
+    pub window_id: u64 = 0,
     pub window_title: str = "",
     pub window_bounds: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
     pub display: DisplayInfo = DisplayInfo {},

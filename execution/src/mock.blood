@@ -7,6 +7,10 @@ pub struct MockOsState {
     pub tree: protocol.UiTreeSnapshot,
     pub frame: RawFrame,
     pub log: Vec<str>,
+    pub frozen: bool = false,
+    pub observations: u64 = 0,
+    pub replace_at: u64 = 0,
+    pub replacement: Option<protocol.UiTreeSnapshot> = Option.None,
     pub ax_supported: bool,
 }
 
@@ -67,6 +71,11 @@ pub fn MockOsState.for_platform(platform: protocol.Platform) -> MockOsState {
     }
 }
 
+priv fn mock_input(mut state: MockOsState, event: str) {
+    state.log.push(event.clone())
+    if !state.frozen { state.frame.content_hash = "frame-${state.log.len() + 1}" }
+}
+
 pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): OsBackend {
     fn platform() -> protocol.Platform {
         state.with_mutex { mut g => g.platform }
@@ -77,7 +86,17 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
     }
 
     fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError } {
-        state.with_mutex { mut g => g.tree.clone() }
+        state.with_mutex { mut g =>
+            g.observations = g.observations + 1
+            if g.observations == g.replace_at {
+                if g.replacement is .Some(tree) { g.tree = tree.clone() }
+            }
+            g.tree.clone()
+        }
+    }
+
+    fn frame_hash() -> str fails { OsError } {
+        state.with_mutex { mut g => g.frame.content_hash.clone() }
     }
 
     fn capture_frame() -> RawFrame fails { OsError } {
@@ -86,28 +105,33 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
 
     fn click(point: protocol.Point, _button: protocol.MouseButton, clicks: u32) -> ExecOutcome fails { OsError } {
         state.with_mutex { mut g =>
-            g.log.push("click:${point.x},${point.y}:${clicks}")
+            if !g.frozen {
+                for node in mut g.tree.nodes {
+                    if node.role == .TextField { node.focused = node.bounds.contains(point) }
+                }
+            }
+            mock_input(mut g, "click:${point.x},${point.y}:${clicks}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "clicked" }
     }
 
     fn move_cursor(point: protocol.Point) -> ExecOutcome fails { OsError } {
         state.with_mutex { mut g =>
-            g.log.push("move:${point.x},${point.y}")
+            mock_input(mut g, "move:${point.x},${point.y}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "moved" }
     }
 
     fn drag(from: protocol.Point, to: protocol.Point) -> ExecOutcome fails { OsError } {
         state.with_mutex { mut g =>
-            g.log.push("drag:${from.x},${from.y}->${to.x},${to.y}")
+            mock_input(mut g, "drag:${from.x},${from.y}->${to.x},${to.y}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "dragged" }
     }
 
     fn scroll(dx: i32, dy: i32, _point: Option<protocol.Point>) -> ExecOutcome fails { OsError } {
         state.with_mutex { mut g =>
-            g.log.push("scroll:${dx},${dy}")
+            mock_input(mut g, "scroll:${dx},${dy}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "scrolled" }
     }
@@ -115,14 +139,14 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
     fn type_text(text: str, submit: bool) -> ExecOutcome fails { OsError } {
         let suffix = if submit { ":enter" } else { "" }
         state.with_mutex { mut g =>
-            g.log.push("type:${text}${suffix}")
+            mock_input(mut g, "type:${text}${suffix}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "typed" }
     }
 
     fn paste(text: str) -> ExecOutcome fails { OsError } {
         state.with_mutex { mut g =>
-            g.log.push("paste:${text}")
+            mock_input(mut g, "paste:${text}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "pasted" }
     }
@@ -136,7 +160,7 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
             i = i + 1
         }
         state.with_mutex { mut g =>
-            g.log.push("keys:${joined}")
+            mock_input(mut g, "keys:${joined}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "keys" }
     }
@@ -144,14 +168,14 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
     fn open_app(app_name: str) -> ExecOutcome fails { OsError } {
         state.with_mutex { mut g =>
             g.tree.app_name = app_name.clone()
-            g.log.push("open_app:${app_name}")
+            mock_input(mut g, "open_app:${app_name}")
         }
         ExecOutcome { ok: true, rung: .PostToPid, detail: "opened ${app_name}" }
     }
 
     fn open_url(url: str) -> ExecOutcome fails { OsError } {
         state.with_mutex { mut g =>
-            g.log.push("open_url:${url}")
+            mock_input(mut g, "open_url:${url}")
         }
         ExecOutcome { ok: true, rung: .Browser, detail: "opened ${url}" }
     }
@@ -159,7 +183,7 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
     fn ax_action(node_id: str, action: str) -> ExecOutcome fails { OsError } {
         let supported = state.with_mutex { mut g =>
             if !g.ax_supported { return false }
-            g.log.push("ax_action:${node_id}:${action}")
+            mock_input(mut g, "ax_action:${node_id}:${action}")
             true
         }
         if !supported {
@@ -171,7 +195,7 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
     fn ax_set_value(node_id: str, value: str) -> ExecOutcome fails { OsError } {
         let supported = state.with_mutex { mut g =>
             if !g.ax_supported { return false }
-            g.log.push("ax_set_value:${node_id}:${value}")
+            mock_input(mut g, "ax_set_value:${node_id}:${value}")
             true
         }
         if !supported {

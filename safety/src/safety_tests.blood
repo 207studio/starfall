@@ -24,7 +24,7 @@ fn shell(command: str) -> protocol.ActionCommand {
 }
 
 test "english and korean irreversible labels require confirmation" {
-    for label in ["Delete", "Permanently delete", "Remove Account", "Purge", "Transfer", "Wire", "Pay", "Purchase", "Checkout", "Buy now", "Place order", "Send money", "Format disk", "Factory reset", "DELETE_ALL", "Payment", "삭제", "영구 삭제", "계정 삭제", "송금하기", "결제", "구매", "주문 확정", "주문확정", "초기화", "포맷"] {
+    for label in ["Send", "Submit", "Confirm", "전송", "제출", "Delete", "Permanently delete", "Remove Account", "Purge", "Transfer", "Wire", "Pay", "Purchase", "Checkout", "Buy now", "Place order", "Send money", "Format disk", "Factory reset", "DELETE_ALL", "Payment", "삭제", "영구 삭제", "계정 삭제", "송금하기", "결제", "구매", "주문 확정", "주문확정", "초기화", "포맷"] {
         assert is_irreversible_label(label)
         let verdict = evaluate(click(), .Some(node(label, false)), false)
         assert verdict.action == .Confirm

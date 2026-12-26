@@ -190,7 +190,13 @@ priv fn dispatch(
     if http.unmatched_response(req) is .Some(response) {
         return http.Outcome.Reply(response)
     }
-    let response = match req.route_id() % VERSIONED {
+    let route = req.route_id() % VERSIONED
+    if route == OBSERVE_ROUTE || route == CURSOR_ROUTE {
+        if permission_refusal(false) is .Some(denied) {
+            return http.Outcome.Reply(reply_json(denied))
+        }
+    }
+    let response = match route {
         HEALTH_ROUTE => {
             let release = std.json.encode(VERSION.clone())
             reply_json(answer("{\"ok\":true,\"version\":${release}}"))
@@ -200,6 +206,9 @@ priv fn dispatch(
         RUN_ROUTE => {
             let fallback = session.state.with { mut g => g.mode }
             if run_request(req, fallback) is .Some(request) {
+                if permission_refusal(request.mode == .Drive || request.mode == .Background) is .Some(denied) {
+                    return http.Outcome.Reply(reply_json(denied))
+                }
                 let status = launch(request, config, session, locks, kill_switch, events, driver)
                 reply_json(answer(std.json.encode(status)))
             } else {
@@ -273,6 +282,8 @@ priv fn dispatch(
                     reply_json(refusal(400, "text is required"))
                 } else if denied_targets(body.targets) {
                     reply_json(refusal(403, "surface denied by policy"))
+                } else if permission_refusal(classify_auto_mode(text) == .Drive) is .Some(denied) {
+                    reply_json(denied)
                 } else if is_screen_question(text) {
                     reply_json(question_answer(text, body.context, body.r#region, body.targets))
                 } else {

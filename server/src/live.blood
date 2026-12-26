@@ -141,12 +141,16 @@ fn approve_answer(
     drop_prompt(session.broker, body.run_id)
     let original = take_mode(session, body.run_id)
     let mode = body.mode ?? original
+    if body.approve {
+        if permission_refusal(true) is .Some(denied) { return denied }
+    }
     let status = if body.approve {
         runtime.execute_approved(pending, mode, kill_switch, runtime.DispatchShield.new())
     } else {
         runtime.reject_approval(pending)
     }
     status.mode = mode
+    if status.summary == runtime.STALE_APPROVAL { return Answer { status: 409, body: std.json.encode(status) } }
     answer(std.json.encode(status))
 }
 
@@ -201,6 +205,7 @@ struct SelectedTarget {
     kind: str = "element",
     app_name: str = "",
     window_title: str = "",
+    window_id: u64 = 0,
     title: str = "",
     role: str = "",
     bounds: protocol.Rect = protocol.Rect { x: 0, y: 0, w: 0, h: 0 },
@@ -308,6 +313,7 @@ priv fn focused_element(tree: protocol.UiTreeSnapshot) -> execution.CursorElemen
     if found is .Some(node) {
         execution.CursorElement {
             app_name: tree.app_name.clone(),
+            window_id: tree.window_id,
             window_title: tree.window_title.clone(),
             role: std.json.encode(node.role).replace("\"", ""),
             title: node.title.clone(),
@@ -318,6 +324,7 @@ priv fn focused_element(tree: protocol.UiTreeSnapshot) -> execution.CursorElemen
     } else {
         execution.CursorElement {
             app_name: tree.app_name.clone(),
+            window_id: tree.window_id,
             window_title: tree.window_title.clone(),
             role: "window",
             title: tree.window_title.clone(),
@@ -465,6 +472,7 @@ priv fn selection_answer(tree: protocol.UiTreeSnapshot, targets: Vec<SelectedTar
         context: execution.CursorElement {
             app_name: first.app_name.clone(),
             window_title: first.window_title.clone(),
+            window_id: first.window_id,
             title: target_title(first),
             role: if first.role.is_empty() { first.kind.clone() } else { first.role.clone() },
             bounds: first.bounds,
@@ -487,6 +495,7 @@ fn question_answer(text: str, context: Option<execution.CursorElement>, area: Op
                     let labels = region_labels(tree, rect)
                     let element = execution.CursorElement {
                         app_name: tree.app_name.clone(),
+                        window_id: tree.window_id,
                         window_title: tree.window_title.clone(),
                         role: "region",
                         title: "선택한 영역 (${rect.w}×${rect.h})",
@@ -584,7 +593,17 @@ fn ask_request(text: str, area: Option<protocol.Rect>, targets: Vec<SelectedTarg
     } else {
         text.clone()
     }
+    let selected: Vec<protocol.SelectedElement> = []
+    for target in targets {
+        if target.kind == "element" && (target.window_id != 0 || target.observed_at_ms > 0) {
+            selected.push(protocol.SelectedElement {
+                app_name: target.app_name.clone(), window_id: target.window_id, window_title: target.window_title.clone(),
+                title: target.title.clone(), bounds: target.bounds, window: target.role == "window",
+            })
+        }
+    }
     Result.Ok(protocol.TaskRunRequest {
+        selected: selected,
         goal: goal,
         mode: mode,
         allow_reflex: true,
@@ -604,4 +623,26 @@ fn guide_summary(status: protocol.TaskRunStatus, steps: Vec<protocol.GuideStep>)
         }
     }
     out
+}
+
+@derive(std.Json)
+struct PermissionRefusal {
+    missing_permission: str,
+    reason: str,
+    fallback: str,
+}
+
+fn permission_refusal(acting: bool) -> Option<Answer> needs { execution.OsBackend } {
+    let permissions = execution.OsBackend.permissions()
+    let missing = if !permissions.accessibility { "accessibility" }
+        else if !permissions.screen_recording { "screen_recording" }
+        else if acting && !permissions.automation { "automation" }
+        else { return .None }
+    let fallback = if permissions.accessibility { "read_only" } else { "manual" }
+    let detail = PermissionRefusal {
+        missing_permission: missing.clone(),
+        reason: "${missing} 권한이 없어서 실행할 수 없어요.",
+        fallback: fallback.clone(),
+    }
+    .Some(Answer { status: 403, body: std.json.encode(detail) })
 }

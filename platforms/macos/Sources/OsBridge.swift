@@ -1,11 +1,14 @@
+import notify
 import AppKit
 import ApplicationServices
+import Vision
 
 struct PermissionState: Codable, Equatable {
     var accessibility: Bool
     var screen_recording: Bool
     var input_monitoring: Bool
     var note: String
+    var automation: Bool?
 }
 
 struct DisplayInfo: Codable {
@@ -39,6 +42,7 @@ struct UiTreeSnapshot: Codable {
     var timestamp_ms: Int64 = 0
     var app_name = ""
     var app_pid: UInt32 = 0
+    var window_id: UInt64 = 0
     var window_title = ""
     var window_bounds = WireRect(x: 0, y: 0, w: 0, h: 0)
     var display = DisplayInfo()
@@ -86,14 +90,14 @@ enum OsBridge {
         return 0
     }
 
-    static func permissions() -> PermissionState {
+    static func permissions(automation: Bool? = nil) -> PermissionState {
         let accessibility = AXIsProcessTrusted()
         let screen = CGPreflightScreenCaptureAccess()
         let input = CGPreflightListenEventAccess()
         let missing = [accessibility ? nil : "Accessibility", screen ? nil : "Screen Recording"].compactMap { $0 }
         return PermissionState(
             accessibility: accessibility, screen_recording: screen, input_monitoring: input,
-            note: missing.isEmpty ? "" : "Grant \(missing.joined(separator: " and ")) in System Settings > Privacy & Security")
+            note: missing.isEmpty ? "" : "Grant \(missing.joined(separator: " and ")) in System Settings > Privacy & Security", automation: automation)
     }
 
     static func attribute(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
@@ -203,22 +207,15 @@ enum OsBridge {
         if pid <= 0 { pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0 }
         guard pid > 0 else { return nil }
         let app = AXUIElementCreateApplication(pid)
-        var roots: [AXUIElement] = []
-        let listed = (attribute(app, "AXWindows").1 as? [AXUIElement]) ?? []
-        for window in [element(app, "AXFocusedWindow"), element(app, "AXMainWindow")].compactMap({ $0 }) + listed
-        where !roots.contains(where: { CFEqual($0, window) }) {
-            roots.append(window)
-        }
+        let window = activeWindow(app)
+        let roots = [window ?? app]
         var snapshot = UiTreeSnapshot()
         snapshot.timestamp_ms = Int64(Date().timeIntervalSince1970 * 1000)
         snapshot.app_pid = UInt32(pid)
         snapshot.app_name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? ""
-        if let window = roots.first {
-            snapshot.window_title = text(window, "AXTitle") ?? ""
-            snapshot.window_bounds = bounds(window)
-        }
+        identifyWindow(&snapshot, window: window)
         snapshot.display = displayInfo(for: snapshot.window_bounds)
-        var pending: [(AXUIElement, String?, UInt32)] = (roots.isEmpty ? [app] : roots).map { ($0, nil, 0) }
+        var pending: [(AXUIElement, String?, UInt32)] = roots.map { ($0, nil, 0) }
         let deadline = Date().addingTimeInterval(seconds)
         var next = 0
         while next < pending.count && snapshot.nodes.count < maxNodes && Date() < deadline {
@@ -232,6 +229,7 @@ enum OsBridge {
             pending += children.filter { child in !roots.contains { CFEqual($0, child) } }
                 .prefix(room).map { ($0, found.id, depth + 1) }
         }
+        appendOCR(to: &snapshot)
         return snapshot
     }
 
@@ -365,25 +363,18 @@ extension OsBridge {
         let pid = running.processIdentifier
         let app = AXUIElementCreateApplication(pid)
         _ = enhanceChromium(running)
-        var roots: [AXUIElement] = []
-        let listed = (attribute(app, "AXWindows").1 as? [AXUIElement]) ?? []
-        for window in [element(app, "AXFocusedWindow"), element(app, "AXMainWindow")].compactMap({ $0 }) + listed
-        where !roots.contains(where: { CFEqual($0, window) }) {
-            roots.append(window)
-        }
+        let window = activeWindow(app)
+        let roots = [window ?? app]
         var snapshot = UiTreeSnapshot()
         snapshot.timestamp_ms = Int64(Date().timeIntervalSince1970 * 1000)
         snapshot.seq = UInt64(max(0, snapshot.timestamp_ms))
         snapshot.app_pid = UInt32(pid)
         snapshot.app_name = running.localizedName ?? ""
-        if let window = roots.first {
-            snapshot.window_title = text(window, "AXTitle") ?? ""
-            snapshot.window_bounds = bounds(window)
-        }
+        identifyWindow(&snapshot, window: window)
         snapshot.display = displayInfo(for: snapshot.window_bounds)
         var found: [BridgeElement] = []
         var seen: [String: Int] = [:]
-        var pending: [(AXUIElement, String?, UInt32)] = (roots.isEmpty ? [app] : roots).map { ($0, nil, 0) }
+        var pending: [(AXUIElement, String?, UInt32)] = roots.map { ($0, nil, 0) }
         let deadline = Date().addingTimeInterval(seconds)
         var next = 0
         while next < pending.count && next < maxVisited && found.count < maxVisited && Date() < deadline {
@@ -408,9 +399,179 @@ extension OsBridge {
         }
         found = trim(found, to: maxNodes)
         snapshot.nodes = found.map(\.node)
+        appendOCR(to: &snapshot)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         snapshot.content_hash = fnv1a((try? encoder.encode(snapshot.nodes)) ?? Data())
         return (snapshot, found)
+    }
+}
+
+extension WireRect {
+    var quartzRect: CGRect {
+        CGRect(x: Int(x), y: Int(y), width: Int(w), height: Int(h))
+    }
+}
+
+extension OsBridge {
+    static func visibleWindows() -> [[String: Any]] {
+        CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+    }
+
+    static func activeWindow(_ app: AXUIElement) -> AXUIElement? {
+        element(app, "AXFocusedWindow") ?? element(app, "AXMainWindow") ?? (attribute(app, "AXWindows").1 as? [AXUIElement])?.first
+    }
+
+    static func identifyWindow(_ snapshot: inout UiTreeSnapshot, window: AXUIElement?, windows: [[String: Any]] = visibleWindows()) {
+        let pid = pid_t(snapshot.app_pid)
+        if let window {
+            snapshot.window_title = text(window, "AXTitle") ?? ""
+            snapshot.window_bounds = bounds(window)
+            if !snapshot.window_bounds.quartzRect.isEmpty {
+                snapshot.window_id = windowID(pid: pid, bounds: snapshot.window_bounds, title: snapshot.window_title, windows: windows)
+                return
+            }
+        }
+        for info in windows {
+            guard info[kCGWindowOwnerPID as String] as? pid_t == pid, info[kCGWindowLayer as String] as? Int == 0,
+                  let raw = info[kCGWindowBounds as String] as? [String: Any],
+                  let box = CGRect(dictionaryRepresentation: raw as CFDictionary), !box.isEmpty else { continue }
+            snapshot.window_bounds = WireRect(x: Int32(box.minX), y: Int32(box.minY), w: UInt32(box.width), h: UInt32(box.height))
+            snapshot.window_id = (info[kCGWindowNumber as String] as? NSNumber)?.uint64Value ?? 0
+            if snapshot.window_title.isEmpty { snapshot.window_title = info[kCGWindowName as String] as? String ?? "" }
+            return
+        }
+    }
+
+    static func activeWindowMatches(_ snapshot: UiTreeSnapshot, point: CGPoint? = nil) -> Bool {
+        guard let running = NSWorkspace.shared.frontmostApplication,
+              running.processIdentifier == pid_t(snapshot.app_pid),
+              running.localizedName == snapshot.app_name else { return false }
+        let pid = running.processIdentifier
+        let app = AXUIElementCreateApplication(pid)
+        let windows = visibleWindows()
+        var current = UiTreeSnapshot(app_pid: snapshot.app_pid)
+        identifyWindow(&current, window: activeWindow(app), windows: windows)
+        guard current.window_title == snapshot.window_title, current.window_bounds == snapshot.window_bounds,
+              snapshot.window_id == 0 || current.window_id == snapshot.window_id else { return false }
+        guard let point else { return true }
+        guard snapshot.window_bounds.quartzRect.contains(point) else { return false }
+        for info in windows {
+            guard info[kCGWindowLayer as String] as? Int == 0,
+                  let raw = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: raw as CFDictionary), rect.contains(point) else { continue }
+            return info[kCGWindowOwnerPID as String] as? pid_t == pid &&
+                (snapshot.window_id == 0 || (info[kCGWindowNumber as String] as? NSNumber)?.uint64Value == snapshot.window_id)
+        }
+        return false
+    }
+
+    static func windowID(pid: pid_t, bounds: WireRect, title: String, windows: [[String: Any]] = visibleWindows()) -> UInt64 {
+        let matches = windows.filter { info in
+            guard info[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  let raw = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: raw as CFDictionary) else { return false }
+            let box = bounds.quartzRect
+            return abs(rect.minX - box.minX) <= 1 && abs(rect.minY - box.minY) <= 1 &&
+                abs(rect.width - box.width) <= 1 && abs(rect.height - box.height) <= 1
+        }
+        let best = matches.first { $0[kCGWindowName as String] as? String == title } ?? matches.first
+        return (best?[kCGWindowNumber as String] as? NSNumber)?.uint64Value ?? 0
+    }
+
+    static func captureIDs(_ windows: [[String: Any]], ownPID: pid_t = getpid()) -> [CGWindowID] {
+        windows.compactMap { info in
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
+                  let name = info[kCGWindowOwnerName as String] as? String,
+                  !["starfall-hud", "starfall-overlay"].contains(name.lowercased()) else { return nil }
+            return info[kCGWindowNumber as String] as? CGWindowID
+        }
+    }
+
+    static func capture(_ rect: CGRect, nominal: Bool = false) -> CGImage? {
+        guard CGPreflightScreenCaptureAccess(), !rect.isEmpty else { return nil }
+        var ids = captureIDs(visibleWindows()).map { UnsafeRawPointer(bitPattern: UInt($0)) }
+        guard !ids.isEmpty, let list = CFArrayCreate(nil, &ids, ids.count, nil) else { return nil }
+        let resolution: CGWindowImageOption = nominal ? .nominalResolution : .bestResolution
+        return CGImage(windowListFromArrayScreenBounds: rect, windowArray: list, imageOption: [resolution, .boundsIgnoreFraming])
+    }
+
+    static func frameHash(_ image: CGImage) -> String? {
+        guard let gray = CGContext(data: nil, width: 48, height: 30, bitsPerComponent: 8, bytesPerRow: 48,
+                                   space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let bytes = gray.data else { return nil }
+        gray.setFillColor(gray: 0, alpha: 1)
+        gray.fill(CGRect(x: 0, y: 0, width: 48, height: 30))
+        gray.interpolationQuality = .low
+        gray.draw(image, in: CGRect(x: 0, y: 0, width: 48, height: 30))
+        return fnv1a(Data(bytes: bytes, count: 48 * 30))
+    }
+
+    static func recognize(_ rect: CGRect) -> [(String, CGRect)] {
+        guard let image = capture(rect) else { return [] }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.recognitionLanguages = ["ko-KR", "en-US"]
+        request.usesLanguageCorrection = false
+        do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { return [] }
+        return (request.results ?? []).compactMap { result in
+            guard let text = result.topCandidates(1).first?.string else { return nil }
+            return (text, result.boundingBox)
+        }
+    }
+
+    static func appendOCR(to snapshot: inout UiTreeSnapshot, read: (CGRect) -> [(String, CGRect)] = recognize) {
+        let rect = snapshot.window_bounds.quartzRect
+        guard !rect.isEmpty, snapshot.nodes.lazy.filter({ interactiveRoles.contains($0.role) }).prefix(8).count < 8 else { return }
+        let protected = snapshot.nodes.filter(\.secure).map { $0.bounds.quartzRect }
+        for (text, box) in read(rect).prefix(120) where !text.isEmpty {
+            let mapped = CGRect(x: rect.minX + box.minX * rect.width, y: rect.minY + (1 - box.maxY) * rect.height,
+                                width: box.width * rect.width, height: box.height * rect.height).integral.intersection(rect)
+            guard !mapped.isEmpty, !protected.contains(where: { $0.intersects(mapped) }) else { continue }
+            let bounds = WireRect(x: Int32(mapped.minX), y: Int32(mapped.minY), w: UInt32(mapped.width), h: UInt32(mapped.height))
+            let id = "@ocr" + fnv1a(Data("\(snapshot.window_id):\(bounds):\(text)".utf8))
+            snapshot.nodes.append(UiNode(id: id, role: "static_text", title: text, bounds: bounds, enabled: true,
+                                         focused: false, secure: false, actions: [], depth: 1))
+        }
+    }
+}
+
+enum InputGeneration {
+    private static let name = "user.uid.\(getuid()).starfall.input"
+    private static let token: Int32 = {
+        var id: Int32 = -1
+        notify_register_check(name, &id)
+        return id
+    }()
+
+    static func read() -> UInt64 {
+        var value: UInt64 = 0
+        notify_get_state(token, &value)
+        return value
+    }
+
+    static func publish(stopped: Bool) {
+        let epoch = (read() >> 1) + 1
+        notify_set_state(token, epoch << 1 | (stopped ? 1 : 0))
+        notify_post(name)
+    }
+}
+
+extension OsBridge {
+    static func releaseAllInputs(post: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
+        func release(_ event: CGEvent?) {
+            guard let event else { return }
+            event.flags = []
+            event.setIntegerValueField(.eventSourceUserData, value: inputMarker)
+            post(event)
+        }
+        for code: CGKeyCode in [56, 59, 58, 55, 60, 62, 61, 54] {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+            event?.type = .keyUp
+            release(event)
+        }
+        let location = CGEvent(source: nil)?.location ?? .zero
+        release(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: location, mouseButton: .left))
+        release(CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: location, mouseButton: .right))
     }
 }

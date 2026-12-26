@@ -1,0 +1,44 @@
+namespace engine
+
+pub fn same_window(before: protocol.UiTreeSnapshot, current: protocol.UiTreeSnapshot) -> bool {
+    before.app_name == current.app_name && before.app_pid == current.app_pid &&
+        (before.window_id == 0 || before.window_id == current.window_id) &&
+        before.window_title == current.window_title && before.window_bounds == current.window_bounds
+}
+
+pub fn same_element(before: Option<protocol.UiNode>, current: Option<protocol.UiNode>) -> bool {
+    let .Some(a) = before else { return current.is_none() }
+    let .Some(b) = current else { return false }
+    a.id == b.id && a.role == b.role && a.bounds == b.bounds && a.title == b.title &&
+        a.secure == b.secure && a.enabled == b.enabled
+}
+
+pub fn tree_digest(tree: protocol.UiTreeSnapshot) -> str {
+    let stable = tree.clone()
+    stable.seq = 0
+    stable.timestamp_ms = 0
+    let encoded = std.json.encode(stable)
+    let hash: u64 = 5381
+    for c in encoded.chars() {
+        hash = (hash * 257 + c.to_u64()) % 36028797018963913
+    }
+    "$hash"
+}
+
+pub fn expects_change(action: protocol.ActionCommand) -> bool {
+    match action {
+        .Click { .. } | .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .Drag { .. } | .Scroll { .. } | .OpenApp { .. } | .OpenUrl { .. } | .FillSecret { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn selection_matches(target: protocol.SelectedElement, tree: protocol.UiTreeSnapshot) -> bool {
+    if !target.app_name.is_empty() && target.app_name != tree.app_name { return false }
+    if target.window_id != 0 && target.window_id != tree.window_id { return false }
+    if target.window_title != tree.window_title { return false }
+    if target.window { return target.bounds == tree.window_bounds }
+    for node in tree.nodes {
+        if !node.secure && node.bounds == target.bounds && (target.title.is_empty() || target.title == node.title) { return true }
+    }
+    false
+}

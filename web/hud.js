@@ -24,6 +24,7 @@
     ? window.BotFace.mount($("bar-face"), { shape: "star", color: "#7b86eb", size: 36, state: "idle" })
     : null;
   let turn = 0;
+  let generation = 0;
   let busy = false;
   let confirmId = null;
   let replyId = null;
@@ -126,6 +127,7 @@
     const attachments = [];
     for (let idx = 0; idx < selectedTargets.length; idx += 1) {
       const attId = await captureRegionAttachment(selectedTargets[idx], idx);
+      if (current !== turn) return;
       if (attId) attachments.push(attId);
     }
     const payload = { text, computerId: "local" };
@@ -139,6 +141,7 @@
         context: {
           secure: false,
           app_name: first.app_name || "",
+          window_id: first.window_id || 0,
           window_title: first.window_title || "",
           role: first.role || first.kind || "region",
           title: first.title || targetLabel(first),
@@ -182,8 +185,15 @@
     if (request && ["ask", "run", "observe", "events", "respond", "approve"].includes(path)) options.signal = request.signal;
     const res = await fetch(`${apiBase}/v1/starfall/${path}`, options);
     const data = await res.json().catch(() => null);
-    if (!res.ok || (data && data.ok === false)) {
-      const error = new Error((data && data.error) || `HTTP ${res.status}`);
+    if (data?.missing_permission) {
+      const alternative = data.fallback === "read_only" ? "읽기 전용으로 확인해 주세요." : "직접 진행해 주세요.";
+      const error = new Error(`${data.missing_permission}: ${data.reason} ${alternative}`);
+      error.status = 403;
+      error.permission = true;
+      throw error;
+    }
+    if (!res.ok || data?.ok === false) {
+      const error = new Error(data?.summary || data?.reason || data?.error || `HTTP ${res.status}`);
       error.status = res.status;
       throw error;
     }
@@ -224,11 +234,20 @@
 
   function fail(err) {
     setFace("idle");
+    if (err.permission) return showWhisper(err.message);
     showWhisper(err.status ? `처리하지 못했어요. ${err.message}` : "연결하지 못했어요. 잠시 후 다시 시도해 주세요.", 6000);
   }
 
   function present(data, current) {
+    if (current !== turn) return;
     clearPrompts();
+    const uncertain = data.receipts?.find(step => step.outcome === "uncertain");
+    if (uncertain) {
+      lastGoal = "";
+      setFace("waiting");
+      showWhisper(uncertain.reason || data.summary || "실행 결과를 확인해 주세요.");
+      return;
+    }
     if (data.state === "waiting_confirmation") {
       confirmId = data.run_id;
       showWhisper(data.answer || data.summary || "이대로 진행할까요?");
@@ -316,6 +335,7 @@
     return selectedTargets.every(target => {
       if (target.kind === "region") return true;
       if (target.app_name && target.app_name !== snapshot.app_name) return false;
+      if (target.window_id && target.window_id !== snapshot.window_id) return false;
       if (target.window_title && target.window_title !== snapshot.window_title) return false;
       const sameBounds = rect => rect && ["x", "y", "w", "h"].every(k => rect[k] === target.bounds[k]);
       if (target.role === "window") return sameBounds(snapshot.window_bounds);
@@ -374,7 +394,7 @@
       input.value = text;
       fail(err);
     } finally {
-      if (current === turn) setRunning(false);
+      if (current === turn) { clearTimeout(slowTimer); setRunning(false); }
     }
   }
 
@@ -402,7 +422,7 @@
       clearPrompts();
       fail(err);
     } finally {
-      if (current === turn) setRunning(false);
+      if (current === turn) { clearTimeout(slowTimer); setRunning(false); }
     }
   }
 
@@ -474,7 +494,9 @@
     }).finally(() => { stopping = null; });
   }
 
-  window.__starfallUserIntervened = () => {
+  window.__starfallUserIntervened = (id = generation + 1) => {
+    if (!Number.isSafeInteger(id) || id <= generation) return;
+    generation = id;
     if (busy) stop(true);
   };
 
@@ -550,13 +572,14 @@
       pickTimer = 0;
       pickBtn.setAttribute("aria-pressed", "false");
       if (current !== turn || !context?.bounds || context.secure) return;
-      const { app_name, window_title, title, role, bounds } = context;
-      const target = { kind: "element", app_name, window_title, title, role, bounds, observed_at_ms: Date.now() };
+      const { app_name, window_id, window_title, title, role, bounds } = context;
+      const target = { kind: "element", app_name, window_id, window_title, title, role, bounds, observed_at_ms: Date.now() };
       window.__starfallTargets([...selectedTargets, target], false);
     }, 3000);
   }
 
   async function pollContext() {
+    const current = turn;
     let delay = 600;
     const available = () => !document.hidden && !busy && !picking && !selectedTargets.length && !hovering;
     if (available()) {
@@ -566,9 +589,10 @@
         const found = data.context || data;
         if (!found.secure && !/^starfall/i.test(found.app_name || "") && targetLabel(found) !== dismissedContext) context = found;
       } catch (err) {
+        if (err.permission) return;
         if (err.status === 404) delay = 5000;
       }
-      if (available()) {
+      if (available() && current === turn) {
         const changed = (context && targetLabel(context)) !== (lastCursorContext && targetLabel(lastCursorContext));
         lastCursorContext = context;
         if (changed) renderChips();

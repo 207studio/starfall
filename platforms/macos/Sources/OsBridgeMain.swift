@@ -1,0 +1,522 @@
+import AppKit
+import ApplicationServices
+import AVFoundation
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+struct BridgeFailure: Encodable {
+    var ok = false
+    var error: String
+    var detail: String
+}
+
+struct CaptureFrame: Encodable {
+    var width: UInt32
+    var height: UInt32
+    var scale_factor: Double
+    var bytes_b64: String
+    var content_hash: String
+}
+
+struct AudioCaps: Encodable {
+    var mic_available: Bool
+    var loopback_available: Bool
+    var local_stt_ready: Bool
+    var note: String
+}
+
+struct BridgeRequest {
+    var op: String
+    var args: [String: Any]
+
+    static func parse(_ data: Data) -> BridgeRequest? {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let op = object["op"] as? String, !op.isEmpty else { return nil }
+        if let args = object["args"], !(args is NSNull) {
+            guard let map = args as? [String: Any] else { return nil }
+            return BridgeRequest(op: op, args: map)
+        }
+        return BridgeRequest(op: op, args: [:])
+    }
+
+    private func numeric(_ key: String) -> Double? {
+        guard let number = args[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite, abs(number.doubleValue) <= 1_000_000 else { return nil }
+        return number.doubleValue
+    }
+
+    func number(_ key: String) -> Double? { numeric(key) }
+
+    func point(_ x: String, _ y: String) -> CGPoint? {
+        guard let px = numeric(x), let py = numeric(y) else { return nil }
+        return CGPoint(x: px, y: py)
+    }
+
+    func string(_ key: String) -> String? { args[key] as? String }
+
+    func flag(_ key: String) -> Bool { (args[key] as? Bool) ?? false }
+}
+
+struct KeyStroke: Equatable {
+    var flags: CGEventFlags = []
+    var codes: [CGKeyCode] = []
+    var media: Int?
+}
+
+enum Keys {
+    static let modifiers: [String: (CGEventFlags, CGKeyCode)] = [
+        "cmd": (.maskCommand, 55), "command": (.maskCommand, 55), "meta": (.maskCommand, 55),
+        "ctrl": (.maskControl, 59), "control": (.maskControl, 59),
+        "alt": (.maskAlternate, 58), "option": (.maskAlternate, 58),
+        "shift": (.maskShift, 56),
+    ]
+
+    static let codes: [String: CGKeyCode] = [
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11,
+        "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21,
+        "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31,
+        "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
+        ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
+        "enter": 36, "return": 36, "tab": 48, "space": 49, "backspace": 51, "escape": 53, "esc": 53,
+        "delete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+        "left": 123, "right": 124, "down": 125, "up": 126,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
+        "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+    ]
+
+    static let media: [String: Int] = [
+        "volume_up": 0, "volume_down": 1, "mute": 7, "play_pause": 16, "media_next": 17, "media_previous": 18,
+    ]
+
+    static let shortcuts: [String: [String]] = [
+        "browser_back": ["cmd", "["], "browser_forward": ["cmd", "]"], "browser_refresh": ["cmd", "r"],
+        "new_tab": ["cmd", "t"], "close_tab": ["cmd", "w"], "reopen_tab": ["cmd", "shift", "t"],
+        "address_bar": ["cmd", "l"],
+    ]
+
+    static func parse(_ names: [String]) -> KeyStroke? {
+        var stroke = KeyStroke()
+        for raw in names {
+            let name = raw.lowercased()
+            if let (flag, _) = modifiers[name] {
+                stroke.flags.insert(flag)
+            } else if let code = codes[name] {
+                stroke.codes.append(code)
+            } else if let expansion = shortcuts[name], let inner = parse(expansion) {
+                stroke.flags.formUnion(inner.flags)
+                stroke.codes += inner.codes
+            } else if let key = media[name], stroke.media == nil {
+                stroke.media = key
+            } else {
+                return nil
+            }
+        }
+        if stroke.media != nil { return names.count == 1 ? stroke : nil }
+        return names.isEmpty ? nil : stroke
+    }
+}
+
+enum Input {
+    static let source = CGEventSource(stateID: .hidSystemState)
+
+    static func post(_ event: CGEvent?, flags: CGEventFlags = []) -> Bool {
+        guard let event else { return false }
+        event.flags = flags
+        event.post(tap: .cghidEventTap)
+        usleep(8_000)
+        return true
+    }
+
+    static func mouse(_ type: CGEventType, _ at: CGPoint, _ button: CGMouseButton, state: Int64 = 0) -> Bool {
+        let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: button)
+        if state > 0 { event?.setIntegerValueField(.mouseEventClickState, value: state) }
+        return post(event)
+    }
+
+    static func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool {
+        post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down), flags: flags)
+    }
+
+    static func press(_ stroke: KeyStroke) -> Bool {
+        if let media = stroke.media { return pressMedia(media) }
+        var held: [(CGEventFlags, CGKeyCode)] = []
+        for (flag, code) in [(CGEventFlags.maskCommand, CGKeyCode(55)), (.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56)]
+        where stroke.flags.contains(flag) {
+            held.append((flag, code))
+        }
+        var flags: CGEventFlags = []
+        var ok = true
+        for (flag, code) in held {
+            flags.insert(flag)
+            ok = key(code, down: true, flags: flags) && ok
+        }
+        for code in stroke.codes {
+            ok = key(code, down: true, flags: flags) && ok
+            ok = key(code, down: false, flags: flags) && ok
+        }
+        for (flag, code) in held.reversed() {
+            flags.remove(flag)
+            ok = key(code, down: false, flags: flags) && ok
+        }
+        return ok
+    }
+
+    static func pressMedia(_ key: Int) -> Bool {
+        for state in [0xA, 0xB] {
+            let event = NSEvent.otherEvent(
+                with: .systemDefined, location: .zero, modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state << 8)),
+                timestamp: 0, windowNumber: 0, context: nil, subtype: 8, data1: (key << 16) | (state << 8), data2: -1)
+            guard let cg = event?.cgEvent else { return false }
+            cg.post(tap: .cghidEventTap)
+            usleep(8_000)
+        }
+        return true
+    }
+
+    static func chunks(_ text: String, limit: Int = 20) -> [[UniChar]] {
+        var result: [[UniChar]] = []
+        var current: [UniChar] = []
+        for scalar in text.unicodeScalars {
+            let units = Array(String(scalar).utf16)
+            if current.count + units.count > limit {
+                result.append(current)
+                current = []
+            }
+            current += units
+        }
+        if !current.isEmpty { result.append(current) }
+        return result
+    }
+
+    static func type(_ text: String) -> Bool {
+        for chunk in chunks(text) {
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
+                event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+                if !post(event) { return false }
+            }
+        }
+        return true
+    }
+
+    static func paste(_ text: String) -> Bool {
+        let board = NSPasteboard.general
+        let saved: [NSPasteboardItem] = (board.pasteboardItems ?? []).map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+            }
+            return copy
+        }
+        board.clearContents()
+        let written = board.setString(text, forType: .string)
+        let mark = board.changeCount
+        let pasted = written && press(KeyStroke(flags: .maskCommand, codes: [9]))
+        usleep(250_000)
+        if board.changeCount == mark {
+            board.clearContents()
+            if !saved.isEmpty { board.writeObjects(saved) }
+        }
+        return pasted
+    }
+}
+
+struct BridgeResponse {
+    var json: String
+    var ok: Bool
+}
+
+enum BridgeOps {
+    static func respond<T: Encodable>(_ value: T, ok: Bool = true) -> BridgeResponse {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(value) else {
+            return BridgeResponse(json: #"{"detail":"encoding failed","error":"internal","ok":false}"#, ok: false)
+        }
+        return BridgeResponse(json: String(decoding: data, as: UTF8.self), ok: ok)
+    }
+
+    static func failure(_ error: String, _ detail: String) -> BridgeResponse {
+        respond(BridgeFailure(error: error, detail: detail), ok: false)
+    }
+
+    static func outcome(_ ok: Bool, _ rung: String, _ detail: String) -> BridgeResponse {
+        respond(ExecOutcome(ok: ok, rung: rung, detail: detail), ok: ok)
+    }
+
+    static func handle(_ request: BridgeRequest) -> BridgeResponse {
+        switch request.op {
+        case "permissions": return respond(OsBridge.permissions())
+        case "audio_caps": return respond(audioCaps())
+        case "observe": return observe()
+        case "capture": return capture()
+        case "click": return click(request)
+        case "move_cursor":
+            guard let to = request.point("x", "y") else { return invalid("x and y required") }
+            return synthesize("moved") { Input.mouse(.mouseMoved, to, .left) }
+        case "drag": return drag(request)
+        case "scroll": return scroll(request)
+        case "type_text":
+            guard let text = request.string("text"), text.utf16.count <= 20_000 else { return invalid("text required") }
+            let submit = request.flag("submit")
+            return synthesize("typed") {
+                Input.type(text) && (!submit || Input.press(KeyStroke(codes: [36])))
+            }
+        case "paste":
+            guard let text = request.string("text") else { return invalid("text required") }
+            return synthesize("pasted") { Input.paste(text) }
+        case "key_combo":
+            guard let names = request.args["keys"] as? [String], let stroke = Keys.parse(names) else {
+                return invalid("keys must be a non-empty list of known key names")
+            }
+            return synthesize("keys") { Input.press(stroke) }
+        case "open_app":
+            guard let name = request.string("app_name") else { return invalid("app_name required") }
+            let result = OsBridge.openApp(name)
+            return respond(result, ok: result.ok)
+        case "open_url": return openURL(request)
+        case "ax_action", "ax_set_value": return accessibility(request)
+        default: return failure("unknown_op", "unknown op: \(request.op)")
+        }
+    }
+
+    static func invalid(_ detail: String, rung: String = "hid_coordinate") -> BridgeResponse {
+        outcome(false, rung, "invalid arguments: \(detail)")
+    }
+
+    static func synthesize(_ detail: String, _ events: () -> Bool) -> BridgeResponse {
+        guard AXIsProcessTrusted() else { return outcome(false, "hid_coordinate", "accessibility permission required") }
+        let ok = events()
+        usleep(30_000)
+        return outcome(ok, "hid_coordinate", ok ? detail : "event creation failed")
+    }
+
+    static func click(_ request: BridgeRequest) -> BridgeResponse {
+        guard let at = request.point("x", "y") else { return invalid("x and y required") }
+        let name = request.args["button"] == nil ? "left" : (request.string("button") ?? "")
+        let kinds: [String: (CGEventType, CGEventType, CGMouseButton)] = [
+            "left": (.leftMouseDown, .leftMouseUp, .left),
+            "right": (.rightMouseDown, .rightMouseUp, .right),
+            "middle": (.otherMouseDown, .otherMouseUp, .center),
+        ]
+        guard let (down, up, button) = kinds[name] else { return invalid("button must be left, right or middle") }
+        let clicks = request.args["clicks"] == nil ? 1 : (request.number("clicks") ?? 0)
+        guard clicks >= 1, clicks <= 3, clicks == clicks.rounded() else { return invalid("clicks must be 1, 2 or 3") }
+        return synthesize("clicked") {
+            var ok = Input.mouse(.mouseMoved, at, button)
+            for state in 1...Int64(clicks) {
+                ok = Input.mouse(down, at, button, state: state) && ok
+                ok = Input.mouse(up, at, button, state: state) && ok
+            }
+            return ok
+        }
+    }
+
+    static func drag(_ request: BridgeRequest) -> BridgeResponse {
+        guard let from = request.point("from_x", "from_y"), let to = request.point("to_x", "to_y") else {
+            return invalid("from_x, from_y, to_x and to_y required")
+        }
+        return synthesize("dragged") {
+            var ok = Input.mouse(.mouseMoved, from, .left)
+            ok = Input.mouse(.leftMouseDown, from, .left, state: 1) && ok
+            usleep(50_000)
+            for step in 1...20 {
+                let t = Double(step) / 20
+                let at = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+                ok = Input.mouse(.leftMouseDragged, at, .left, state: 1) && ok
+            }
+            return Input.mouse(.leftMouseUp, to, .left, state: 1) && ok
+        }
+    }
+
+    static func scroll(_ request: BridgeRequest) -> BridgeResponse {
+        let dx = request.args["dx"] == nil ? 0 : request.number("dx")
+        let dy = request.args["dy"] == nil ? 0 : request.number("dy")
+        guard let dx, let dy, abs(dx) <= 100_000, abs(dy) <= 100_000 else { return invalid("dx and dy must be numbers within 100000") }
+        let at = request.point("x", "y")
+        return synthesize("scrolled") {
+            if let at, !Input.mouse(.mouseMoved, at, .left) { return false }
+            let steps = max(1, Int((max(abs(dx), abs(dy)) / 1000).rounded(.up)))
+            for step in 0..<steps {
+                func part(_ total: Double) -> Int32 {
+                    let whole = Int(total)
+                    return Int32(whole * (step + 1) / steps - whole * step / steps)
+                }
+                let event = CGEvent(
+                    scrollWheelEvent2Source: Input.source, units: .pixel, wheelCount: 2,
+                    wheel1: part(dy), wheel2: part(dx), wheel3: 0)
+                if !Input.post(event) { return false }
+            }
+            return true
+        }
+    }
+
+    static func webURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
+
+    static func openURL(_ request: BridgeRequest) -> BridgeResponse {
+        guard let raw = request.string("url"), let url = webURL(raw) else {
+            return outcome(false, "browser", "blocked: only http and https URLs are allowed")
+        }
+        let ok = NSWorkspace.shared.open(url)
+        return outcome(ok, "browser", ok ? "opened \(url.absoluteString)" : "no handler opened the URL")
+    }
+
+    static func observe() -> BridgeResponse {
+        guard AXIsProcessTrusted() else { return failure("permission_denied", "accessibility permission required") }
+        guard var (snapshot, _) = OsBridge.collect() else { return failure("target_not_found", "no frontmost application") }
+        if snapshot.nodes.count < 8 {
+            usleep(400_000)
+            if let (retried, _) = OsBridge.collect(), retried.nodes.count > snapshot.nodes.count { snapshot = retried }
+        }
+        return respond(snapshot)
+    }
+
+    static func accessibility(_ request: BridgeRequest) -> BridgeResponse {
+        let setting = request.op == "ax_set_value"
+        let rung = setting ? "ax_attribute" : "ax_action"
+        let key = setting ? "value" : "action"
+        guard let id = request.string("node_id"), let argument = request.string(key) else {
+            return invalid("node_id and \(key) required", rung: rung)
+        }
+        guard AXIsProcessTrusted() else { return outcome(false, rung, "accessibility permission required") }
+        guard let target = OsBridge.collect()?.1.first(where: { $0.node.id == id }) else {
+            return outcome(false, rung, "node not found: \(id)")
+        }
+        let error: AXError
+        if setting {
+            error = AXUIElementSetAttributeValue(target.element, "AXValue" as CFString, argument as CFString)
+        } else {
+            guard target.node.actions.contains(argument) else { return outcome(false, rung, "unsupported action: \(argument)") }
+            error = AXUIElementPerformAction(target.element, argument as CFString)
+        }
+        let ok = error == .success
+        return outcome(ok, rung, ok ? "\(request.op) \(id)" : "\(request.op) failed with AXError \(error.rawValue)")
+    }
+
+    static func capture() -> BridgeResponse {
+        guard CGPreflightScreenCaptureAccess() else { return failure("permission_denied", "screen recording permission required") }
+        let display = CGMainDisplayID()
+        guard let image = CGDisplayCreateImage(display) else { return failure("failed", "display capture failed") }
+        let points = CGDisplayBounds(display).width
+        let width = max(1, min(image.width, min(1920, Int(points))))
+        let height = max(1, image.height * width / image.width)
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return failure("failed", "bitmap allocation failed") }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let data = NSMutableData()
+        guard let scaled = context.makeImage(),
+              let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
+        else { return failure("failed", "encoder unavailable") }
+        CGImageDestinationAddImage(destination, scaled, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return failure("failed", "encoding failed") }
+        let bytes = data as Data
+        return respond(CaptureFrame(
+            width: UInt32(width), height: UInt32(height), scale_factor: points > 0 ? Double(width) / points : 1,
+            bytes_b64: bytes.base64EncodedString(), content_hash: OsBridge.fnv1a(bytes)))
+    }
+
+    static func audioCaps() -> AudioCaps {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        let blocked = status == .denied || status == .restricted
+        let mic = AVCaptureDevice.default(for: .audio) != nil && !blocked
+        var loopback = false
+        if #available(macOS 13.0, *) {
+            loopback = SCStream.self.description().isEmpty == false && CGPreflightScreenCaptureAccess()
+        }
+        var notes: [String] = []
+        if blocked { notes.append("microphone access denied") }
+        else if status == .notDetermined { notes.append("microphone permission not yet requested") }
+        if !loopback { notes.append("system audio loopback needs macOS 13+ and Screen Recording permission") }
+        notes.append("local speech-to-text not configured")
+        return AudioCaps(mic_available: mic, loopback_available: loopback, local_stt_ready: false, note: notes.joined(separator: "; "))
+    }
+}
+
+enum SelfTest {
+    static func run() -> Int32 {
+        var failures: [String] = []
+        func check(_ passed: Bool, _ name: String) {
+            if !passed { failures.append(name) }
+        }
+        func object(_ response: BridgeResponse) -> [String: Any] {
+            ((try? JSONSerialization.jsonObject(with: Data(response.json.utf8))) as? [String: Any]) ?? [:]
+        }
+        func send(_ json: String) -> BridgeResponse? {
+            BridgeRequest.parse(Data(json.utf8)).map(BridgeOps.handle)
+        }
+        let permissions = send(#"{"op":"permissions","args":{}}"#)
+        check(permissions.map { Set(object($0).keys) } == ["accessibility", "screen_recording", "input_monitoring", "note"], "permissions keys")
+        let audio = send(#"{"op":"audio_caps"}"#)
+        check(audio.map { Set(object($0).keys) } == ["mic_available", "loopback_available", "local_stt_ready", "note"], "audio_caps keys")
+        for url in ["file:///etc/passwd", "FILE:///etc/passwd", "javascript:alert(1)", "ssh://host", "https://", "example.com", ""] {
+            let response = BridgeOps.handle(BridgeRequest(op: "open_url", args: ["url": url]))
+            check(!response.ok && object(response)["ok"] as? Bool == false, "open_url rejects '\(url)'")
+        }
+        check(BridgeOps.webURL("http://127.0.0.1:4317/") != nil && BridgeOps.webURL("HTTPS://example.com") != nil, "web URLs accepted")
+        for bad in ["", "[]", "{}", #"{"op":1}"#, #"{"op":"click","args":[1]}"#] {
+            check(BridgeRequest.parse(Data(bad.utf8)) == nil, "parse rejects '\(bad)'")
+        }
+        let typed = BridgeRequest.parse(Data(#"{"op":"click","args":{"x":-4,"y":2.5,"flag":true}}"#.utf8))
+        check(typed?.point("x", "y") == CGPoint(x: -4, y: 2.5) && typed?.number("flag") == nil, "argument types")
+        for invalid in [
+            #"{"op":"click","args":{"x":1}}"#,
+            #"{"op":"click","args":{"x":1,"y":1,"button":"back"}}"#,
+            #"{"op":"click","args":{"x":1,"y":1,"clicks":0}}"#,
+            #"{"op":"key_combo","args":{"keys":["cmd","nope"]}}"#,
+            #"{"op":"scroll","args":{"dy":"5"}}"#,
+            #"{"op":"nope"}"#,
+        ] {
+            check(send(invalid)?.ok == false, "rejects \(invalid)")
+        }
+        check(Keys.parse(["Command", "shift", "t"]) == KeyStroke(flags: [.maskCommand, .maskShift], codes: [17]), "key_combo mapping")
+        check(Keys.parse(["browser_back"]) == KeyStroke(flags: .maskCommand, codes: [33]), "shortcut mapping")
+        check(Keys.parse([]) == nil && Keys.parse(["cmd", "mute"]) == nil, "key_combo rejection")
+        let long = String(repeating: "a", count: 19) + "😀"
+        check(Input.chunks(long).map(\.count) == [19, 2], "surrogate-safe chunking")
+        let entries = ["window", "static_text", "static_text", "button"].enumerated().map { index, role in
+            BridgeElement(element: AXUIElementCreateSystemWide(), node: UiNode(
+                id: "n\(index)", role: role, title: "t", bounds: WireRect(x: 0, y: 0, w: 1, h: 1),
+                enabled: true, focused: false, secure: false, actions: [], depth: UInt32(index),
+                parent_id: index == 0 ? nil : "n\(index - 1)"))
+        }
+        let trimmed = OsBridge.trim(entries, to: 2)
+        check(trimmed.map(\.node.id) == ["n0", "n3"] && trimmed.last?.node.parent_id == "n0", "interactive nodes survive the cap")
+        check(OsBridge.fnv1a(Data("a".utf8)) == "af63dc4c8601ec8c", "fnv1a")
+        if failures.isEmpty {
+            print("os bridge self-test: ok")
+            return 0
+        }
+        for name in failures { FileHandle.standardError.write(Data("FAIL \(name)\n".utf8)) }
+        return 1
+    }
+}
+
+@main
+enum OsBridgeMain {
+    static func main() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments == ["--self-test"] { exit(SelfTest.run()) }
+        let request: BridgeRequest?
+        if arguments == ["--rpc"] {
+            request = BridgeRequest.parse(FileHandle.standardInput.readDataToEndOfFile())
+        } else if let op = arguments.first, !op.hasPrefix("-"), arguments.count <= 2 {
+            let raw = arguments.count == 2 ? arguments[1] : "{}"
+            let args = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+            request = args.map { BridgeRequest(op: op, args: $0) }
+        } else {
+            request = nil
+        }
+        let response = request.map(BridgeOps.handle)
+            ?? BridgeOps.failure("invalid_request", "usage: starfall-os-macos --rpc | --self-test | <op> [json-args]")
+        print(response.json)
+        exit(response.ok ? 0 : 1)
+    }
+}

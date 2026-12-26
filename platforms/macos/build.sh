@@ -5,8 +5,17 @@ out="$here/build"
 src="$here/Sources"
 mkdir -p "$out"
 compile() {
-  swiftc -swift-version 5 -O -whole-module-optimization -parse-as-library \
-    -target "$(uname -m)-apple-macos13.0" -module-cache-path "$out/module-cache" "$@"
+  local target="$1" file stale=0
+  shift
+  for file in "$here/build.sh" "$@"; do
+    [[ -x "$target" && ! "$file" -nt "$target" ]] || stale=1
+  done
+  if ((stale)); then
+    swiftc -swift-version 5 -O -whole-module-optimization -parse-as-library \
+      -target "$(uname -m)-apple-macos13.0" -module-cache-path "$out/module-cache" -o "$target.partial" "$@"
+    mv "$target.partial" "$target"
+  fi
 }
-compile -o "$out/starfall-overlay" "$src/OverlayMain.swift" "$src/OverlayProtocol.swift" "$src/StarRenderer.swift"
-compile -o "$out/starfall-hud" "$src/HudMain.swift" "$src/OsBridge.swift" "$src/OverlayProtocol.swift" "$src/StarRenderer.swift"
+compile "$out/starfall-overlay" "$src/OverlayMain.swift" "$src/OverlayProtocol.swift" "$src/StarRenderer.swift"
+compile "$out/starfall-hud" "$src/HudMain.swift" "$src/OsBridge.swift" "$src/OverlayProtocol.swift" "$src/StarRenderer.swift"
+compile "$out/starfall-os-macos" "$src/OsBridgeMain.swift" "$src/OsBridge.swift" "$src/OverlayProtocol.swift" "$src/StarRenderer.swift"

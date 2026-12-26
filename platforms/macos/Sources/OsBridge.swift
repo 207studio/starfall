@@ -95,25 +95,25 @@ enum OsBridge {
             note: missing.isEmpty ? "" : "Grant \(missing.joined(separator: " and ")) in System Settings > Privacy & Security")
     }
 
-    private static func attribute(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
+    static func attribute(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
         var value: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
         return (error, error == .success ? value : nil)
     }
 
-    private static func text(_ element: AXUIElement, _ name: String) -> String? {
+    static func text(_ element: AXUIElement, _ name: String) -> String? {
         let value = attribute(element, name).1
         if let string = value as? String { return String(string.prefix(500)) }
         if let number = value as? NSNumber { return number.stringValue }
         return nil
     }
 
-    private static func element(_ source: AXUIElement, _ name: String) -> AXUIElement? {
+    static func element(_ source: AXUIElement, _ name: String) -> AXUIElement? {
         guard let value = attribute(source, name).1, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)
     }
 
-    private static func bounds(_ element: AXUIElement) -> WireRect {
+    static func bounds(_ element: AXUIElement) -> WireRect {
         var point = CGPoint.zero
         var size = CGSize.zero
         if let value = attribute(element, "AXPosition").1, CFGetTypeID(value) == AXValueGetTypeID() {
@@ -158,7 +158,7 @@ enum OsBridge {
         }
     }
 
-    private static func node(_ element: AXUIElement, id: String, parent: String?, depth: UInt32) -> UiNode {
+    static func node(_ element: AXUIElement, id: String, parent: String?, depth: UInt32) -> UiNode {
         let role = text(element, "AXRole") ?? ""
         let (error, raw) = attribute(element, "AXSubrole")
         let subrole = raw as? String
@@ -178,7 +178,7 @@ enum OsBridge {
             secure: secure, actions: (names as? [String]) ?? [], depth: depth, parent_id: parent)
     }
 
-    private static func displayInfo(for window: WireRect) -> DisplayInfo {
+    static func displayInfo(for window: WireRect) -> DisplayInfo {
         var id = CGMainDisplayID()
         var found = CGDirectDisplayID()
         var count: UInt32 = 0
@@ -276,5 +276,123 @@ enum OsBridge {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
         }
         return result ?? outcome(false, "timed out opening \(name)")
+    }
+}
+
+struct BridgeElement {
+    var element: AXUIElement
+    var node: UiNode
+}
+
+extension OsBridge {
+    static let interactiveRoles: Set<String> = [
+        "button", "text_field", "text_area", "search_field", "link", "menu_item", "tab",
+        "check_box", "radio_button", "combo_box", "list_item",
+    ]
+
+    static func fnv1a(_ data: Data) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        let hex = String(hash, radix: 16)
+        return String(repeating: "0", count: 16 - hex.count) + hex
+    }
+
+    static func nodeKey(pid: pid_t, node: UiNode, identifier: String, depth: UInt32) -> String {
+        let b = node.bounds
+        let parts = ["\(pid)", node.role, node.title, identifier, "\(b.x),\(b.y),\(b.w),\(b.h)", "\(depth)"]
+        return "@e" + String(fnv1a(Data(parts.joined(separator: "\u{1f}").utf8)).prefix(10))
+    }
+
+    static func isChromium(_ app: NSRunningApplication) -> Bool {
+        let id = (app.bundleIdentifier ?? "").lowercased()
+        if ["com.google.chrome", "org.chromium", "com.microsoft.edgemac", "com.brave.browser", "com.vivaldi", "company.thebrowser"]
+            .contains(where: { id.hasPrefix($0) }) { return true }
+        guard let frameworks = app.bundleURL?.appendingPathComponent("Contents/Frameworks").path else { return false }
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: frameworks)) ?? []
+        return entries.contains { name in
+            ["Electron Framework", "Chromium", "Chrome Framework", "Edge Framework", "Brave Browser Framework"]
+                .contains { name.contains($0) }
+        }
+    }
+
+    static func trim(_ entries: [BridgeElement], to limit: Int) -> [BridgeElement] {
+        guard entries.count > limit else { return entries }
+        func primary(_ node: UiNode) -> Bool {
+            node.depth == 0 || node.secure || node.focused || interactiveRoles.contains(node.role)
+        }
+        let ranked = entries.indices.filter { primary(entries[$0].node) } + entries.indices.filter { !primary(entries[$0].node) }
+        let kept = Set(ranked.prefix(limit))
+        var parents: [String: String?] = [:]
+        for entry in entries { parents[entry.node.id] = entry.node.parent_id }
+        let ids = Set(kept.map { entries[$0].node.id })
+        return kept.sorted().map { index in
+            var entry = entries[index]
+            var parent = entry.node.parent_id
+            while let id = parent, !ids.contains(id) { parent = parents[id] ?? nil }
+            entry.node.parent_id = parent
+            return entry
+        }
+    }
+
+    static func collect(maxNodes: Int = 120, maxVisited: Int = 2000, seconds: Double = 5) -> (UiTreeSnapshot, [BridgeElement])? {
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
+        guard let running = NSWorkspace.shared.frontmostApplication, running.processIdentifier > 0 else { return nil }
+        let pid = running.processIdentifier
+        let app = AXUIElementCreateApplication(pid)
+        if isChromium(running), (attribute(app, "AXEnhancedUserInterface").1 as? Bool) != true {
+            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            usleep(300_000)
+        }
+        var roots: [AXUIElement] = []
+        let listed = (attribute(app, "AXWindows").1 as? [AXUIElement]) ?? []
+        for window in [element(app, "AXFocusedWindow"), element(app, "AXMainWindow")].compactMap({ $0 }) + listed
+        where !roots.contains(where: { CFEqual($0, window) }) {
+            roots.append(window)
+        }
+        var snapshot = UiTreeSnapshot()
+        snapshot.timestamp_ms = Int64(Date().timeIntervalSince1970 * 1000)
+        snapshot.seq = UInt64(max(0, snapshot.timestamp_ms))
+        snapshot.app_pid = UInt32(pid)
+        snapshot.app_name = running.localizedName ?? ""
+        if let window = roots.first {
+            snapshot.window_title = text(window, "AXTitle") ?? ""
+            snapshot.window_bounds = bounds(window)
+        }
+        snapshot.display = displayInfo(for: snapshot.window_bounds)
+        var found: [BridgeElement] = []
+        var seen: [String: Int] = [:]
+        var pending: [(AXUIElement, String?, UInt32)] = (roots.isEmpty ? [app] : roots).map { ($0, nil, 0) }
+        let deadline = Date().addingTimeInterval(seconds)
+        var next = 0
+        while next < pending.count && next < maxVisited && found.count < maxVisited && Date() < deadline {
+            let (current, parent, depth) = pending[next]
+            next += 1
+            var entry = node(current, id: "", parent: parent, depth: depth)
+            var nearest = parent
+            let labeled = !entry.title.isEmpty || !(entry.value ?? "").isEmpty
+            if depth == 0 || entry.secure || interactiveRoles.contains(entry.role) || labeled {
+                let key = nodeKey(pid: pid, node: entry, identifier: text(current, "AXIdentifier") ?? "", depth: depth)
+                let count = (seen[key] ?? 0) + 1
+                seen[key] = count
+                entry.id = count == 1 ? key : "\(key)-\(count)"
+                nearest = entry.id
+                found.append(BridgeElement(element: current, node: entry))
+            }
+            if entry.secure { continue }
+            let children = (attribute(current, "AXChildren").1 as? [AXUIElement]) ?? []
+            let room = max(0, maxVisited - pending.count)
+            pending += children.filter { child in !roots.contains { CFEqual($0, child) } }
+                .prefix(room).map { ($0, nearest, depth + 1) }
+        }
+        found = trim(found, to: maxNodes)
+        snapshot.nodes = found.map(\.node)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        snapshot.content_hash = fnv1a((try? encoder.encode(snapshot.nodes)) ?? Data())
+        return (snapshot, found)
     }
 }

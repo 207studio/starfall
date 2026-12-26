@@ -26,6 +26,21 @@ struct AudioCaps: Encodable {
     var note: String
 }
 
+struct CursorPoint: Encodable {
+    var x: Int32
+    var y: Int32
+}
+
+struct ElementInfo: Encodable {
+    var app_name: String
+    var window_title: String
+    var role: String
+    var title: String
+    var value: String
+    var bounds: WireRect
+    var secure: Bool
+}
+
 struct BridgeRequest {
     var op: String
     var args: [String: Any]
@@ -250,6 +265,8 @@ enum BridgeOps {
         case "permissions": return respond(OsBridge.permissions())
         case "audio_caps": return respond(audioCaps())
         case "observe": return observe()
+        case "cursor_pos": return cursorPosition()
+        case "element_at": return elementAt(request)
         case "capture": return capture()
         case "click": return click(request)
         case "move_cursor":
@@ -279,6 +296,49 @@ enum BridgeOps {
         case "ax_action", "ax_set_value": return accessibility(request)
         default: return failure("unknown_op", "unknown op: \(request.op)")
         }
+    }
+
+    static func cursorPoint() -> CGPoint? {
+        CGEvent(source: nil)?.location
+    }
+
+    static func cursorPosition() -> BridgeResponse {
+        guard let at = cursorPoint() else { return failure("failed", "cursor position unavailable") }
+        return respond(CursorPoint(x: Int32(at.x.rounded(.down)), y: Int32(at.y.rounded(.down))))
+    }
+
+    static func elementAt(_ request: BridgeRequest) -> BridgeResponse {
+        let omitted = request.args["x"] == nil && request.args["y"] == nil
+        guard let at = omitted ? cursorPoint() : request.point("x", "y") else {
+            return failure("invalid_request", "x and y must both be numbers, or both omitted")
+        }
+        guard AXIsProcessTrusted() else { return failure("permission_denied", "accessibility permission required") }
+        guard let info = inspect(at) else { return failure("target_not_found", "no accessible element at point") }
+        return respond(info)
+    }
+
+    static func inspect(_ at: CGPoint) -> ElementInfo? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.5)
+        func hit() -> AXUIElement? {
+            var found: AXUIElement?
+            let error = AXUIElementCopyElementAtPosition(system, Float(at.x), Float(at.y), &found)
+            return error == .success ? found : nil
+        }
+        guard var target = hit() else { return nil }
+        var pid: pid_t = 0
+        AXUIElementGetPid(target, &pid)
+        let running = NSRunningApplication(processIdentifier: pid)
+        if let running, OsBridge.enhanceChromium(running) { target = hit() ?? target }
+        let node = OsBridge.node(target, id: "", parent: nil, depth: 0)
+        let shielded = OsBridge.insideSecureField(target)
+        let secure = node.secure || shielded
+        let window = OsBridge.element(target, "AXWindow") ?? (node.role == "window" ? target : nil)
+        return ElementInfo(
+            app_name: running?.localizedName ?? "",
+            window_title: window.flatMap { OsBridge.text($0, "AXTitle") } ?? "",
+            role: node.role, title: shielded ? "" : node.title,
+            value: secure ? "" : (node.value ?? ""), bounds: node.bounds, secure: secure)
     }
 
     static func invalid(_ detail: String, rung: String = "hid_coordinate") -> BridgeResponse {
@@ -440,7 +500,65 @@ enum BridgeOps {
     }
 }
 
+enum Daemon {
+    static func reply(to line: String) -> (response: BridgeResponse, quit: Bool) {
+        guard let request = BridgeRequest.parse(Data(line.utf8)) else {
+            return (BridgeOps.failure("invalid_request", #"expected {"op":"...","args":{...}}"#), false)
+        }
+        if request.op == "quit" { return (BridgeResponse(json: #"{"ok":true}"#, ok: true), true) }
+        return (BridgeOps.handle(request), false)
+    }
+
+    static func run() -> Never {
+        let loop = CFRunLoopGetMain()
+        Thread.detachNewThread {
+            let done = DispatchSemaphore(value: 0)
+            while let line = readLine() {
+                if line.allSatisfy(\.isWhitespace) { continue }
+                CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) {
+                    autoreleasepool {
+                        let (response, quit) = reply(to: line)
+                        print(response.json)
+                        fflush(stdout)
+                        if quit { exit(0) }
+                    }
+                    done.signal()
+                }
+                CFRunLoopWakeUp(loop)
+                done.wait()
+            }
+            exit(0)
+        }
+        RunLoop.main.add(Port(), forMode: .default)
+        while true { RunLoop.main.run(mode: .default, before: .distantFuture) }
+    }
+}
+
 enum SelfTest {
+    static func daemon(_ input: String) -> (status: Int32, lines: [[String: Any]])? {
+        guard let executable = Bundle.main.executableURL else { return nil }
+        let process = Process()
+        let stdin = Pipe()
+        let stdout = Pipe()
+        process.executableURL = executable
+        process.arguments = ["--daemon"]
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        guard (try? process.run()) != nil else { return nil }
+        let watchdog = DispatchWorkItem { process.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: watchdog)
+        stdin.fileHandleForWriting.write(Data(input.utf8))
+        try? stdin.fileHandleForWriting.close()
+        let output = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        watchdog.cancel()
+        let lines = String(decoding: output, as: UTF8.self).split(separator: "\n").map {
+            ((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]) ?? [:]
+        }
+        return (process.terminationStatus, lines)
+    }
+
+
     static func run() -> Int32 {
         var failures: [String] = []
         func check(_ passed: Bool, _ name: String) {
@@ -490,6 +608,23 @@ enum SelfTest {
         let trimmed = OsBridge.trim(entries, to: 2)
         check(trimmed.map(\.node.id) == ["n0", "n3"] && trimmed.last?.node.parent_id == "n0", "interactive nodes survive the cap")
         check(OsBridge.fnv1a(Data("a".utf8)) == "af63dc4c8601ec8c", "fnv1a")
+        let cursor = send(#"{"op":"cursor_pos"}"#)
+        check(cursor?.ok == true && cursor.map { Set(object($0).keys) } == ["x", "y"], "cursor_pos keys")
+        for invalid in [#"{"op":"element_at","args":{"x":1}}"#, #"{"op":"element_at","args":{"x":"1","y":1}}"#] {
+            check(send(invalid).map { object($0)["error"] as? String } == "invalid_request", "rejects \(invalid)")
+        }
+        let session = daemon(
+            #"{"op":"permissions","args":{}}"# + "\n\nnot json\n" + #"{"op":"cursor_pos"}"# + "\n"
+                + #"{"op":"quit"}"# + "\n" + #"{"op":"permissions"}"# + "\n")
+        check(session?.status == 0 && session?.lines.count == 4, "daemon replies once per request and stops at quit")
+        if let lines = session?.lines, lines.count == 4 {
+            check(lines[0]["accessibility"] is Bool, "daemon permissions")
+            check(lines[1]["error"] as? String == "invalid_request", "daemon survives bad input")
+            check(lines[2]["x"] is NSNumber && lines[2]["y"] is NSNumber, "daemon cursor_pos")
+            check(lines[3]["ok"] as? Bool == true, "daemon quit ack")
+        }
+        let ended = daemon(#"{"op":"permissions"}"#)
+        check(ended?.status == 0 && ended?.lines.count == 1, "daemon exits cleanly on EOF")
         if failures.isEmpty {
             print("os bridge self-test: ok")
             return 0
@@ -504,6 +639,7 @@ enum OsBridgeMain {
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments == ["--self-test"] { exit(SelfTest.run()) }
+        if arguments == ["--daemon"] { Daemon.run() }
         let request: BridgeRequest?
         if arguments == ["--rpc"] {
             request = BridgeRequest.parse(FileHandle.standardInput.readDataToEndOfFile())
@@ -515,7 +651,7 @@ enum OsBridgeMain {
             request = nil
         }
         let response = request.map(BridgeOps.handle)
-            ?? BridgeOps.failure("invalid_request", "usage: starfall-os-macos --rpc | --self-test | <op> [json-args]")
+            ?? BridgeOps.failure("invalid_request", "usage: starfall-os-macos --rpc | --daemon | --self-test | <op> [json-args]")
         print(response.json)
         exit(response.ok ? 0 : 1)
     }

@@ -318,6 +318,27 @@ extension OsBridge {
         }
     }
 
+    static func enhanceChromium(_ running: NSRunningApplication) -> Bool {
+        let app = AXUIElementCreateApplication(running.processIdentifier)
+        guard isChromium(running), (attribute(app, "AXEnhancedUserInterface").1 as? Bool) != true else { return false }
+        AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        usleep(300_000)
+        return true
+    }
+
+    static func insideSecureField(_ target: AXUIElement) -> Bool {
+        var current = target
+        for _ in 0..<8 {
+            guard let parent = element(current, "AXParent") else { return false }
+            if isSecure(role: text(parent, "AXRole") ?? "-", subrole: text(parent, "AXSubrole"), subroleUnknown: false) {
+                return true
+            }
+            current = parent
+        }
+        return false
+    }
+
     static func trim(_ entries: [BridgeElement], to limit: Int) -> [BridgeElement] {
         guard entries.count > limit else { return entries }
         func primary(_ node: UiNode) -> Bool {
@@ -342,11 +363,7 @@ extension OsBridge {
         guard let running = NSWorkspace.shared.frontmostApplication, running.processIdentifier > 0 else { return nil }
         let pid = running.processIdentifier
         let app = AXUIElementCreateApplication(pid)
-        if isChromium(running), (attribute(app, "AXEnhancedUserInterface").1 as? Bool) != true {
-            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            usleep(300_000)
-        }
+        _ = enhanceChromium(running)
         var roots: [AXUIElement] = []
         let listed = (attribute(app, "AXWindows").1 as? [AXUIElement]) ?? []
         for window in [element(app, "AXFocusedWindow"), element(app, "AXMainWindow")].compactMap({ $0 }) + listed

@@ -16,4 +16,5 @@ if ((stale)); then
 fi
 "$out/protocol-tests"
 bash "$here/Tests/BridgeChecks.sh" "$out/starfall-hud"
+"$out/starfall-hud" --self-test
 "$out/starfall-os-macos" --self-test

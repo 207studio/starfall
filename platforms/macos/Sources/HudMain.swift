@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import WebKit
 
 final class HudPanel: NSPanel {
@@ -6,11 +7,27 @@ final class HudPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate {
+struct ShiftChord {
+    static let keys: Set<Int> = [kVK_Shift, kVK_RightShift]
+    static let leftMask: UInt = 0x2
+    static let rightMask: UInt = 0x4
+    private var held = false
+
+    mutating func update(keyCode: Int, flags: UInt) -> Bool {
+        let both = flags & Self.leftMask != 0 && flags & Self.rightMask != 0
+        let fired = both && !held && Self.keys.contains(keyCode)
+        held = both
+        return fired
+    }
+}
+
+final class HudController: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     private let url: URL
     private var panel: HudPanel!
     private var web: WKWebView!
     private var retry: Timer?
+    private var chord = ShiftChord()
+    private var monitors: [Any] = []
 
     init(url: URL) {
         self.url = url
@@ -18,41 +35,71 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installEditMenu()
-        let size = NSSize(width: 420, height: 560)
-        panel = HudPanel(
-            contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.nonactivatingPanel, .titled, .closable, .resizable, .fullSizeContentView],
+        panel = Self.makePanel()
+        web = WKWebView(frame: NSRect(origin: .zero, size: panel.frame.size))
+        web.autoresizingMask = [.width, .height]
+        web.navigationDelegate = self
+        web.setValue(false, forKey: "drawsBackground")
+        panel.contentView = web
+        load()
+        show()
+        installHotkey()
+    }
+
+    static func makePanel() -> HudPanel {
+        let panel = HudPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 220),
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false)
         panel.title = "Starfall"
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.level = .floating
+        panel.hasShadow = false
         panel.isFloatingPanel = true
+        panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.animationBehavior = .none
         panel.isReleasedWhenClosed = false
-        panel.delegate = self
+        return panel
+    }
 
-        let glass = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        glass.material = .hudWindow
-        glass.blendingMode = .behindWindow
-        glass.state = .active
-        web = WKWebView(frame: NSRect(x: 0, y: 0, width: size.width, height: size.height - 28))
-        web.autoresizingMask = [.width, .height]
-        web.navigationDelegate = self
-        web.setValue(false, forKey: "drawsBackground")
-        glass.addSubview(web)
-        panel.contentView = glass
+    static func origin(for size: NSSize, in area: NSRect) -> NSPoint {
+        NSPoint(x: (area.midX - size.width / 2).rounded(), y: area.minY + 24)
+    }
 
-        if let area = NSScreen.main?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x: area.maxX - panel.frame.width - 24, y: area.maxY - panel.frame.height - 24))
+    private func show() {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        if let area = screen?.visibleFrame {
+            panel.setFrameOrigin(Self.origin(for: panel.frame.size, in: area))
         }
         panel.orderFrontRegardless()
-        load()
+    }
+
+    private func installHotkey() {
+        if !AXIsProcessTrusted() {
+            FileHandle.standardError.write(Data("starfall-hud: grant Accessibility and relaunch to use Shift+Shift from other apps\n".utf8))
+        }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.flagsChanged(event)
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.flagsChanged(event)
+            return event
+        }
+        monitors = [global, local].compactMap { $0 }
+    }
+
+    private func flagsChanged(_ event: NSEvent) {
+        guard chord.update(keyCode: Int(event.keyCode), flags: event.modifierFlags.rawValue) else { return }
+        if panel.isVisible {
+            panel.orderOut(nil)
+        } else {
+            show()
+        }
     }
 
     private func installEditMenu() {
@@ -93,9 +140,38 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         retry?.invalidate()
         retry = Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in self?.load() }
     }
+}
 
-    func windowWillClose(_ notification: Notification) {
-        NSApp.terminate(nil)
+enum HudSelfTest {
+    static func run() -> Int32 {
+        var failures: [String] = []
+        func check(_ passed: Bool, _ name: String) {
+            if !passed { failures.append(name) }
+        }
+        let left = ShiftChord.leftMask
+        let both = left | ShiftChord.rightMask
+        var chord = ShiftChord()
+        check(!chord.update(keyCode: kVK_Shift, flags: left), "left shift alone")
+        check(chord.update(keyCode: kVK_RightShift, flags: both), "left then right fires")
+        check(!chord.update(keyCode: kVK_Command, flags: both), "held chord fires once")
+        check(!chord.update(keyCode: kVK_RightShift, flags: left), "release")
+        check(chord.update(keyCode: kVK_RightShift, flags: both), "re-press fires again")
+        _ = chord.update(keyCode: kVK_Shift, flags: 0)
+        check(!chord.update(keyCode: kVK_RightShift, flags: ShiftChord.rightMask), "right shift alone")
+        check(chord.update(keyCode: kVK_Shift, flags: both), "right then left fires")
+        _ = NSApplication.shared
+        let panel = HudController.makePanel()
+        check(panel.frame.size == NSSize(width: 560, height: 220) && !panel.styleMask.contains(.titled), "frameless pill size")
+        check(!panel.isOpaque && panel.backgroundColor == .clear && !panel.hasShadow && panel.level == .floating, "transparent floating")
+        check(panel.collectionBehavior == [.canJoinAllSpaces, .fullScreenAuxiliary] && panel.canBecomeKey, "spaces and typing")
+        let origin = HudController.origin(for: panel.frame.size, in: NSRect(x: -1000, y: 50, width: 1000, height: 800))
+        check(origin == NSPoint(x: -780, y: 74), "bottom center")
+        if failures.isEmpty {
+            print("hud self-test: ok")
+            return 0
+        }
+        for name in failures { FileHandle.standardError.write(Data("FAIL \(name)\n".utf8)) }
+        return 1
     }
 }
 
@@ -106,6 +182,7 @@ enum HudMain {
         if let first = arguments.first, OsBridge.commands.contains(first) {
             exit(OsBridge.run(arguments))
         }
+        if arguments == ["--self-test"] { exit(HudSelfTest.run()) }
         var address = "http://127.0.0.1:4317/"
         if arguments.count == 2 && arguments[0] == "--url" {
             address = arguments[1]

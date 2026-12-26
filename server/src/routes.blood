@@ -1,0 +1,244 @@
+namespace server
+
+priv const EVENTS_KEPT: u64 = 500
+priv const EVENTS_RECENT: u64 = 200
+
+priv const VERSIONED: u32 = 100
+
+priv const HEALTH_ROUTE: u32 = 1
+priv const DOCTOR_ROUTE: u32 = 2
+priv const OBSERVE_ROUTE: u32 = 3
+priv const RUN_ROUTE: u32 = 4
+priv const STOP_ROUTE: u32 = 5
+priv const MODE_ROUTE: u32 = 6
+priv const EVENTS_ROUTE: u32 = 7
+priv const PEERS_ROUTE: u32 = 8
+priv const PEER_SEND_ROUTE: u32 = 9
+priv const AUDIO_ROUTE: u32 = 10
+priv const INDEX_ROUTE: u32 = 11
+priv const CSS_ROUTE: u32 = 12
+priv const JS_ROUTE: u32 = 13
+
+@derive(std.Json)
+struct ModeBody {
+    mode: Option<protocol.InputMode> = Option.None,
+}
+
+struct RouteState {
+    cache: runtime.SkillCache,
+    mode: protocol.InputMode,
+    runs: u64,
+}
+
+priv fn load_cache(path: str) -> runtime.SkillCache needs { std.sys.Fs } {
+    if path.is_empty() { return runtime.SkillCache.new(SKILL_CACHE_ENTRIES) }
+    runtime.SkillCache.load(path, SKILL_CACHE_ENTRIES)
+}
+
+priv fn save_cache(cache: runtime.SkillCache, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    try {
+        cache.save_atomic(path)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+priv fn overlay_ready(bin: str) -> bool needs { std.sys.Fs } {
+    if bin.is_empty() { return false }
+    try {
+        std.sys.Fs.exists(bin)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn reply_json(out: Answer) -> http.Response {
+    http.Response.text(out.status, out.body.clone())
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn request_allowed(req: http.Request, config: ServerConfig) -> bool {
+    if !is_loopback_host(config.host) { return false }
+    let authority = req.header("host") ?? ""
+    if authority_host(authority).is_empty() { return false }
+    if req.header("origin") is .Some(origin) {
+        if origin != "http://${authority}" { return false }
+    }
+    true
+}
+
+priv fn static_answer(config: ServerConfig, name: str, content_type: str) -> http.Response needs { std.sys.Fs } {
+    let .Some(path) = safe_web_path(config.web_dir, name) else { return reply_json(refusal(404, "not found")) }
+    try {
+        http.Response.text(200, std.sys.Fs.read_text(path)?)
+            .with_content_type(content_type)
+            .with_header("X-Content-Type-Options", "nosniff")
+    } catch {
+        std.sys.IoError { .. } => reply_json(refusal(404, "not found")),
+        std.Malformed { .. } => reply_json(refusal(404, "not found")),
+    }
+}
+
+priv fn mode_of(req: http.Request) -> Option<ModeBody> {
+    try {
+        .Some(std.json.decode_bytes<ModeBody>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn run_request(req: http.Request, fallback: protocol.InputMode) -> Option<protocol.TaskRunRequest> {
+    let .Some(probe) = mode_of(req) else { return .None }
+    try {
+        let request = std.json.decode_bytes<protocol.TaskRunRequest>(req.body_bytes())?
+        if probe.mode.is_none() { request.mode = fallback }
+        .Some(request)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn peer_request(req: http.Request) -> Option<PeerSendRequest> {
+    try {
+        .Some(std.json.decode_bytes<PeerSendRequest>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn trim_events(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>) {
+    events.with_mutex { mut g =>
+        let count = g.len()
+        if count > EVENTS_KEPT {
+            g = g.slice(count - EVENTS_KEPT, count)
+        }
+    }
+}
+
+priv fn recent_events(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>) -> str {
+    let recent = events.with_mutex { mut g =>
+        let count = g.len()
+        let from: u64 = if count > EVENTS_RECENT { count - EVENTS_RECENT } else { 0 }
+        g.slice(from, count)
+    }
+    std.json.encode(recent)
+}
+
+pub layer StarfallRoutes(
+    config: ServerConfig,
+    move locks: execution.DisplayLockTable,
+    move kill_switch: safety.KillSwitch,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+): http.Exchange needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    let state: std.sync.Mutex<RouteState> = std.sync.Mutex.new(RouteState {
+        cache: runtime.SkillCache.new(SKILL_CACHE_ENTRIES),
+        mode: protocol.InputMode.Drive,
+        runs: 0,
+    })
+    let loaded: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    defer { execution.DisplayLockTable.close(move locks) }
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for base in [0u32, VERSIONED] {
+            let prefix = if base == 0 { "" } else { "/v1/starfall" }
+            b.add(.Get, "${prefix}/health", base + HEALTH_ROUTE)?
+            b.add(.Get, "${prefix}/doctor", base + DOCTOR_ROUTE)?
+            b.add(.Get, "${prefix}/observe", base + OBSERVE_ROUTE)?
+            b.add(.Post, "${prefix}/run", base + RUN_ROUTE)?
+            b.add(.Post, "${prefix}/stop", base + STOP_ROUTE)?
+            b.add(.Post, "${prefix}/mode", base + MODE_ROUTE)?
+            b.add(.Get, "${prefix}/events", base + EVENTS_ROUTE)?
+        }
+        b.add(.Get, "/v1/starfall/peers", PEERS_ROUTE)?
+        b.add(.Post, "/v1/starfall/peers/send", PEER_SEND_ROUTE)?
+        b.add(.Get, "/v1/starfall/audio", AUDIO_ROUTE)?
+        b.add(.Get, "/", INDEX_ROUTE)?
+        b.add(.Get, "/hud.css", CSS_ROUTE)?
+        b.add(.Get, "/hud.js", JS_ROUTE)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !request_allowed(req, config) {
+            return http.Outcome.Reply(reply_json(refusal(403, "loopback requests only")))
+        }
+        if http.unmatched_response(req) is .Some(response) {
+            return http.Outcome.Reply(response)
+        }
+        let response = match req.route_id() % VERSIONED {
+            HEALTH_ROUTE => {
+                let release = std.json.encode(VERSION.clone())
+                reply_json(answer("{\"ok\":true,\"version\":${release}}"))
+            },
+            DOCTOR_ROUTE => reply_json(doctor_answer(overlay_ready(config.overlay_bin))),
+            OBSERVE_ROUTE => reply_json(observe_answer()),
+            RUN_ROUTE => {
+                let fallback = state.with { mut g => g.mode }
+                if run_request(req, fallback) is .Some(request) {
+                    let first = loaded.with { mut g =>
+                        let was: bool = g
+                        g = true
+                        !was
+                    }
+                    if first {
+                        let stored = load_cache(config.skill_cache_path)
+                        state.with { mut g => g.cache = stored }
+                    }
+                    let cache = state.with { mut g => std.mem.replace(mut g.cache, runtime.SkillCache.new(SKILL_CACHE_ENTRIES)) }
+                    let number = state.with { mut g =>
+                        g.runs = g.runs + 1
+                        g.runs
+                    }
+                    let stamp = std.sys.Clock.now()
+                    let status = run_status(request, "run-${stamp}-${number}", locks, kill_switch, mut cache)
+                    save_cache(cache, config.skill_cache_path)
+                    state.with { mut g => g.cache = cache }
+                    trim_events(events)
+                    reply_json(answer(std.json.encode(status)))
+                } else {
+                    reply_json(refusal(400, "invalid run request"))
+                }
+            },
+            STOP_ROUTE => {
+                kill_switch.trip()
+                reply_json(answer(r#"{"ok":true,"stopped":true}"#))
+            },
+            MODE_ROUTE => {
+                let chosen: Option<protocol.InputMode> = if mode_of(req) is .Some(body) { body.mode } else { Option.None }
+                if chosen is .Some(mode) {
+                    state.with { mut g => g.mode = mode }
+                    let wire = std.json.encode(mode)
+                    reply_json(answer("{\"ok\":true,\"mode\":${wire}}"))
+                } else {
+                    reply_json(refusal(400, "mode is required"))
+                }
+            },
+            EVENTS_ROUTE => reply_json(answer(recent_events(events))),
+            PEERS_ROUTE => reply_json(peers_answer(Option.None)),
+            PEER_SEND_ROUTE => {
+                if peer_request(req) is .Some(request) {
+                    reply_json(peer_send_answer(request))
+                } else {
+                    reply_json(refusal(400, "invalid peer message"))
+                }
+            },
+            AUDIO_ROUTE => reply_json(answer(std.json.encode(execution.AudioBridge.capabilities()))),
+            INDEX_ROUTE => static_answer(config, "index.html", "text/html; charset=utf-8"),
+            CSS_ROUTE => static_answer(config, "hud.css", "text/css; charset=utf-8"),
+            JS_ROUTE => static_answer(config, "hud.js", "text/javascript; charset=utf-8"),
+            _ => reply_json(refusal(404, "not found")),
+        }
+        http.Outcome.Reply(response)
+    }
+}
+
+pub fn serve_http(config: ServerConfig) needs { http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ServeError, std.sys.IoError, http.RouteConflict } {
+    if !is_loopback_host(config.host) {
+        fail ServeError.NotLoopback { host: config.host.clone() }
+    }
+    provide { http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        http.serve_exchange(config.port, http.ServeOptions { addr: http.LOOPBACK })?
+    }
+}

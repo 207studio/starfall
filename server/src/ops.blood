@@ -1,0 +1,84 @@
+namespace server
+
+@derive(std.Json)
+struct ErrorBody {
+    error: str,
+}
+
+@derive(std.Json)
+struct PeerSendRequest {
+    app: str,
+    @std.Json(omit_empty: true) session_id: Option<str> = Option.None,
+    text: str,
+    wait_reply: bool = false,
+}
+
+struct Answer {
+    status: u16,
+    body: str,
+}
+
+priv fn answer(body: str) -> Answer {
+    Answer { status: 200, body: body.clone() }
+}
+
+priv fn refusal(status: u16, message: str) -> Answer {
+    Answer { status: status, body: std.json.encode(ErrorBody { error: message.clone() }) }
+}
+
+priv fn observe_answer() -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+    try {
+        let tree = execution.OsBackend.observe_tree()?
+        if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+            refusal(403, "surface denied by policy")
+        } else {
+            let redacted = safety.redact_snapshot(tree)
+            answer(std.json.encode(redacted.0))
+        }
+    } catch {
+        e => refusal(500, "observe failed: $e"),
+    }
+}
+
+priv fn doctor_answer(overlay_ready: bool) -> Answer needs { execution.OsBackend, execution.AudioBridge, engine.Planner } {
+    answer(std.json.encode(runtime.run_doctor(engine.Planner.status(), overlay_ready)))
+}
+
+priv fn run_status(
+    req: protocol.TaskRunRequest,
+    run_id: str,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    mut cache: runtime.SkillCache,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
+    kill_switch.reset()
+    runtime.run_task(req, run_id, locks, kill_switch, runtime.DispatchShield.new(), mut cache)
+}
+
+priv fn peers_answer(app: Option<str>) -> Answer needs { execution.PeerAgentBus } {
+    try {
+        answer(std.json.encode(execution.PeerAgentBus.list(app)?))
+    } catch {
+        e => refusal(502, "peer list failed: $e"),
+    }
+}
+
+priv fn peer_read_answer(app: str, session_id: str, limit: u64) -> Answer needs { execution.PeerAgentBus } {
+    try {
+        answer(std.json.encode(execution.PeerAgentBus.read(app, session_id, limit)?))
+    } catch {
+        e => refusal(502, "peer read failed: $e"),
+    }
+}
+
+priv fn peer_send_answer(request: PeerSendRequest) -> Answer needs { execution.PeerAgentBus } {
+    if request.app.trim().is_empty() || request.text.trim().is_empty() {
+        return refusal(400, "app and text are required")
+    }
+    try {
+        let framed = execution.frame_peer_message(request.text)
+        answer(std.json.encode(execution.PeerAgentBus.send(request.app, request.session_id, framed, request.wait_reply)?))
+    } catch {
+        e => refusal(502, "peer send failed: $e"),
+    }
+}

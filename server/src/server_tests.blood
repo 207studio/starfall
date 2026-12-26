@@ -1,0 +1,459 @@
+namespace server
+
+priv layer DenySurfaces(): execution.SurfacePolicy {
+    fn check_surface(_app_name: str, _window_title: str) -> execution.SurfaceVerdict {
+        .Deny
+    }
+}
+
+priv layer EchoPeerBus(): execution.PeerAgentBus {
+    fn list(_app: Option<str>) -> Vec<protocol.PeerSessionSummary> fails { execution.OsError } {
+        [protocol.PeerSessionSummary { app: "codex", session_id: "s1", title: "Build", state: .Idle }]
+    }
+
+    fn read(_app: str, _session_id: str, _limit: u64) -> Vec<protocol.PeerMessage> fails { execution.OsError } {
+        [protocol.PeerMessage { role: "peer", text: "hello from peer" }]
+    }
+
+    fn send(_app: str, _session_id: Option<str>, text: str, _wait_reply: bool) -> protocol.PeerMessage fails { execution.OsError } {
+        protocol.PeerMessage { role: "owner", text: text.clone() }
+    }
+}
+
+priv layer FeedStdio(
+    input: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    output: std.sync.Shared<std.sync.Mutex<str>>,
+): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let chunk = input.with_mutex { mut g =>
+            if g.is_empty() { "" } else {
+                let first = g[0].clone()
+                g = g.slice(1, g.len())
+                first
+            }
+        }
+        into.push_str(chunk)
+        chunk.len()
+    }
+
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let text = try {
+            std.text.from_utf8_slice(bytes)?
+        } catch {
+            std.Malformed { .. } => "",
+        }
+        output.with_mutex { mut g => g = "${g}${text}" }
+    }
+
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {
+        ()
+    }
+
+    fn eprintln(_s: str) {
+        ()
+    }
+
+    fn is_tty(_fd: i32) -> bool {
+        false
+    }
+}
+
+priv fn body_of(response: http.TestRes) -> str {
+    try {
+        response.body_text()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn fetched(request: http.TestReq) -> str needs { http.Exchange } {
+    body_of(http.call_exchange(request))
+}
+
+priv fn mock_state() -> std.sync.Shared<std.sync.Mutex<execution.MockOsState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+}
+
+priv fn clicks(state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>) -> Vec<str> {
+    state.with_mutex { mut g => g.log.clone() }
+}
+
+priv fn rpc(id: u32, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}"
+}
+
+priv fn call(id: u32, arguments: str) -> str {
+    rpc(id, "tools/call", "{\"name\":\"starfall\",\"arguments\":${arguments}}")
+}
+
+priv fn mcp(line: str, state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>, kill: safety.KillSwitch) -> Option<str> {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    defer { execution.DisplayLockTable.close(move locks) }
+    let cache = runtime.SkillCache.new(4)
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        EchoPeerBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+    } {
+        handle_mcp_line(line, locks, kill, mut cache)
+    }
+}
+
+priv fn answered(line: str) -> str {
+    let kill = safety.KillSwitch.new()
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    mcp(line, state, kill) ?? ""
+}
+
+test "only loopback hosts are accepted" {
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        assert is_loopback_host(host)
+    }
+    for host in ["0.0.0.0", "192.168.0.4", "::", "127.0.0.1.evil.test", "localhost.evil.test", ""] {
+        assert !is_loopback_host(host)
+    }
+    assert authority_host("127.0.0.1:4317") == "127.0.0.1"
+    assert authority_host("[::1]:4317") == "::1"
+    assert authority_host("localhost") == "localhost"
+    for authority in ["evil.test", "localhost.evil.test:80", "127.0.0.1:80@evil.test", "127.0.0.1.evil.test", "[::1].evil.test"] {
+        assert authority_host(authority).is_empty()
+    }
+}
+
+test "static paths cannot traverse" {
+    assert safe_web_path("web", "hud.js") == .Some("web/hud.js")
+    for name in ["../secret", "a/b", "..", "a\\b", ""] {
+        assert safe_web_path("web", name).is_none()
+    }
+}
+
+test "every overlay command encodes to one tagged ndjson line" {
+    let rect = protocol.Rect.new(0, 0, 100, 100)
+    let step = protocol.GuideStep { index: 0, total: 1, rect: rect, title: "Save\nnow", hint: "Press" }
+    let commands = [
+        protocol.OverlayCommand.Show { display: rect, label: "line one\nline two" },
+        protocol.OverlayCommand.Summon {},
+        protocol.OverlayCommand.Dismiss,
+        protocol.OverlayCommand.VoiceState { state: .Listening },
+        protocol.OverlayCommand.Guide { display: rect, step: step },
+        protocol.OverlayCommand.Hide,
+        protocol.OverlayCommand.Quit,
+    ]
+    let tags = ["show", "summon", "dismiss", "voice_state", "guide", "hide", "quit"]
+    for i in 0..commands.len() {
+        let line = encode_overlay_ndjson(commands[i])
+        assert line.ends_with("\n")
+        assert std.text.split(line, "\n").len() == 2
+        assert line.contains("\"type\":\"${tags[i]}\"")
+        assert std.json.decode<protocol.OverlayCommand>(line.trim())? == commands[i]
+    }
+}
+
+test "overlay driver buffers, spawns and honors the kill variable" {
+    let buffered = OverlayDriver.buffer()
+    let muted = OverlayDriver.buffer()
+    let spawned = OverlayDriver.from_bin("/bin/cat")
+    let missing = OverlayDriver.from_bin("/nonexistent/starfall-overlay")
+    let silent = OverlayDriver.noop()
+    let disabled = try {
+        std.sys.EnvMap.from([("STARFALL_NO_OVERLAY", "1")])?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty(),
+    }
+    provide { std.sys.Env.Empty, std.sys.SystemProcess } {
+        assert buffered.send_command(.Hide)
+        assert spawned.send_command(.Hide)
+        assert spawned.send_command(.Quit)
+        assert !missing.send_command(.Hide)
+        assert !silent.send_command(.Hide)
+    }
+    provide { std.sys.Env.Fixed(disabled), std.sys.SystemProcess } {
+        assert !muted.send_command(.Hide)
+    }
+    assert buffered.sent_lines().len() == 1
+    assert muted.sent_lines().is_empty()
+    provide { std.sys.SystemProcess } {
+        buffered.close()
+        muted.close()
+        spawned.close()
+        missing.close()
+        silent.close()
+    }
+}
+
+test "mcp initialize and tools list" {
+    let init = answered(rpc(1, "initialize", r#"{"protocolVersion":"2025-03-26"}"#))
+    assert init.contains(r#""id":1"#)
+    assert init.contains(r#""protocolVersion":"2025-03-26""#)
+    assert init.contains(r#""name":"starfall""#)
+    let tools = answered(rpc(2, "tools/list", "{}"))
+    for action in ["observe", "run", "guide", "doctor", "stop", "peers", "listen"] {
+        assert tools.contains("\"${action}\"")
+    }
+    let _ = std.json.Value.parse(tools)?
+}
+
+test "mcp rejects bad input and stays silent on notifications" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let kill = safety.KillSwitch.new()
+    assert mcp(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, state, kill).is_none()
+    assert mcp(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"starfall","arguments":{"action":"run","goal":"click Save"}}}"#, state, kill).is_none()
+    assert clicks(state).is_empty()
+    assert answered("not json").contains("-32700")
+    assert answered(r#"{"id":1,"method":"ping"}"#).contains("-32600")
+    assert answered(rpc(1, "nope", "{}")).contains("-32601")
+    assert answered(rpc(1, "tools/call", r#"{"name":"other"}"#)).contains("-32602")
+    assert answered(call(1, "{}")).contains("-32602")
+    assert answered(call(1, r#"{"action":"fly"}"#)).contains(r#""isError":true"#)
+}
+
+test "mcp observe, doctor, peers and listen" {
+    let observed = answered(call(3, r#"{"action":"observe"}"#))
+    assert observed.contains("Finder")
+    assert observed.contains(r#""isError":false"#)
+    assert answered(call(4, r#"{"action":"doctor"}"#)).contains("scripted")
+    assert answered(call(5, r#"{"action":"peers"}"#)).contains("codex")
+    assert answered(call(6, r#"{"action":"peers","app":"codex","session_id":"s1"}"#)).contains("hello from peer")
+    assert answered(call(7, r#"{"action":"listen"}"#)).contains("transcript")
+}
+
+test "mcp run takes the reflex path, stop trips and a new run resets" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let kill = safety.KillSwitch.new()
+    let first = mcp(call(1, r#"{"action":"run","goal":"click Save"}"#), state, kill) ?? ""
+    assert first.contains(r#""isError":false"#)
+    assert first.contains("completed")
+    assert clicks(state).len() == 1
+    assert clicks(state)[0] == "click:140,116:1"
+    assert (mcp(call(2, r#"{"action":"stop"}"#), state, kill) ?? "").contains("stopped")
+    assert kill.is_tripped()
+    let _ = mcp(call(3, r#"{"action":"run","goal":"click Save"}"#), state, kill)
+    assert !kill.is_tripped()
+    assert clicks(state).len() == 2
+}
+
+test "mcp guide requires steps and never clicks" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let kill = safety.KillSwitch.new()
+    assert (mcp(call(1, r#"{"action":"guide","goal":"save"}"#), state, kill) ?? "").contains("guide_steps")
+    let guided = mcp(call(2, r#"{"action":"guide","goal":"save","guide_steps":[{"index":0,"total":1,"rect":{"x":1,"y":2,"w":3,"h":4},"title":"Save","hint":"Press"}]}"#), state, kill) ?? ""
+    assert guided.contains("guide completed")
+    assert clicks(state).is_empty()
+}
+
+test "mcp stdio frames split lines and writes one reply per request" {
+    let request = rpc(9, "ping", "{}")
+    let cut = request.len() / 2
+    let input: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new(std.sync.Mutex.new([
+        request[0..cut].clone(),
+        "${request[cut..request.len()]}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":",
+        "\"2.0\",\"id\":10,\"method\":\"ping\"}\n",
+        rpc(11, "ping", "{}"),
+    ]))
+    defer { std.sync.Shared.release_mutex(move input) }
+    let output: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new(std.sync.Mutex.new(""))
+    defer { std.sync.Shared.release_mutex(move output) }
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    defer { execution.DisplayLockTable.close(move locks) }
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.Env.Empty,
+        FeedStdio(input, output),
+        std.sys.SystemProcess,
+        std.sys.SystemFs,
+    } {
+        run_mcp_stdio(ServerConfig {}, locks, kill, events)?
+    }
+    let written = output.with_mutex { mut g => g.clone() }
+    assert std.text.split(written.trim(), "\n").len() == 3
+    assert written.contains(r#""id":9"#)
+    assert written.contains(r#""id":10"#)
+    assert written.contains(r#""id":11"#)
+}
+
+test "http routes serve health, doctor, observe, run, events, mode and stop" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        EchoPeerBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        for prefix in ["", "/v1/starfall"] {
+            let health = http.call_exchange(http.TestReq.get("${prefix}/health"))
+            assert health.status == 200
+            assert body_of(health) == r#"{"ok":true,"version":"0.6.0"}"#
+            assert fetched(http.TestReq.get("${prefix}/doctor")).contains("scripted")
+            assert fetched(http.TestReq.get("${prefix}/observe")).contains("Finder")
+        }
+        let run = http.call_exchange(http.TestReq.post("/v1/starfall/run").body_json(r#"{"goal":"click Save"}"#))
+        assert run.status == 200
+        assert body_of(run).contains("completed")
+        assert clicks(state).len() == 1
+        let history = fetched(http.TestReq.get("/v1/starfall/events"))
+        assert history.contains("run_started")
+        assert history.contains("run_finished")
+
+        assert http.call_exchange(http.TestReq.post("/mode").body_json(r#"{"mode":"dry_run"}"#)).status == 200
+        assert fetched(http.TestReq.post("/run").body_json(r#"{"goal":"click Save"}"#)).contains("dry_run")
+        assert clicks(state).len() == 1
+
+        assert http.call_exchange(http.TestReq.post("/run").body_json("{")).status == 400
+        assert fetched(http.TestReq.post("/stop")) == r#"{"ok":true,"stopped":true}"#
+
+        assert fetched(http.TestReq.get("/v1/starfall/peers")).contains("codex")
+        let sent = http.call_exchange(http.TestReq.post("/v1/starfall/peers/send").body_json(r#"{"app":"codex","text":"status?"}"#))
+        assert body_of(sent).contains("[From Starfall, acting on owner's behalf]")
+        assert fetched(http.TestReq.get("/v1/starfall/audio")).contains("mic_available")
+        assert http.call_exchange(http.TestReq.get("/nope")).status == 404
+        assert http.call_exchange(http.TestReq.get("/run")).status == 405
+    }
+}
+
+test "http refuses foreign hosts, origins and non-loopback configs without acting" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        DenySurfaces(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        let body = r#"{"goal":"click Save"}"#
+        assert http.call_exchange(http.TestReq.post("/run").body_json(body).header("Origin", "https://evil.test")).status == 403
+        assert http.call_exchange(http.TestReq.post("/run").body_json(body).header("Origin", "null")).status == 403
+        assert http.call_exchange(http.TestReq.get("/health").host("evil.test")).status == 403
+        assert http.call_exchange(http.TestReq.get("/health").header("Origin", "http://localhost")).status == 200
+        assert http.call_exchange(http.TestReq.get("/observe")).status == 403
+        assert clicks(state).is_empty()
+    }
+    let other_events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move other_events) }
+    let other_locks = execution.DisplayLockTable.new()
+    let other_kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(other_events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        StarfallRoutes(ServerConfig { host: "0.0.0.0" }, move other_locks, move other_kill, other_events),
+    } {
+        assert http.call_exchange(http.TestReq.get("/health")).status == 403
+        let refused = try {
+            provide { std.sys.Net.Live, std.sys.Poll.Live } {
+                serve_http(ServerConfig { host: "0.0.0.0" })?
+            }
+            ""
+        } catch {
+            ServeError.NotLoopback { host } => host.clone(),
+            std.sys.IoError { .. } => "io",
+            _ => "route",
+        }
+        assert refused == "0.0.0.0"
+    }
+}
+
+test "static files come only from the web directory" {
+    let dir = "/tmp/starfall-server-static-test"
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("${dir}/hud.css", std.bytes.of_str("body{}"))?
+    }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        StarfallRoutes(ServerConfig { web_dir: dir }, move locks, move kill, events),
+    } {
+        let css = http.call_exchange(http.TestReq.get("/hud.css"))
+        assert css.status == 200
+        assert body_of(css) == "body{}"
+        assert http.call_exchange(http.TestReq.get("/hud.js")).status == 404
+        assert http.call_exchange(http.TestReq.get("/%2e%2e/etc/passwd")).status == 404
+    }
+}

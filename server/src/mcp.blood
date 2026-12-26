@@ -1,0 +1,299 @@
+namespace server
+
+priv const PROTOCOL_LATEST: str = "2025-06-18"
+priv const MCP_LINE_MAX: u64 = 4194304
+priv const ACTIONS: str = r#""observe","run","guide","doctor","stop","peers","listen""#
+
+@derive(std.Json)
+struct RpcReply {
+    jsonrpc: str = "2.0",
+    id: std.json.Value,
+    result: std.json.Value,
+}
+
+@derive(std.Json)
+struct RpcFault {
+    code: i32,
+    message: str,
+}
+
+@derive(std.Json)
+struct RpcFailure {
+    jsonrpc: str = "2.0",
+    id: std.json.Value,
+    error: RpcFault,
+}
+
+@derive(std.Json)
+struct ToolContent {
+    @std.Json(rename: "type") kind: str = "text",
+    text: str,
+}
+
+@derive(std.Json)
+struct ToolResult {
+    content: Vec<ToolContent>,
+    @std.Json(rename: "isError") is_error: bool,
+}
+
+@derive(std.Json)
+struct ListenArgs {
+    source: Option<protocol.AudioSourceKind> = Option.None,
+    window_sec: u32 = 60,
+}
+
+@derive(std.Json)
+struct ListenReport {
+    capabilities: protocol.AudioCapabilities,
+    transcript: Vec<protocol.AudioTranscriptSegment>,
+}
+
+@derive(std.Json)
+struct PeerQuery {
+    app: Option<str> = Option.None,
+    session_id: Option<str> = Option.None,
+    limit: u64 = 20,
+}
+
+priv fn null_value() -> std.json.Value {
+    parsed("null")
+}
+
+priv fn parsed(text: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.from_i64(0),
+    }
+}
+
+priv fn rpc_reply(id: std.json.Value, result: str) -> str {
+    std.json.encode(RpcReply { id: id.clone(), result: parsed(result) })
+}
+
+priv fn rpc_failure(id: std.json.Value, code: i32, message: str) -> str {
+    std.json.encode(RpcFailure { id: id.clone(), error: RpcFault { code: code, message: message.clone() } })
+}
+
+priv fn member(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if value.get_view(key) is .Some(found) { return .Some(found.to_owned()) }
+    .None
+}
+
+priv fn member_str(value: std.json.Value, key: str) -> Option<str> {
+    if member(value, key) is .Some(found) { return found.as_str() }
+    .None
+}
+
+priv fn initialize_result(params: std.json.Value) -> str {
+    let asked = member_str(params, "protocolVersion") ?? ""
+    let version = match asked {
+        "2024-11-05" | "2025-03-26" | "2025-06-18" => asked.clone(),
+        _ => PROTOCOL_LATEST.clone(),
+    }
+    let quoted = std.json.encode(version)
+    let release = std.json.encode(VERSION.clone())
+    "{\"protocolVersion\":${quoted},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"starfall\",\"version\":${release}}}"
+}
+
+priv fn tools_result() -> str {
+    let head = r#"{"tools":[{"name":"starfall","description":"Observe and drive the local desktop through Starfall.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["#
+    let tail = r#"]},"goal":{"type":"string"},"mode":{"type":"string","enum":["dry_run","background","drive","guide"]},"max_steps":{"type":"integer","minimum":1},"allow_reflex":{"type":"boolean"},"allow_skill_cache":{"type":"boolean"},"target_app":{"type":"string"},"engine_id":{"type":"string"},"guide_steps":{"type":"array","items":{"type":"object"}},"app":{"type":"string"},"session_id":{"type":"string"},"limit":{"type":"integer","minimum":1},"source":{"type":"string","enum":["mic","system_loopback"]},"window_sec":{"type":"integer","minimum":1}},"required":["action"]}}]}"#
+    "${head}${ACTIONS}${tail}"
+}
+
+priv fn task_answer(
+    arguments: std.json.Value,
+    guided: bool,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    mut cache: runtime.SkillCache,
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
+    let decoded: Option<protocol.TaskRunRequest> = try {
+        .Some(std.json.decode<protocol.TaskRunRequest>(arguments.encode())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(request) = decoded else { return (refusal(400, "invalid run arguments"), true) }
+    if guided {
+        request.mode = .Guide
+        if request.guide_steps.is_empty() { return (refusal(400, "guide needs guide_steps"), true) }
+    }
+    if request.goal.trim().is_empty() { return (refusal(400, "goal is required"), true) }
+    let stamp = std.sys.Clock.now()
+    let status = run_status(request, "mcp-${stamp}", locks, kill_switch, mut cache)
+    let failed = status.state == .Failed || status.state == .Cancelled
+    (answer(std.json.encode(status)), failed)
+}
+
+priv fn listen_answer(arguments: std.json.Value) -> Answer needs { execution.AudioBridge } {
+    try {
+        let args = std.json.decode<ListenArgs>(arguments.encode())?
+        answer(std.json.encode(ListenReport {
+            capabilities: execution.AudioBridge.capabilities(),
+            transcript: execution.AudioBridge.recent_transcript(args.source, args.window_sec),
+        }))
+    } catch {
+        std.json.Bad { .. } => refusal(400, "invalid listen arguments"),
+    }
+}
+
+priv fn peer_query_answer(arguments: std.json.Value) -> Answer needs { execution.PeerAgentBus } {
+    let decoded: Option<PeerQuery> = try {
+        .Some(std.json.decode<PeerQuery>(arguments.encode())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(query) = decoded else { return refusal(400, "invalid peers arguments") }
+    if query.session_id is .Some(session) {
+        let .Some(app) = query.app else { return refusal(400, "app is required with session_id") }
+        return peer_read_answer(app, session, query.limit)
+    }
+    peers_answer(query.app)
+}
+
+priv fn tool_answer(
+    action: str,
+    arguments: std.json.Value,
+    overlay_ready: bool,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    mut cache: runtime.SkillCache,
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
+    let plain = match action {
+        "observe" => observe_answer(),
+        "doctor" => doctor_answer(overlay_ready),
+        "stop" => {
+            kill_switch.trip()
+            answer(r#"{"ok":true,"stopped":true}"#)
+        },
+        "peers" => peer_query_answer(arguments),
+        "listen" => listen_answer(arguments),
+        "run" => return task_answer(arguments, false, locks, kill_switch, mut cache),
+        "guide" => return task_answer(arguments, true, locks, kill_switch, mut cache),
+        _ => refusal(400, "unknown action"),
+    }
+    let failed = plain.status != 200
+    (plain, failed)
+}
+
+priv fn mcp_reply(
+    line: str,
+    overlay_ready: bool,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    mut cache: runtime.SkillCache,
+) -> Option<str> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
+    let decoded: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(request) = decoded else { return .Some(rpc_failure(null_value(), -32700, "Parse error")) }
+    let method = member_str(request, "method") ?? ""
+    if !request.is_object() || member_str(request, "jsonrpc") != .Some("2.0") || method.is_empty() {
+        return .Some(rpc_failure(null_value(), -32600, "Invalid Request"))
+    }
+    let .Some(id) = member(request, "id") else { return .None }
+    if !(id.is_number() || id.is_str() || id.is_null()) {
+        return .Some(rpc_failure(null_value(), -32600, "Invalid Request"))
+    }
+    let params = member(request, "params") ?? parsed("{}")
+    let reply = match method {
+        "initialize" => rpc_reply(id, initialize_result(params)),
+        "ping" => rpc_reply(id, "{}"),
+        "tools/list" => rpc_reply(id, tools_result()),
+        "tools/call" => {
+            if member_str(params, "name") != .Some("starfall") {
+                return .Some(rpc_failure(id, -32602, "Unknown tool"))
+            }
+            let arguments = member(params, "arguments") ?? parsed("{}")
+            let .Some(action) = member_str(arguments, "action") else {
+                return .Some(rpc_failure(id, -32602, "Missing action"))
+            }
+            let outcome = tool_answer(action, arguments, overlay_ready, locks, kill_switch, mut cache)
+            let result = ToolResult { content: [ToolContent { text: outcome.0.body.clone() }], is_error: outcome.1 }
+            rpc_reply(id, std.json.encode(result))
+        },
+        _ => rpc_failure(id, -32601, "Method not found"),
+    }
+    .Some(reply)
+}
+
+pub fn handle_mcp_line(
+    line: str,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    mut cache: runtime.SkillCache,
+) -> Option<str> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
+    mcp_reply(line, false, locks, kill_switch, mut cache)
+}
+
+priv fn forward_overlay(driver: OverlayDriver, events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>) needs { std.sys.Env, std.sys.Process } {
+    let drained = events.with_mutex { mut g => std.mem.replace(mut g, []) }
+    for event in drained {
+        if event is .Overlay(command) {
+            let _ = driver.send_command(command)
+        }
+    }
+}
+
+priv fn line_text(bytes: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => "invalid utf-8",
+    }
+}
+
+priv fn write_line(reply: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let framed = "${reply}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(framed))?
+}
+
+pub fn run_mcp_stdio(
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let driver = OverlayDriver.from_bin(config.overlay_bin)
+    defer { driver.close() }
+    let cache = load_cache(config.skill_cache_path)
+    let ready = overlay_ready(config.overlay_bin)
+    let pending = std.bytes.Bytes.new()
+    let open = true
+    while open {
+        let count = std.sys.Stdio.read_in(mut pending)?
+        if count == 0 {
+            open = false
+            if pending.len() > 0 { pending.push_byte('\n') }
+        }
+        let start: u64 = 0
+        let scanning = true
+        while scanning {
+            let end = std.bytes.find_byte(pending.view_of(), start, pending.len(), 10u8)
+            if end >= pending.len() {
+                scanning = false
+            } else {
+                let line = line_text(pending.view_of()[start..end])
+                start = end + 1
+                if line.trim().is_empty() { continue }
+                if mcp_reply(line.trim(), ready, locks, kill_switch, mut cache) is .Some(reply) {
+                    write_line(reply)?
+                }
+                forward_overlay(driver, events)
+                save_cache(cache, config.skill_cache_path)
+            }
+        }
+        if start > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(pending.view_of()[start..pending.len()])
+            pending = rest
+        }
+        if pending.len() > MCP_LINE_MAX {
+            write_line(rpc_failure(null_value(), -32700, "Parse error"))?
+            pending = std.bytes.Bytes.new()
+        }
+    }
+}

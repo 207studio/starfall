@@ -1,0 +1,52 @@
+namespace server
+
+pub const VERSION: str = "0.6.0"
+
+pub struct ServerConfig {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 4317,
+    pub web_dir: str = "web",
+    pub skill_cache_path: str = "",
+    pub overlay_bin: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub enum ServeError {
+    NotLoopback { host: str },
+}
+
+pub const SKILL_CACHE_ENTRIES: u64 = 64
+
+pub fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+pub fn authority_host(authority: str) -> str {
+    if authority == "::1" { return "::1" }
+    if authority.starts_with("[::1]") {
+        let rest = authority[5..authority.len()]
+        return if rest.is_empty() || is_port_suffix(rest) { "::1" } else { "" }
+    }
+    for name in ["127.0.0.1", "localhost"] {
+        if authority == name { return name.clone() }
+        if authority.starts_with(name) && is_port_suffix(authority[name.len()..authority.len()]) {
+            return name.clone()
+        }
+    }
+    ""
+}
+
+priv fn is_port_suffix(rest: str) -> bool {
+    if rest.len() < 2 || rest.len() > 6 || !rest.starts_with(":") { return false }
+    let digits = rest[1..rest.len()].clone()
+    for digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+        digits = digits.replace(digit, "")
+    }
+    digits.is_empty()
+}
+
+pub fn safe_web_path(web_dir: str, name: str) -> Option<str> {
+    if web_dir.is_empty() || name.is_empty() { return .None }
+    if name.contains("..") || name.contains("/") || name.contains("\\") { return .None }
+    .Some("${web_dir}/${name}")
+}

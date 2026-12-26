@@ -1,0 +1,108 @@
+namespace server
+
+pub fn encode_overlay_ndjson(cmd: protocol.OverlayCommand) -> str {
+    let wire = std.json.encode(cmd)
+    "${wire}\n"
+}
+
+@derive(Copy, std.Eq)
+enum OverlaySink {
+    Noop,
+    Buffer,
+    Child,
+}
+
+pub struct OverlayDriver {
+    sink: OverlaySink,
+    bin: str,
+    lines: std.sync.Mutex<Vec<str>>,
+    child: std.sync.Mutex<Option<std.sys.IoChild>>,
+}
+
+priv fn driver_of(sink: OverlaySink, bin: str) -> OverlayDriver {
+    OverlayDriver {
+        sink: sink,
+        bin: bin.clone(),
+        lines: std.sync.Mutex.new([]),
+        child: std.sync.Mutex.new(Option.None),
+    }
+}
+
+pub fn OverlayDriver.noop() -> OverlayDriver {
+    driver_of(.Noop, "")
+}
+
+pub fn OverlayDriver.buffer() -> OverlayDriver {
+    driver_of(.Buffer, "")
+}
+
+pub fn OverlayDriver.from_bin(bin_path: str) -> OverlayDriver {
+    if bin_path.is_empty() { return OverlayDriver.noop() }
+    driver_of(.Child, bin_path)
+}
+
+pub fn OverlayDriver.sent_lines(driver: OverlayDriver) -> Vec<str> {
+    driver.lines.with { mut g => g.clone() }
+}
+
+priv fn overlay_disabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("STARFALL_NO_OVERLAY") == .Some("1")
+}
+
+priv fn spawn_overlay(bin: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = std.sys.Stream.Null
+    options.stderr = std.sys.Stream.Null
+    try {
+        .Some(std.sys.spawn_io(std.sys.command(bin), options)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn write_child(mut slot: Option<std.sys.IoChild>, bin: str, line: str) -> bool needs { std.sys.Process } {
+    let current = std.mem.replace(mut slot, Option.None)
+    let running = match move current {
+        .Some(child) => Option.Some(move child),
+        .None => spawn_overlay(bin),
+    }
+    let .Some(child) = move running else { return false }
+    let written = try {
+        child.write_all(std.bytes.of_str(line))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if written {
+        let vacated = std.mem.replace(mut slot, Option.Some(move child))
+        match move vacated {
+            .Some(stale) => stale.abort(),
+            .None => {},
+        }
+    } else {
+        child.abort()
+    }
+    written
+}
+
+pub fn OverlayDriver.send_command(driver: OverlayDriver, cmd: protocol.OverlayCommand) -> bool needs { std.sys.Env, std.sys.Process } {
+    if overlay_disabled() { return false }
+    let line = encode_overlay_ndjson(cmd)
+    match driver.sink {
+        .Noop => false,
+        .Buffer => {
+            driver.lines.with { mut g => g.push(line.clone()) }
+            true
+        },
+        .Child => driver.child.with { mut slot => write_child(mut slot, driver.bin, line) },
+    }
+}
+
+pub fn OverlayDriver.close(move driver: OverlayDriver) needs { std.sys.Process } {
+    let OverlayDriver { sink: _, bin: _, lines, child } = move driver
+    let _ = std.sync.Mutex.into_inner(move lines)
+    match std.sync.Mutex.into_inner(move child) {
+        .Some(running) => running.abort(),
+        .None => {},
+    }
+}

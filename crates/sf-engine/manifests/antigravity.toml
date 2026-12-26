@@ -1,7 +1,0 @@
-id = "antigravity"
-display_name = "Antigravity"
-binary = "agy"
-transport = "acp"
-args = ["acp"]
-priority = 80
-subscription_zero_token = true

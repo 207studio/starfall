@@ -1,8 +1,0 @@
-id = "opencode"
-display_name = "OpenCode"
-binary = "opencode"
-transport = "acp"
-args = ["acp"]
-priority = 75
-subscription_zero_token = true
-auth_hints = ["~/.config/opencode","~/.local/share/opencode"]

@@ -1,8 +1,0 @@
-id = "pi"
-display_name = "Pi"
-binary = "pi"
-transport = "json_rpc"
-args = ["--mode","rpc"]
-wire = "pi"
-priority = 60
-subscription_zero_token = true

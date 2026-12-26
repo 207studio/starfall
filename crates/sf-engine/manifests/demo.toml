@@ -1,6 +1,0 @@
-id = "demo"
-display_name = "Starfall Demo (Offline)"
-binary = "builtin-demo"
-transport = "builtin_demo"
-priority = 10
-subscription_zero_token = true

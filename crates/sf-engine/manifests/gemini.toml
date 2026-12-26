@@ -1,9 +1,0 @@
-id = "gemini"
-display_name = "Gemini CLI (Subscription)"
-binary = "gemini"
-transport = "acp"
-args = ["--acp"]
-priority = 85
-subscription_zero_token = true
-auth_hints = ["~/.gemini"]
-supports_image = true

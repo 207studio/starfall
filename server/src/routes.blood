@@ -11,6 +11,7 @@ priv const AUDIO_SET_ROUTE: u32 = 18
 priv const BOTFACE_ROUTE: u32 = 19
 priv const CURSOR_ROUTE: u32 = 20
 priv const ASK_ROUTE: u32 = 21
+priv const SUMMON_ROUTE: u32 = 22
 
 priv const VERSIONED: u32 = 100
 
@@ -38,6 +39,7 @@ struct RouteState {
     loaded: bool,
     mode: protocol.InputMode,
     runs: u64,
+    summon_seq: u64 = 0,
 }
 
 priv fn load_cache(path: str) -> runtime.SkillCache needs { std.sys.Fs } {
@@ -259,12 +261,17 @@ priv fn dispatch(
         },
         OVERLAY_ROUTE => {
             if overlay_command(req) is .Some(command) {
+                if command is .Summon { session.state.with { mut g => g.summon_seq += 1 } }
                 let out = overlay_answer(driver, command)
                 trim_events(events)
                 reply_json(out)
             } else {
                 reply_json(refusal(400, "invalid overlay command"))
             }
+        },
+        SUMMON_ROUTE => {
+            let seq = session.state.with { mut g => g.summon_seq }
+            reply_json(answer("{\"seq\":${seq}}"))
         },
         AUDIO_ROUTE => reply_json(audio_answer()),
         AUDIO_SET_ROUTE => {
@@ -333,6 +340,7 @@ priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/botface.js", BOTFACE_ROUTE)?
     b.add(.Get, "/v1/starfall/cursor-context", CURSOR_ROUTE)?
     b.add(.Post, "/v1/starfall/ask", ASK_ROUTE)?
+    b.add(.Get, "/v1/starfall/summon", SUMMON_ROUTE)?
 }
 
 pub layer StarfallRoutes(

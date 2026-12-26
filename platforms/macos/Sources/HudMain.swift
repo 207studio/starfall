@@ -312,6 +312,8 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     private var selection = SelectionStack()
     private var savedSelection: SelectionStack?
     private var hoverTimer: Timer?
+    private var summonTimer: Timer?
+    private var lastSummonSeq: UInt64 = 0
     private var bridgeTasks: [Int: URLSessionDataTask] = [:]
     private var retry: Timer?
     private var chord = ShiftChord()
@@ -333,6 +335,8 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         web.navigationDelegate = self
         web.setValue(false, forKey: "drawsBackground")
         panel.contentView = web
+        installSpaceObserver()
+        installSummonPoller()
         load()
         show()
         installHotkey()
@@ -597,6 +601,42 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             panel.setFrameOrigin(Self.origin(for: panel.frame.size, near: point, in: area))
         }
         panel.orderFrontRegardless()
+    }
+
+    private func installSpaceObserver() {
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            if self.savedSelection != nil {
+                self.finishPick(commit: false)
+            } else if self.panel.isVisible && !self.agentRunning {
+                self.clearOverlays()
+                self.panel.orderOut(nil)
+            }
+        }
+    }
+
+    private func installSummonPoller() {
+        guard let summonUrl = URL(string: "/v1/starfall/summon", relativeTo: url) else { return }
+        summonTimer?.invalidate()
+        summonTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            var req = URLRequest(url: summonUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+            req.httpMethod = "GET"
+            URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+                guard let self,
+                      let data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let seq = (obj["seq"] as? NSNumber)?.uint64Value,
+                      seq > self.lastSummonSeq else { return }
+                let first = self.lastSummonSeq == 0 && seq == 0
+                self.lastSummonSeq = seq
+                if first { return }
+                DispatchQueue.main.async {
+                    self.show()
+                    self.beginPick()
+                }
+            }.resume()
+        }
     }
 
     private func installHotkey() {

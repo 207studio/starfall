@@ -312,7 +312,7 @@ Reply pointer(const sfb::Request& r) {
         constexpr int steps = 16;
         for (int i = 1; ok && i <= steps; ++i) {
             Sleep(10);
-            const auto at = [i](std::int32_t a, std::int32_t b) {
+            const auto at = [i, steps](std::int32_t a, std::int32_t b) {
                 return static_cast<std::int32_t>(a + (static_cast<long long>(b) - a) * i / steps);
             };
             inputs = {move_input({at(r.from.x, r.to.x), at(r.from.y, r.to.y)})};

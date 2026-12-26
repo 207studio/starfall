@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ko">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,70 +7,40 @@
   <link rel="stylesheet" href="hud.css" />
 </head>
 <body>
-  <main class="hud-shell" id="hud-shell">
-    <header class="hud-bar">
-      <div class="star-mark" id="star-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="18" height="18">
-          <path d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" fill="currentColor" />
-        </svg>
+  <main class="composer-tray" id="composer-tray">
+    <section class="wf-banner" id="whisper" aria-live="polite">
+      <div class="wf-text" id="whisper-text"></div>
+      <div class="ask-actions" id="ask-actions" hidden>
+        <button class="btn-yes" id="confirm-yes" type="button">네, 진행할게요</button>
+        <button class="btn-no" id="confirm-no" type="button">아니요</button>
       </div>
-      <input
-        id="goal-input"
-        class="text-input"
-        type="text"
-        placeholder="Ask Starfall to act or guide..."
-        autocomplete="off"
-        spellcheck="false"
-      />
-      <select id="mode-select" class="mode-select" aria-label="Input mode">
-        <option value="drive">Drive</option>
-        <option value="background">Background</option>
-        <option value="guide">Guide</option>
-        <option value="dry_run">Dry Run</option>
-      </select>
-      <button id="run-btn" class="action-btn primary" type="button">Run</button>
-      <button id="stop-btn" class="action-btn danger hidden" type="button">Stop</button>
-    </header>
-    <section class="status-row">
-      <span class="phase-pill" id="phase-pill">Idle</span>
-      <span class="status-text" id="status-text" aria-live="polite">Ready</span>
     </section>
-    <section class="status-row">
-      <button class="chip health" id="health-pill" type="button">
-        <span class="dot" id="health-dot"></span>
-        <span class="chip-label" id="health-label">Checking...</span>
-      </button>
-      <span class="spacer"></span>
-      <button class="chip" id="mic-btn" type="button" data-source="mic" aria-pressed="false">
-        <span class="dot"></span>Mic
-      </button>
-      <button class="chip" id="loopback-btn" type="button" data-source="system_loopback" aria-pressed="false">
-        <span class="dot"></span>System
-      </button>
-    </section>
-    <section class="card hidden" id="guide-card">
-      <div class="card-row">
-        <span class="phase-pill" id="guide-count">Guide</span>
-        <span class="card-title" id="guide-title"></span>
-        <button class="action-btn ghost" id="guide-dismiss" type="button">Dismiss</button>
+
+    <div class="attach-pills">
+      <div class="att-pill" id="ctx-chip" hidden>
+        <span class="ctx-icon" id="ctx-icon" aria-hidden="true"></span>
+        <span class="ctx-label" id="ctx-label"></span>
+        <button class="x-btn" id="ctx-clear" type="button" title="대상 빼기" aria-label="대상 빼기">✕</button>
       </div>
-      <progress id="guide-progress" max="1" value="0"></progress>
-      <p class="card-text" id="guide-hint"></p>
-    </section>
-    <section class="card hidden" id="prompt-card" role="alertdialog" aria-labelledby="prompt-text">
-      <p class="card-text strong" id="prompt-text"></p>
-      <div class="card-row hidden" id="confirm-row">
-        <span class="spacer"></span>
-        <button class="action-btn ghost" id="reject-btn" type="button">Reject</button>
-        <button class="action-btn primary" id="approve-btn" type="button">Approve</button>
+    </div>
+
+    <form class="bar hud-bar" id="pill-form">
+      <div class="face-host" id="bar-face" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="24" height="24"><path d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" fill="currentColor"/></svg>
       </div>
-      <form class="card-row hidden" id="reply-row">
-        <input id="reply-input" class="text-input" type="text" placeholder="Type your reply..." autocomplete="off" />
-        <button class="action-btn primary" id="reply-btn" type="submit">Send</button>
-      </form>
-    </section>
-    <ul class="event-feed" id="event-feed"></ul>
+      <input class="field-input" id="pill-input" type="text" placeholder="별채에게 메시지 보내기" aria-label="별채에게 메시지 보내기" autocomplete="off" spellcheck="false" />
+      <button class="lens-btn" id="btn-pick" type="button" title="화면에서 대상 지정" aria-label="화면에서 대상 지정" aria-pressed="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/></svg>
+      </button>
+      <button class="lens-btn" id="btn-mic" type="button" title="마이크" aria-label="마이크" aria-pressed="false">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+      </button>
+      <button class="wave-btn" id="btn-wave" type="button" title="음성 대화" aria-label="음성 대화" aria-pressed="false">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="9" width="2.2" height="6" rx="1.1"/><rect x="8.3" y="5" width="2.2" height="14" rx="1.1"/><rect x="12.6" y="7" width="2.2" height="10" rx="1.1"/><rect x="16.9" y="9" width="2.2" height="6" rx="1.1"/></svg>
+      </button>
+    </form>
   </main>
+  <script src="botface.js"></script>
   <script src="hud.js"></script>
 </body>
 </html>

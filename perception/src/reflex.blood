@@ -1,0 +1,151 @@
+namespace perception
+
+priv fn strip_end(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return Option.None }
+    let cut = s.len() - suffix.len()
+    .Some(s[0..cut].trim())
+}
+
+priv fn strip_start(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return Option.None }
+    let n = s.len()
+    .Some(s[prefix.len()..n].trim())
+}
+
+priv fn trim_punctuation(s: str) -> str {
+    let out = s.trim()
+    loop {
+        if out.ends_with(".") || out.ends_with("!") || out.ends_with("?") {
+            let cut = out.len() - 1
+            out = out[0..cut].trim()
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn is_compound(goal: str) -> bool {
+    let padded = " ${trim_punctuation(normalize_text(goal))} "
+    for joiner in [" and ", " then ", "하고", "한 뒤", "한 다음", "한 후", "그리고", "열고", "누르고", ";", ",", "，", ". "] {
+        if padded.contains(joiner) { return true }
+    }
+    goal.trim().contains("\n")
+}
+
+priv fn is_free_text(g: str) -> bool {
+    for prefix in ["type ", "paste ", "enter ", "write ", "input "] {
+        if g.starts_with(prefix) { return true }
+    }
+    for suffix in ["입력", "입력해", "입력해줘", "붙여넣기", "붙여넣어", "붙여넣어줘", "타이핑해", "타이핑해줘", "써줘", "적어줘"] {
+        if g.ends_with(suffix) { return true }
+    }
+    false
+}
+
+priv fn combo(move keys: Vec<str>) -> Option<protocol.ActionCommand> {
+    .Some(protocol.ActionCommand.KeyCombo { keys: move keys })
+}
+
+priv fn scroll(snap: protocol.UiTreeSnapshot, dy: i32) -> Option<protocol.ActionCommand> {
+    let area = if snap.window_bounds.area() > 0 {
+        snap.window_bounds
+    } else {
+        display_rect(snap.display)
+    }
+    .Some(protocol.ActionCommand.Scroll { dx: 0, dy: dy, point: .Some(area.center()) })
+}
+
+priv fn fixed_command(g: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
+    match g {
+        "back" | "go back" | "뒤로" | "뒤로 가" | "뒤로 가기" => combo(["cmd", "["]),
+        "forward" | "go forward" | "앞으로" | "앞으로 가" | "앞으로 가기" => combo(["cmd", "]"]),
+        "reload" | "refresh" | "새로고침" | "새로고침 해줘" => combo(["cmd", "r"]),
+        "scroll down" | "스크롤 내려" | "스크롤 내려줘" => scroll(snap, -600),
+        "scroll up" | "스크롤 올려" | "스크롤 올려줘" => scroll(snap, 600),
+        "scroll top" | "scroll to top" | "맨 위로" => scroll(snap, 100000),
+        "scroll bottom" | "scroll to bottom" | "맨 아래로" => scroll(snap, -100000),
+        "pause" | "play" | "일시정지" | "재생" => combo(["media_play_pause"]),
+        "mute" | "음소거" => combo(["media_mute"]),
+        "volume up" | "볼륨 올려" | "볼륨 올려줘" => combo(["media_volume_up"]),
+        "volume down" | "볼륨 내려" | "볼륨 내려줘" => combo(["media_volume_down"]),
+        _ => Option.None,
+    }
+}
+
+priv fn click_label(g: str) -> Option<str> {
+    for prefix in ["click on ", "click "] {
+        if strip_start(g, prefix) is .Some(rest) { return .Some(move rest) }
+    }
+    for suffix in [" 클릭", " 클릭해", " 클릭해줘", " 눌러", " 눌러줘"] {
+        if strip_end(g, suffix) is .Some(rest) { return .Some(move rest) }
+    }
+    Option.None
+}
+
+priv fn click_command(snap: protocol.UiTreeSnapshot, label: str) -> Option<protocol.ActionCommand> {
+    let outcome = resolve_target(snap, label)
+    if outcome == ResolveOutcome.NotFound {
+        for particle in ["을", "를"] {
+            if strip_end(label, particle) is .Some(bare) {
+                outcome = resolve_target(snap, bare)
+            }
+        }
+    }
+    match outcome {
+        .Matched { node, point, score } if score >= 80 => .Some(protocol.ActionCommand.Click {
+            target_ref: .Some(node.id.clone()),
+            point: .Some(point),
+        }),
+        _ => Option.None,
+    }
+}
+
+priv fn is_app_name(name: Vec<str>) -> bool {
+    if name.is_empty() || name.len() > 4 { return false }
+    let blocked: Vec<str> = ["the", "a", "an", "new", "this", "that", "it", "to", "in", "on", "with", "for", "file", "folder", "tab", "window", "menu", "link", "page", "새", "파일", "폴더", "탭", "창", "메뉴", "링크", "페이지", "이", "그", "저"]
+    for w in name {
+        let folded = std.text.lower(w)
+        if blocked.contains(folded) || folded.contains("/") || folded.contains(".") { return false }
+    }
+    true
+}
+
+priv fn open_command(goal: str) -> Option<protocol.ActionCommand> {
+    let original = words(trim_punctuation(goal))
+    let count = original.len()
+    if count < 2 { return Option.None }
+    let first = std.text.lower(original[0])
+    let last = original[count - 1].clone()
+    let from: u64 = 0
+    let to = count
+    if first == "open" {
+        from = 1
+    } else if first == "switch" && std.text.lower(original[1]) == "to" {
+        from = 2
+    } else if last == "열어" || last == "열어줘" || last == "보여줘" {
+        to = count - 1
+    } else {
+        return Option.None
+    }
+    let name: Vec<str> = []
+    for i in from..to {
+        name.push(original[i].clone())
+    }
+    if !is_app_name(name) { return Option.None }
+    let app = std.text.join(name, " ")
+    for particle in ["을", "를"] {
+        if to < count {
+            if strip_end(app, particle) is .Some(bare) { app = bare }
+        }
+    }
+    .Some(protocol.ActionCommand.OpenApp { app_name: move app })
+}
+
+pub fn match_reflex(goal: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
+    let g = trim_punctuation(normalize_text(goal))
+    if g.is_empty() || is_compound(goal) || is_free_text(g) { return Option.None }
+    if fixed_command(g, snap) is .Some(command) { return .Some(move command) }
+    if click_label(g) is .Some(label) { return click_command(snap, label) }
+    open_command(goal)
+}

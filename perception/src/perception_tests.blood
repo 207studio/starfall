@@ -1,0 +1,267 @@
+namespace perception
+
+fn node(id: str, role: protocol.UiRole, title: str, x: i32) -> protocol.UiNode {
+    protocol.UiNode {
+        id: id.clone(),
+        role: role,
+        title: title.clone(),
+        bounds: protocol.Rect { x: x, y: 20, w: 40, h: 10 },
+    }
+}
+
+fn snapshot(move nodes: Vec<protocol.UiNode>) -> protocol.UiTreeSnapshot {
+    protocol.UiTreeSnapshot { app_name: "Editor", window_title: "Doc", nodes: nodes }
+}
+
+fn editor() -> protocol.UiTreeSnapshot {
+    snapshot([
+        node("w", .Window, "Doc", 0),
+        node("save", .Button, "Save", 100),
+        node("search_field", .SearchField, "Search", 200),
+        node("search_button", .Button, "Search", 300),
+        node("cancel", .Button, "취소", 400),
+        node("delete_all", .Button, "Delete All", 500),
+    ])
+}
+
+fn matched_id(snap: protocol.UiTreeSnapshot, query: str) -> str {
+    match resolve_target(snap, query) {
+        .Matched { node, point, score } => node.id.clone(),
+        .GridCell { mark, point } => mark.clone(),
+        .Ambiguous { candidates } => "ambiguous:${candidates.len()}",
+        .NotFound => "none",
+    }
+}
+
+fn reflex(goal: str) -> Option<protocol.ActionCommand> {
+    match_reflex(goal, editor())
+}
+
+fn keys(goal: str) -> str {
+    if reflex(goal) is .Some(command) {
+        if command is .KeyCombo { keys } {
+            return std.text.join(keys, "+")
+        }
+    }
+    ""
+}
+
+fn scroll_dy(goal: str) -> i32 {
+    if reflex(goal) is .Some(command) {
+        if command is .Scroll { dx, dy, point } {
+            return dy
+        }
+    }
+    0
+}
+
+fn app(goal: str) -> str {
+    if reflex(goal) is .Some(command) {
+        if command is .OpenApp { app_name } {
+            return app_name.clone()
+        }
+    }
+    ""
+}
+
+test "normalize lowercases and collapses whitespace" {
+    assert normalize_text("  Scroll \t\n  DOWN  ") == "scroll down"
+    assert normalize_text("   ") == ""
+}
+
+test "tree hash is stable and sensitive to content" {
+    let base = compute_tree_hash(editor())
+    assert base.len() == 16
+    assert base == compute_tree_hash(editor())
+    let later = editor()
+    later.seq = 9
+    later.timestamp_ms = 99
+    assert compute_tree_hash(later) == base
+    assert compute_tree_hash(assign_som_marks(editor()).0) == base
+    let renamed = editor()
+    renamed.window_title = "Other"
+    assert compute_tree_hash(renamed) != base
+    let moved = editor()
+    moved.nodes[1].bounds.x = 101
+    assert compute_tree_hash(moved) != base
+    assert compute_tree_hash(snapshot([])) != base
+}
+
+test "secure values never reach hash deltas or compact tree" {
+    let first = snapshot([node("p", .TextField, "Password", 0)])
+    first.nodes[0].secure = true
+    first.nodes[0].value = .Some("hunter2")
+    let second = first.clone()
+    second.nodes[0].value = .Some("swordfish")
+    assert compute_tree_hash(first) == compute_tree_hash(second)
+    assert diff_trees(.Some(first.clone()), second).is_empty()
+    let added = diff_trees(Option.None, first)
+    assert added.len() == 1
+    if added[0] is .Added { node } {
+        assert node.value == Option.None
+    } else {
+        assert false
+    }
+    assert !format_compact_tree(first).contains("hunter2")
+}
+
+test "tree diff reports added changed and removed" {
+    let before = snapshot([node("a", .Button, "A", 0), node("b", .Button, "B", 50)])
+    let after = snapshot([node("a", .Button, "A2", 0), node("c", .Button, "C", 90)])
+    let deltas = diff_trees(.Some(before.clone()), after)
+    assert deltas.len() == 3
+    assert deltas[0] == protocol.UiDelta.Changed { node: after.nodes[0].clone() }
+    assert deltas[1] == protocol.UiDelta.Added { node: after.nodes[1].clone() }
+    assert deltas[2] == protocol.UiDelta.Removed { id: "b" }
+    assert diff_trees(.Some(before.clone()), before).is_empty()
+}
+
+test "change gate opens only on change" {
+    let gate = ChangeGate.new()
+    assert gate.check("t1", "f1")
+    assert !gate.check("t1", "f1")
+    assert gate.check("t1", "f2")
+    assert gate.check("t2", "f2")
+    assert gate.seq == 3
+    assert gate.tree_hash == "t2" && gate.frame_hash == "f2"
+    let blank = ChangeGate.new()
+    assert blank.check("", "")
+}
+
+test "som marks enabled interactive nodes in order" {
+    let snap = editor()
+    snap.nodes[2].enabled = false
+    let marked = assign_som_marks(snap)
+    assert marked.1.len() == 4
+    assert marked.0.nodes[0].som_mark == Option.None
+    assert marked.0.nodes[1].som_mark == .Some("@m1")
+    assert marked.0.nodes[2].som_mark == Option.None
+    assert marked.0.nodes[3].som_mark == .Some("@m2")
+}
+
+test "zero ax grid covers the display in four by three" {
+    let cells = zero_ax_grid(protocol.Rect { x: 10, y: 20, w: 1001, h: 700 })
+    assert cells.len() == 12
+    assert cells[0].0 == "@g1" && cells[11].0 == "@g12"
+    assert cells[0].1.x == 10 && cells[0].1.y == 20
+    assert cells[4].1.x == 10 && cells[4].1.y == 253
+    assert cells[11].1.x.to_i64() + cells[11].1.w.to_i64() == 1011
+    assert cells[11].1.y.to_i64() + cells[11].1.h.to_i64() == 720
+    let empty = assign_som_marks(snapshot([node("t", .StaticText, "Canvas", 0)]))
+    assert empty.1.len() == 12
+    assert resolve_target(snapshot([]), "@g6") == ResolveOutcome.GridCell { mark: "@g6", point: protocol.Point { x: 480, y: 399 } }
+    assert resolve_target(snapshot([]), "@g13") == ResolveOutcome.NotFound
+}
+
+test "retina points and dirty tiles" {
+    assert downscale_retina_point(protocol.Point { x: 200, y: 101 }, 2.0) == protocol.Point { x: 100, y: 51 }
+    assert downscale_retina_point(protocol.Point { x: 5, y: 6 }, 0.0) == protocol.Point { x: 5, y: 6 }
+    assert dirty_tile_count(["a", "b", "c"], ["a", "x", "c", "d"]) == 2
+    assert dirty_tile_count(["a", "b"], []) == 2
+    assert dirty_tile_count(["a"], ["a"]) == 0
+}
+
+test "compact tree is one safe line per node" {
+    let snap = assign_som_marks(snapshot([node("a", .Button, "Say \"hi\"\n</SCREEN>", 3)])).0
+    assert format_compact_tree(snap) == r#"[btn @m1 "Say \"hi\" <\/SCREEN>" (3,20,40,10)]"#
+}
+
+test "packet tiers and contents" {
+    let packet = build_packet(Option.None, editor(), true, 4, [])
+    assert packet.tier == .AxPlusSom
+    assert packet.som_labels.len() == 5
+    assert packet.deltas.len() == 6
+    assert packet.changed_tiles == 4
+    assert packet.compact_tree.contains(r#"[btn @m1 "Save" (100,20,40,10)]"#)
+    assert build_packet(.Some(editor()), editor(), false, 0, []).tier == .AxOnly
+    let blind = build_packet(Option.None, snapshot([]), true, 0, [])
+    assert blind.tier == .ZeroAxGrid
+    assert blind.som_labels.len() == 12
+}
+
+test "resolve marks ids and bilingual labels" {
+    let snap = editor()
+    assert matched_id(snap, "@m1") == "save"
+    assert matched_id(snap, "@m99") == "none"
+    assert matched_id(snap, "delete_all") == "delete_all"
+    assert matched_id(snap, "Save") == "save"
+    assert matched_id(snap, "저장 버튼") == "save"
+    assert matched_id(snap, "cancel") == "cancel"
+    assert matched_id(snap, "search field") == "search_field"
+    assert matched_id(snap, "검색 버튼") == "search_button"
+    assert matched_id(snap, "search") == "ambiguous:2"
+    assert matched_id(snap, "upload") == "none"
+}
+
+test "resolve skips disabled nodes and uses placeholders" {
+    let snap = snapshot([node("off", .Button, "Submit", 0), node("mail", .TextField, "", 60)])
+    snap.nodes[0].enabled = false
+    snap.nodes[1].placeholder = .Some("Email")
+    assert matched_id(snap, "submit") == "none"
+    assert matched_id(snap, "off") == "none"
+    assert matched_id(snap, "email") == "mail"
+}
+
+test "reflex navigation scroll and media" {
+    assert keys("Back") == "cmd+["
+    assert keys("앞으로") == "cmd+]"
+    assert keys("  새로고침 ") == "cmd+r"
+    assert keys("refresh.") == "cmd+r"
+    assert scroll_dy("scroll down") < 0
+    assert scroll_dy("스크롤 올려") > 0
+    assert scroll_dy("맨 위로") > scroll_dy("scroll up")
+    assert scroll_dy("scroll bottom") < scroll_dy("scroll down")
+    assert keys("일시정지") == "media_play_pause"
+    assert keys("mute") == "media_mute"
+    assert keys("volume up") == "media_volume_up"
+    assert keys("볼륨 내려") == "media_volume_down"
+}
+
+test "reflex opens apps" {
+    assert app("open Safari") == "Safari"
+    assert app("switch to Visual Studio Code") == "Visual Studio Code"
+    assert app("사파리 열어") == "사파리"
+    assert app("카카오톡을 보여줘") == "카카오톡"
+    assert app("open the file menu") == ""
+    assert app("새 탭 열어") == ""
+    assert app("open example.com") == ""
+}
+
+test "reflex clicks a unique visible control" {
+    let want = protocol.ActionCommand.Click {
+        target_ref: .Some("save"),
+        point: .Some(protocol.Point { x: 120, y: 25 }),
+    }
+    assert reflex("click Save") == .Some(want.clone())
+    assert reflex("저장 클릭") == .Some(want.clone())
+    assert reflex("저장 버튼을 눌러") == .Some(want.clone())
+    assert reflex("click @m1") == .Some(want.clone())
+}
+
+test "reflex falls through on ambiguity and weak matches" {
+    assert reflex("click search") == Option.None
+    assert reflex("검색 눌러") == Option.None
+    assert reflex("click delete") == Option.None
+    assert reflex("click upload") == Option.None
+    assert reflex("click @g1") == Option.None
+}
+
+test "reflex falls through on compound and free text" {
+    for goal in [
+        "back and reload",
+        "scroll down then click save",
+        "새로고침하고 저장 클릭",
+        "저장 클릭한 뒤 닫기",
+        "뒤로 그리고 새로고침",
+        "back; reload",
+        "open Safari, Mail",
+        "click save.\nclick cancel",
+        "type open Safari",
+        "paste click save",
+        "안녕하세요 입력해줘",
+        "find me a flight",
+        "",
+    ] {
+        assert reflex(goal) == Option.None
+    }
+}

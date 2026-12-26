@@ -1,0 +1,190 @@
+namespace perception
+
+@derive(std.Eq, std.Show)
+pub enum ResolveOutcome {
+    Matched { node: protocol.UiNode, point: protocol.Point, score: u32 },
+    GridCell { mark: str, point: protocol.Point },
+    Ambiguous { candidates: Vec<protocol.UiNode> },
+    NotFound,
+}
+
+priv fn tokens(s: str) -> Vec<str> {
+    let flat = std.text.lower(s)
+    for mark in [".", ",", ":", ";", "!", "?", "\"", "'", "(", ")", "-", "_", "/", "…"] {
+        flat = flat.replace(mark, " ")
+    }
+    words(flat)
+}
+
+priv fn canonical(t: str) -> str {
+    match t {
+        "저장" => "save",
+        "취소" => "cancel",
+        "닫기" => "close",
+        "열기" => "open",
+        "삭제" | "remove" => "delete",
+        "확인" | "confirm" => "ok",
+        "적용" => "apply",
+        "뒤로" => "back",
+        "앞으로" => "forward",
+        "새로고침" | "refresh" => "reload",
+        "검색" | "찾기" | "find" => "search",
+        "설정" | "환경설정" | "preferences" => "settings",
+        "복사" => "copy",
+        "붙여넣기" => "paste",
+        "전송" | "보내기" | "제출" | "submit" => "send",
+        "다음" => "next",
+        "이전" | "prev" => "previous",
+        "추가" => "add",
+        "재생" => "play",
+        "일시정지" => "pause",
+        "중지" => "stop",
+        "공유" => "share",
+        "다운로드" => "download",
+        "업로드" => "upload",
+        "인쇄" => "print",
+        "편집" => "edit",
+        "완료" => "done",
+        "로그인" | "signin" => "login",
+        "로그아웃" | "signout" => "logout",
+        "도움말" => "help",
+        "파일" => "file",
+        "보기" => "view",
+        _ => t.clone(),
+    }
+}
+
+priv fn role_hint(t: str) -> Option<str> {
+    match t {
+        "button" | "btn" | "버튼" | "버튼을" => .Some("btn"),
+        "field" | "input" | "box" | "입력창" | "입력란" | "칸" => .Some("input"),
+        "link" | "링크" | "링크를" => .Some("link"),
+        "tab" | "탭" | "탭을" => .Some("tab"),
+        "checkbox" | "체크박스" => .Some("check"),
+        "menu" | "메뉴" | "메뉴를" => .Some("menu"),
+        _ => Option.None,
+    }
+}
+
+priv fn role_matches(role: protocol.UiRole, hint: str) -> bool {
+    let tag = role.short_tag()
+    if hint == "input" {
+        return tag == "input" || tag == "textarea" || tag == "search" || tag == "select"
+    }
+    tag == hint
+}
+
+priv fn canonical_key(ts: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for t in ts {
+        out.push(canonical(t))
+    }
+    std.text.join(out, " ")
+}
+
+priv fn label_score(label: str, full: Vec<str>, content: Vec<str>) -> u32 {
+    let ts = tokens(label)
+    if ts.is_empty() { return 0 }
+    let joined = std.text.join(ts, " ")
+    if joined == std.text.join(full, " ") { return 100 }
+    if content.is_empty() { return 0 }
+    if joined == std.text.join(content, " ") { return 95 }
+    let key = canonical_key(ts)
+    if key == canonical_key(content) { return 88 }
+    let have: Vec<str> = []
+    for t in ts {
+        have.push(canonical(t))
+    }
+    for t in content {
+        if !have.contains(canonical(t)) { return 0 }
+    }
+    70
+}
+
+priv fn node_score(n: protocol.UiNode, full: Vec<str>, content: Vec<str>, hints: Vec<str>) -> u32 {
+    let score = label_score(n.title, full, content)
+    if n.placeholder is .Some(p) {
+        let alt = label_score(p, full, content)
+        if alt > score { score = alt }
+    }
+    if score == 100 { return score }
+    let fits = false
+    for h in hints {
+        if role_matches(n.role, h) { fits = true }
+    }
+    if content.is_empty() {
+        if fits { return 65 }
+        if full.len() == 1 && full[0] == n.role.short_tag() { return 65 }
+        return score
+    }
+    if score == 0 || hints.is_empty() { return score }
+    if fits { return score + 3 }
+    score - 30
+}
+
+priv fn is_candidate(n: protocol.UiNode) -> bool {
+    if !n.enabled || n.bounds.area() == 0 { return false }
+    let tag = n.role.short_tag()
+    (tag != "win" && tag != "group") || !n.title.trim().is_empty()
+}
+
+priv fn matched(n: protocol.UiNode, score: u32) -> ResolveOutcome {
+    ResolveOutcome.Matched { node: n.clone(), point: n.bounds.center(), score: score }
+}
+
+pub fn resolve_target(snap: protocol.UiTreeSnapshot, query: str) -> ResolveOutcome {
+    let q = query.trim()
+    if q.is_empty() { return .NotFound }
+    let folded = std.text.lower(q)
+    if folded.starts_with("@g") {
+        for cell in zero_ax_grid(display_rect(snap.display)) {
+            if cell.0 == folded {
+                return .GridCell { mark: cell.0.clone(), point: cell.1.center() }
+            }
+        }
+    }
+    let marked = assign_som_marks(snap)
+    for n in marked.0.nodes {
+        if n.som_mark is .Some(m) {
+            if m == folded { return matched(n, 100) }
+        }
+    }
+    for n in marked.0.nodes {
+        if n.id == q {
+            if is_candidate(n) { return matched(n, 100) }
+            return .NotFound
+        }
+    }
+    if folded.starts_with("@") { return .NotFound }
+    let full = tokens(q)
+    let content: Vec<str> = []
+    let hints: Vec<str> = []
+    for t in full {
+        if role_hint(t) is .Some(h) {
+            hints.push(move h)
+        } else if t != "the" && t != "a" && t != "an" {
+            content.push(t.clone())
+        }
+    }
+    let scores: Vec<u32> = []
+    let best: u32 = 0
+    for n in marked.0.nodes {
+        let score = if is_candidate(n) {
+            node_score(n, full, content, hints)
+        } else {
+            0
+        }
+        if score > best { best = score }
+        scores.push(score)
+    }
+    if best < 60 { return .NotFound }
+    let top: Vec<protocol.UiNode> = []
+    let count = marked.0.nodes.len()
+    for i in 0..count {
+        if scores[i] + 5 > best {
+            top.push(marked.0.nodes[i].clone())
+        }
+    }
+    if top.len() > 1 { return .Ambiguous { candidates: top } }
+    matched(top[0], best)
+}

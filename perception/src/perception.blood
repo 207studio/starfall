@@ -1,5 +1,294 @@
 namespace perception
 
-pub fn placeholder_ok() -> bool {
+pub struct ChangeGate {
+    pub tree_hash: str,
+    pub frame_hash: str,
+    pub seq: u64,
+}
+
+pub fn ChangeGate.new() -> ChangeGate {
+    ChangeGate { tree_hash: "", frame_hash: "", seq: 0 }
+}
+
+pub fn ChangeGate.check(mut gate: ChangeGate, tree_hash: str, frame_hash: str) -> bool {
+    if gate.seq > 0 && gate.tree_hash == tree_hash && gate.frame_hash == frame_hash {
+        return false
+    }
+    gate.tree_hash = tree_hash.clone()
+    gate.frame_hash = frame_hash.clone()
+    gate.seq += 1
     true
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let flat = s.replace("\n", " ").replace("\t", " ").replace("\r", " ")
+    let out: Vec<str> = []
+    for part in flat.split(" ") {
+        let w = part.trim()
+        if !w.is_empty() { out.push(move w) }
+    }
+    out
+}
+
+pub fn normalize_text(s: str) -> str {
+    std.text.join(words(std.text.lower(s)), " ")
+}
+
+priv fn fnv_byte(h: u64, b: u8) -> u64 {
+    std.u64.wrapping_mul(h ^ b.to_u64(), 1099511628211)
+}
+
+priv fn fnv_field(h: u64, s: str) -> u64 {
+    let out = h
+    let n = s.len()
+    for shift in 0..8 {
+        out = fnv_byte(out, ((n >> (shift * 8)) & 255).to_u8())
+    }
+    for i in 0..n {
+        out = fnv_byte(out, s.byte(i))
+    }
+    out
+}
+
+priv fn hex64(h: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16 {
+        let at = (h >> (60 - i * 4)) & 15
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+priv fn optional_text(o: Option<str>) -> str {
+    if o is .Some(v) {
+        "+${v}"
+    } else {
+        "-"
+    }
+}
+
+priv fn visible_value(n: protocol.UiNode) -> str {
+    if n.secure { return "-" }
+    optional_text(n.value)
+}
+
+priv fn rect_key(r: protocol.Rect) -> str {
+    "${r.x},${r.y},${r.w},${r.h}"
+}
+
+priv fn node_fields(n: protocol.UiNode) -> Vec<str> {
+    let fields: Vec<str> = [
+        n.id.clone(),
+        n.role.short_tag(),
+        n.title.clone(),
+        visible_value(n),
+        optional_text(n.placeholder),
+        rect_key(n.bounds),
+        "${n.enabled} ${n.focused} ${n.secure} ${n.depth}",
+        optional_text(n.parent_id),
+    ]
+    fields.push("${n.actions.len()}")
+    for a in n.actions {
+        fields.push(a.clone())
+    }
+    fields
+}
+
+pub fn compute_tree_hash(snap: protocol.UiTreeSnapshot) -> str {
+    let h: u64 = 14695981039346656037
+    h = fnv_field(h, snap.app_name)
+    h = fnv_field(h, snap.window_title)
+    for n in snap.nodes {
+        for f in node_fields(n) {
+            h = fnv_field(h, f)
+        }
+    }
+    hex64(h)
+}
+
+priv fn redacted(n: protocol.UiNode) -> protocol.UiNode {
+    let out = n.clone()
+    if out.secure { out.value = Option.None }
+    out
+}
+
+pub fn diff_trees(prev: Option<protocol.UiTreeSnapshot>, next: protocol.UiTreeSnapshot) -> Vec<protocol.UiDelta> {
+    let out: Vec<protocol.UiDelta> = []
+    let before: Map<str, Vec<str>> = Map.new()
+    if prev is .Some(p) {
+        for n in p.nodes {
+            before.insert(n.id.clone(), node_fields(n))
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for n in next.nodes {
+        seen.insert(n.id.clone())
+        if before.lookup(n.id) is .Some(old) {
+            if old != node_fields(n) {
+                out.push(protocol.UiDelta.Changed { node: redacted(n) })
+            }
+        } else {
+            out.push(protocol.UiDelta.Added { node: redacted(n) })
+        }
+    }
+    if prev is .Some(p) {
+        for n in p.nodes {
+            if !seen.contains(n.id) {
+                out.push(protocol.UiDelta.Removed { id: n.id.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn is_actionable(n: protocol.UiNode) -> bool {
+    n.enabled && n.role.is_interactive() && n.bounds.area() > 0
+}
+
+priv fn display_rect(d: protocol.DisplayInfo) -> protocol.Rect {
+    protocol.Rect {
+        x: d.origin_x,
+        y: d.origin_y,
+        w: d.width_pt.round().to_u32(),
+        h: d.height_pt.round().to_u32(),
+    }
+}
+
+pub fn zero_ax_grid(display: protocol.Rect) -> Vec<(str, protocol.Rect)> {
+    let out: Vec<(str, protocol.Rect)> = []
+    let w = display.w.to_i64()
+    let h = display.h.to_i64()
+    for row in 0..3 {
+        for col in 0..4 {
+            let r = row.to_i64()
+            let c = col.to_i64()
+            let x0 = w * c / 4
+            let x1 = w * (c + 1) / 4
+            let y0 = h * r / 3
+            let y1 = h * (r + 1) / 3
+            let cell = protocol.Rect {
+                x: (display.x.to_i64() + x0).to_i32(),
+                y: (display.y.to_i64() + y0).to_i32(),
+                w: (x1 - x0).to_u32(),
+                h: (y1 - y0).to_u32(),
+            }
+            out.push(("@g${r * 4 + c + 1}", cell))
+        }
+    }
+    out
+}
+
+pub fn assign_som_marks(snap: protocol.UiTreeSnapshot) -> (protocol.UiTreeSnapshot, Vec<str>) {
+    let out = snap.clone()
+    let nodes: Vec<protocol.UiNode> = []
+    let labels: Vec<str> = []
+    for n in snap.nodes {
+        let node = n.clone()
+        if is_actionable(n) {
+            let mark = "@m${labels.len() + 1}"
+            node.som_mark = .Some(mark.clone())
+            labels.push(move mark)
+        } else {
+            node.som_mark = Option.None
+        }
+        nodes.push(move node)
+    }
+    out.nodes = nodes
+    if labels.is_empty() {
+        for cell in zero_ax_grid(display_rect(snap.display)) {
+            labels.push(cell.0.clone())
+        }
+    }
+    (out, labels)
+}
+
+pub fn downscale_retina_point(p: protocol.Point, scale: f64) -> protocol.Point {
+    if !(scale > 0.0 && scale < 1000.0) { return p }
+    protocol.Point {
+        x: (p.x.to_f64() / scale).round().to_i32(),
+        y: (p.y.to_f64() / scale).round().to_i32(),
+    }
+}
+
+pub fn dirty_tile_count(prev_hashes: Vec<str>, next_hashes: Vec<str>) -> u32 {
+    let before = prev_hashes.len()
+    let after = next_hashes.len()
+    let shared = if before < after { before } else { after }
+    let dirty = before + after - shared * 2
+    for i in 0..shared {
+        if prev_hashes[i] != next_hashes[i] { dirty += 1 }
+    }
+    dirty.to_u32()
+}
+
+priv fn screen_safe(s: str) -> str {
+    let flat = std.text.join(words(s), " ").replace("\\", "\\\\").replace("\"", "\\\"")
+    let folded = std.text.ascii_lower_str(flat)
+    let out = ""
+    let copied: u64 = 0
+    let n = flat.len()
+    for i in 0..n {
+        if std.text.matches_at(folded, i, "</screen") {
+            out.push(flat[copied..i])
+            out.push("<\\/")
+            copied = i + 2
+        }
+    }
+    out.push(flat[copied..n])
+    out
+}
+
+pub fn format_compact_tree(snap: protocol.UiTreeSnapshot) -> str {
+    let lines: Vec<str> = []
+    for n in snap.nodes {
+        let mark = if n.som_mark is .Some(m) {
+            " ${m}"
+        } else {
+            ""
+        }
+        let title = screen_safe(n.title)
+        let b = n.bounds
+        lines.push("[${n.role.short_tag()}${mark} \"${title}\" (${b.x},${b.y},${b.w},${b.h})]")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn build_packet(
+    prev: Option<protocol.UiTreeSnapshot>,
+    snap: protocol.UiTreeSnapshot,
+    frame_changed: bool,
+    changed_tiles: u32,
+    redacted_rects: Vec<protocol.Rect>,
+) -> protocol.PerceptionPacket {
+    let marked = assign_som_marks(snap)
+    let has_controls = marked.0.nodes.len() > 0 && has_actionable(snap)
+    let tier = if !has_controls {
+        protocol.PerceptionTier.ZeroAxGrid
+    } else if frame_changed {
+        protocol.PerceptionTier.AxPlusSom
+    } else {
+        protocol.PerceptionTier.AxOnly
+    }
+    protocol.PerceptionPacket {
+        seq: snap.seq,
+        timestamp_ms: snap.timestamp_ms,
+        tier: tier,
+        app_name: snap.app_name.clone(),
+        window_title: snap.window_title.clone(),
+        display: snap.display,
+        compact_tree: format_compact_tree(marked.0),
+        deltas: diff_trees(prev, marked.0),
+        som_labels: marked.1.clone(),
+        changed_tiles: changed_tiles,
+        frame_changed: frame_changed,
+        redacted_rects: redacted_rects.clone(),
+    }
+}
+
+priv fn has_actionable(snap: protocol.UiTreeSnapshot) -> bool {
+    for n in snap.nodes {
+        if is_actionable(n) { return true }
+    }
+    false
 }

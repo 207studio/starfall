@@ -1,0 +1,9 @@
+{
+  "checks": [
+    { "name": "blood-check", "run": ["vein", "blood", "check"] },
+    { "name": "blood-test", "run": ["vein", "blood", "test"] },
+    { "name": "macos-test", "run": ["bash", "-lc", "cd platforms/macos && ./test.sh"] },
+    { "name": "windows-cross-check", "run": ["bash", "-lc", "cd platforms/windows && ./cross-check.sh"] },
+    { "name": "linux-cross-check", "run": ["bash", "-lc", "cd platforms/linux && ./cross-check.sh"] }
+  ]
+}

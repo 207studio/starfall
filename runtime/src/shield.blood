@@ -1,0 +1,20 @@
+namespace runtime
+
+pub struct DispatchShield {
+    rects: Vec<protocol.Rect>,
+}
+
+pub fn DispatchShield.new() -> DispatchShield {
+    DispatchShield { rects: [] }
+}
+
+pub fn DispatchShield.add_rect(mut shield: DispatchShield, rect: protocol.Rect) {
+    shield.rects.push(rect)
+}
+
+pub fn DispatchShield.is_shielded(shield: DispatchShield, p: protocol.Point) -> bool {
+    for rect in shield.rects {
+        if rect.contains(p) { return true }
+    }
+    false
+}

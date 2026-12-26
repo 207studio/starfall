@@ -1,0 +1,401 @@
+namespace runtime
+
+priv layer DenySurfaces(): execution.SurfacePolicy {
+    fn check_surface(_app_name: str, _window_title: str) -> execution.SurfaceVerdict {
+        .Deny
+    }
+}
+
+struct Trace {
+    status: protocol.TaskRunStatus,
+    log: Vec<str>,
+    events: Vec<protocol.SessionEvent>,
+    receipts: Vec<execution.AuditReceipt>,
+    holder: Option<str>,
+}
+
+struct Scene {
+    os: execution.MockOsState,
+    steps: Vec<protocol.ActionCommand>,
+    shield: DispatchShield,
+    tripped: bool = false,
+    deny_surface: bool = false,
+    held_by: Option<str> = Option.None,
+}
+
+priv fn scene() -> Scene {
+    Scene {
+        os: execution.MockOsState.for_platform(.Macos),
+        steps: [],
+        shield: DispatchShield.new(),
+    }
+}
+
+priv fn request(goal: str, mode: protocol.InputMode) -> protocol.TaskRunRequest {
+    protocol.TaskRunRequest { goal: goal.clone(), mode: mode, max_steps: 5 }
+}
+
+priv fn click_save() -> protocol.ActionCommand {
+    protocol.ActionCommand.Click { target_ref: .Some("n1"), point: .Some(protocol.Point { x: 140, y: 116 }) }
+}
+
+priv fn run_scene(setup: Scene, req: protocol.TaskRunRequest, mut cache: SkillCache) -> Trace {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(setup.os.clone()))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    defer { execution.DisplayLockTable.close(move locks) }
+    if setup.held_by is .Some(other) {
+        let taken = try {
+            let _ = locks.acquire(0, other, 1)?
+            true
+        } catch {
+            execution.LeaseError.Conflict { .. } => false
+        }
+        assert taken
+    }
+    let kill = safety.KillSwitch.new()
+    if setup.tripped { kill.trip() }
+    let receipts: Vec<execution.AuditReceipt> = []
+    let status = if setup.deny_surface {
+        provide {
+            execution.MockOsBackend(state),
+            DenySurfaces(),
+            execution.MemoryLatchStore(),
+            execution.MemoryReceiptSink(),
+            execution.DenyAllSecretFiller(),
+            execution.NoopBrowserExecutor(),
+            execution.NoopShellExecutor(),
+            execution.NoopPeerAgentBus(),
+            engine.ScriptedPlanner(setup.steps.clone()),
+            MemoryEventSink(events),
+            std.sys.Clock.Fixed,
+        } {
+            let result = run_task(req, "run-1", locks, kill, setup.shield, mut cache)
+            receipts = execution.ReceiptSink.recent(20)
+            result
+        }
+    } else {
+        provide {
+            execution.MockOsBackend(state),
+            execution.AllowAllSurfacePolicy(),
+            execution.MemoryLatchStore(),
+            execution.MemoryReceiptSink(),
+            execution.DenyAllSecretFiller(),
+            execution.NoopBrowserExecutor(),
+            execution.NoopShellExecutor(),
+            execution.NoopPeerAgentBus(),
+            engine.ScriptedPlanner(setup.steps.clone()),
+            MemoryEventSink(events),
+            std.sys.Clock.Fixed,
+        } {
+            let result = run_task(req, "run-1", locks, kill, setup.shield, mut cache)
+            receipts = execution.ReceiptSink.recent(20)
+            result
+        }
+    }
+    let holder: Option<str> = .None
+    if locks.holder(0) is .Some(owner) { holder = .Some(owner.holder_id.clone()) }
+    Trace {
+        status: status,
+        log: state.with_mutex { mut g => g.log.clone() },
+        events: events.with_mutex { mut g => g.clone() },
+        receipts: receipts,
+        holder: holder,
+    }
+}
+
+priv fn via_of(trace: Trace) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in trace.events {
+        if event is .StepExecuted { telemetry, .. } { out.push(telemetry.via.clone()) }
+    }
+    out
+}
+
+priv fn denial_rule(trace: Trace) -> str {
+    for event in trace.events {
+        if event is .SafetyDecision { verdict, .. } { return verdict.rule_id.clone() }
+    }
+    ""
+}
+
+test "drive run completes end to end on all three platforms" {
+    for platform in [protocol.Platform.Macos, protocol.Platform.Windows, protocol.Platform.Linux] {
+        let setup = scene()
+        setup.os = execution.MockOsState.for_platform(platform)
+        setup.steps = [click_save(), protocol.ActionCommand.Done { summary: "saved" }]
+        let cache = SkillCache.new(4)
+        let trace = run_scene(setup, request("save the document please now", .Drive), mut cache)
+        assert trace.status.state == .Completed
+        assert trace.status.stop_reason == .Some(.Completed)
+        assert trace.status.steps_taken == 2
+        assert trace.status.summary == "saved"
+        assert trace.log.len() == 1
+        assert trace.log[0] == "click:140,116:1"
+        assert via_of(trace).len() == 2
+        assert via_of(trace)[0] == "planner"
+        assert trace.receipts.len() == 2
+        assert trace.holder.is_none()
+        assert trace.events[0] is .RunStarted { .. }
+        assert trace.events[trace.events.len() - 1] is .RunFinished { .. }
+        assert cache.lookup("Finder", "save the document please now").is_some()
+    }
+}
+
+test "bilingual reflex completes without a planner call" {
+    for goal in ["click Save", "Save 클릭"] {
+        let setup = scene()
+        setup.steps = [protocol.ActionCommand.Abort { reason: "planner must not run" }]
+        let cache = SkillCache.new(4)
+        let trace = run_scene(setup, request(goal, .Drive), mut cache)
+        assert trace.status.state == .Completed
+        assert trace.status.steps_taken == 1
+        assert trace.log.len() == 1
+        assert trace.log[0] == "click:140,116:1"
+        let executed: u32 = 0
+        for event in trace.events {
+            if event is .StepExecuted { telemetry, .. } {
+                assert telemetry.via == "reflex"
+                assert telemetry.tokens_used == 0
+                assert telemetry.infer_us == 0
+                executed = executed + 1
+            }
+        }
+        assert executed == 1
+    }
+}
+
+test "cached skill replays on the next run" {
+    let cache = SkillCache.new(4)
+    let first = scene()
+    first.steps = [click_save(), protocol.ActionCommand.Done { summary: "saved" }]
+    let goal = "save the document please now"
+    let _ = run_scene(first, request(goal, .Drive), mut cache)
+    let trace = run_scene(scene(), request(goal, .Drive), mut cache)
+    assert trace.status.state == .Completed
+    assert via_of(trace).len() == 1
+    assert via_of(trace)[0] == "skill_cache"
+    assert trace.log.len() == 1
+    let .Some(entry) = cache.lookup("Finder", goal) else {
+        assert false
+        return
+    }
+    assert entry.hits == 2
+}
+
+test "guide mode draws overlays and never touches the os" {
+    let req = request("show me how to save", .Guide)
+    req.guide_steps = [
+        protocol.GuideStep { index: 0, total: 2, rect: protocol.Rect.new(100, 100, 80, 32), title: "Save", hint: "Press Save" },
+        protocol.GuideStep { index: 1, total: 2, rect: protocol.Rect.new(200, 100, 200, 32), title: "Search", hint: "Find it" },
+    ]
+    let setup = scene()
+    setup.held_by = .Some("someone-else")
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, req, mut cache)
+    assert trace.status.state == .Completed
+    assert trace.status.steps_taken == 2
+    assert trace.log.is_empty()
+    let overlays: u32 = 0
+    let changes: u32 = 0
+    let advances: u32 = 0
+    for event in trace.events {
+        if event is .Overlay(command) {
+            if command is .Guide { .. } { overlays = overlays + 1 }
+        }
+        if event is .GuideStepChanged { .. } { changes = changes + 1 }
+        if event is .GuideAdvanced { .. } { advances = advances + 1 }
+    }
+    assert overlays == 2
+    assert changes == 2
+    assert advances == 1
+}
+
+test "background mode uses semantic rungs without a lease" {
+    let setup = scene()
+    setup.held_by = .Some("someone-else")
+    setup.steps = [
+        click_save(),
+        protocol.ActionCommand.TypeText { text: "report", target_ref: .Some("n2") },
+        protocol.ActionCommand.OpenApp { app_name: "Notes" },
+        protocol.ActionCommand.Done { summary: "done" },
+    ]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("file the weekly report now", .Background), mut cache)
+    assert trace.status.state == .Completed
+    assert trace.log.len() == 3
+    assert trace.log[0] == "ax_action:n1:AXPress"
+    assert trace.log[1] == "ax_set_value:n2:report"
+    assert trace.log[2] == "open_app:Notes"
+    assert trace.holder == .Some("someone-else")
+}
+
+test "background mode refuses raw hid input" {
+    let setup = scene()
+    setup.steps = [protocol.ActionCommand.Scroll { dy: -100 }]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("look further down the page", .Background), mut cache)
+    assert trace.status.state == .Failed
+    assert trace.log.is_empty()
+}
+
+test "background mode never falls back to hid when ax is unavailable" {
+    let setup = scene()
+    setup.os.ax_supported = false
+    setup.steps = [click_save()]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("press the save control", .Background), mut cache)
+    assert trace.status.state == .Failed
+    assert trace.log.is_empty()
+}
+
+test "drive mode fails cleanly on a lease conflict" {
+    let setup = scene()
+    setup.held_by = .Some("someone-else")
+    setup.steps = [click_save()]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("click Save", .Drive), mut cache)
+    assert trace.status.state == .Failed
+    assert trace.log.is_empty()
+    assert trace.holder == .Some("someone-else")
+}
+
+test "dry run plans one step without mutating" {
+    let cache = SkillCache.new(4)
+    let trace = run_scene(scene(), request("click Save", .DryRun), mut cache)
+    assert trace.status.state == .Completed
+    assert trace.log.is_empty()
+    assert trace.receipts.len() == 1
+    assert trace.receipts[0].phase == .Planned
+    assert cache.lookup("Finder", "click Save").is_none()
+}
+
+test "kill switch cancels before any action" {
+    for mode in [protocol.InputMode.Drive, protocol.InputMode.Background] {
+        let setup = scene()
+        setup.tripped = true
+        let cache = SkillCache.new(4)
+        let trace = run_scene(setup, request("click Save", mode), mut cache)
+        assert trace.status.state == .Cancelled
+        assert trace.status.stop_reason == .Some(.KillSwitch)
+        assert trace.log.is_empty()
+    }
+}
+
+test "destructive shell is denied" {
+    let setup = scene()
+    setup.steps = [protocol.ActionCommand.RunShell { command: "rm -rf /" }]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("tidy up the disk", .Drive), mut cache)
+    assert trace.status.state == .Failed
+    assert trace.status.stop_reason == .Some(.SafetyDenied)
+    assert trace.receipts[0].phase == .Blocked
+    assert trace.log.is_empty()
+    assert trace.holder.is_none()
+}
+
+test "irreversible click waits for confirmation even by raw point" {
+    let setup = scene()
+    setup.os.tree.nodes[0].title = "Delete"
+    setup.steps = [protocol.ActionCommand.Click { point: .Some(protocol.Point { x: 140, y: 116 }) }]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("remove that old thing", .Drive), mut cache)
+    assert trace.status.state == .WaitingConfirmation
+    assert trace.status.stop_reason == .Some(.NeedsHumanInput)
+    assert denial_rule(trace) == "irreversible_ui"
+    assert trace.log.is_empty()
+}
+
+test "typing into a focused secure field is denied" {
+    let setup = scene()
+    setup.os.tree.nodes[1].secure = true
+    setup.os.tree.nodes[1].focused = true
+    setup.steps = [protocol.ActionCommand.TypeText { text: "hunter2" }]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("fill the box", .Drive), mut cache)
+    assert trace.status.stop_reason == .Some(.SafetyDenied)
+    assert trace.log.is_empty()
+}
+
+test "agent message waits for confirmation" {
+    let setup = scene()
+    setup.steps = [protocol.ActionCommand.AgentMessage { app: "codex", text: "hello" }]
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("greet the other agent", .Drive), mut cache)
+    assert trace.status.state == .WaitingConfirmation
+}
+
+test "surface policy deny fails closed" {
+    let setup = scene()
+    setup.deny_surface = true
+    let cache = SkillCache.new(4)
+    let trace = run_scene(setup, request("click Save", .Drive), mut cache)
+    assert trace.status.state == .Failed
+    assert trace.status.stop_reason == .Some(.SafetyDenied)
+    assert trace.log.is_empty()
+}
+
+test "dispatch shield blocks clicks on the hud" {
+    for mode in [protocol.InputMode.Drive, protocol.InputMode.Background] {
+        let setup = scene()
+        setup.shield.add_rect(protocol.Rect.new(90, 90, 100, 60))
+        let cache = SkillCache.new(4)
+        let trace = run_scene(setup, request("click Save", mode), mut cache)
+        assert trace.status.state == .Failed
+        assert trace.status.stop_reason == .Some(.SafetyDenied)
+        assert denial_rule(trace) == "dispatch_shield"
+        assert trace.log.is_empty()
+    }
+}
+
+test "skill cache evicts the oldest and survives save and load" {
+    let cache = SkillCache.new(2)
+    cache.promote("Finder", "one", [click_save()])
+    cache.promote("Finder", "two", [click_save()])
+    cache.promote("Finder", "one", [click_save()])
+    cache.promote("Finder", "three", [click_save()])
+    assert cache.lookup("Finder", "two").is_none()
+    assert cache.lookup("Finder", "three").is_some()
+    provide { std.sys.MemFs } {
+        cache.save_atomic("skills.json")?
+        assert !std.sys.Fs.exists("skills.json.tmp")?
+        let loaded = SkillCache.load("skills.json", 2)
+        assert loaded.lookup("finder", "one") == cache.lookup("Finder", "one")
+        assert loaded.lookup("Finder", "three").is_some()
+        let smaller = SkillCache.load("skills.json", 1)
+        assert smaller.lookup("Finder", "one").is_none()
+        assert smaller.lookup("Finder", "three").is_some()
+        assert SkillCache.load("missing.json", 2).lookup("Finder", "one").is_none()
+        std.sys.write_text("broken.json", "{not json")?
+        assert SkillCache.load("broken.json", 2).lookup("Finder", "one").is_none()
+    }
+}
+
+test "human input broker answers only pending prompts" {
+    let broker = HumanInputBroker.new()
+    defer { HumanInputBroker.close(move broker) }
+    assert !broker.respond("run-1", "early")
+    broker.request("run-1", "2FA code?")
+    assert broker.pending_prompt("run-1") == .Some("2FA code?")
+    assert broker.respond("run-1", "123456")
+    assert broker.pending_prompt("run-1").is_none()
+    assert broker.take_response("run-1") == .Some("123456")
+    assert broker.take_response("run-1").is_none()
+}
+
+test "doctor reports readiness" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Linux)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    provide { execution.MockOsBackend(state), execution.NoopAudioBridge() } {
+        let engines: Vec<protocol.EngineStatus> = [protocol.EngineStatus { id: "e", name: "E", transport: .OpenAiCompat, available: true }]
+        let report = run_doctor(engines, true)
+        assert report.platform == .Linux
+        assert report.ok
+        assert report.overlay_ready
+        assert report.engines.len() == 1
+        assert !report.audio.mic_available
+        assert !run_doctor([], false).ok
+    }
+}

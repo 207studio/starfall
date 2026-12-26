@@ -1,0 +1,115 @@
+namespace runtime
+
+priv fn find_ref(snap: protocol.UiTreeSnapshot, wanted: str) -> Option<protocol.UiNode> {
+    for node in snap.nodes {
+        if node.id == wanted { return .Some(node.clone()) }
+        if node.som_mark is .Some(mark) {
+            if mark == wanted { return .Some(node.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn node_at(snap: protocol.UiTreeSnapshot, p: protocol.Point) -> Option<protocol.UiNode> {
+    let best: Option<protocol.UiNode> = .None
+    let best_area: u64 = 0
+    for node in snap.nodes {
+        if node.bounds.contains(p) && (best.is_none() || node.bounds.area() < best_area) {
+            best_area = node.bounds.area()
+            best = .Some(node.clone())
+        }
+    }
+    best
+}
+
+priv fn focused_node(snap: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
+    for node in snap.nodes {
+        if node.focused { return .Some(node.clone()) }
+    }
+    .None
+}
+
+priv fn explicit_ref(action: protocol.ActionCommand) -> Option<str> {
+    match action {
+        .Click { target_ref, .. } => target_ref.clone(),
+        .TypeText { target_ref, .. } => target_ref.clone(),
+        .Paste { target_ref, .. } => target_ref.clone(),
+        _ => .None,
+    }
+}
+
+priv fn target_node(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
+    if explicit_ref(action) is .Some(wanted) { return find_ref(snap, wanted) }
+    match action {
+        .Click { point, .. } => if point is .Some(p) { node_at(snap, p) } else { .None },
+        .Drag { from, .. } => node_at(snap, from),
+        .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } => focused_node(snap),
+        _ => .None,
+    }
+}
+
+priv fn is_stale_replay(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot) -> bool {
+    let .Some(wanted) = explicit_ref(action) else { return false }
+    find_ref(snap, wanted).is_none()
+}
+
+priv fn canonical_action(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> protocol.ActionCommand {
+    if explicit_ref(action).is_none() { return action.clone() }
+    let .Some(found) = node else { return action.clone() }
+    match action {
+        .Click { point, button, clicks, .. } => protocol.ActionCommand.Click {
+            target_ref: .Some(found.id.clone()),
+            point: point,
+            button: button,
+            clicks: clicks,
+        },
+        .TypeText { text, submit, .. } => protocol.ActionCommand.TypeText {
+            text: text.clone(),
+            target_ref: .Some(found.id.clone()),
+            submit: submit,
+        },
+        .Paste { text, .. } => protocol.ActionCommand.Paste {
+            text: text.clone(),
+            target_ref: .Some(found.id.clone()),
+        },
+        _ => action.clone(),
+    }
+}
+
+priv fn click_point(point: Option<protocol.Point>, node: Option<protocol.UiNode>) -> Option<protocol.Point> {
+    if point is .Some(p) { return .Some(p) }
+    if node is .Some(found) { return .Some(found.bounds.center()) }
+    .None
+}
+
+priv fn touched_points(action: protocol.ActionCommand, node: Option<protocol.UiNode>, mode: protocol.InputMode) -> Vec<protocol.Point> {
+    let points: Vec<protocol.Point> = []
+    match action {
+        .Click { point, .. } => {
+            if click_point(point, node) is .Some(p) { points.push(p) }
+            if mode == protocol.InputMode.Background {
+                if node is .Some(found) { points.push(found.bounds.center()) }
+            }
+        },
+        .TypeText { target_ref, .. } => {
+            if target_ref.is_some() {
+                if node is .Some(found) { points.push(found.bounds.center()) }
+            }
+        },
+        .Paste { target_ref, .. } => {
+            if target_ref.is_some() {
+                if node is .Some(found) { points.push(found.bounds.center()) }
+            }
+        },
+        .Drag { from, to } => {
+            points.push(from)
+            points.push(to)
+        },
+        .Move { point } => points.push(point),
+        .Scroll { point, .. } => {
+            if point is .Some(p) { points.push(p) }
+        },
+        _ => {},
+    }
+    points
+}

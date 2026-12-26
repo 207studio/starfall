@@ -1,0 +1,134 @@
+namespace runtime
+
+priv fn refused(detail: str) -> execution.ExecOutcome {
+    execution.ExecOutcome { ok: false, rung: .AxAction, detail: detail.clone() }
+}
+
+priv fn done_outcome(detail: str) -> execution.ExecOutcome {
+    execution.ExecOutcome { ok: true, rung: .AxAction, detail: detail.clone() }
+}
+
+priv fn semantic(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> execution.ExecOutcome needs { execution.OsBackend } fails { execution.OsError } {
+    match action {
+        .Click { button, clicks, .. } => {
+            let .Some(found) = node else { return refused("background click needs a resolved node") }
+            if clicks != 1 { return refused("background mode has no multi-click rung") }
+            match button {
+                .Left => execution.OsBackend.ax_action(found.id, "AXPress")?,
+                .Right => execution.OsBackend.ax_action(found.id, "AXShowMenu")?,
+                .Middle => refused("background mode has no middle-click rung"),
+            }
+        },
+        .TypeText { text, submit, .. } => {
+            let .Some(found) = node else { return refused("background typing needs a resolved node") }
+            let written = execution.OsBackend.ax_set_value(found.id, text)?
+            if written.ok && submit {
+                execution.OsBackend.ax_action(found.id, "AXConfirm")?
+            } else {
+                written
+            }
+        },
+        .Paste { text, .. } => {
+            let .Some(found) = node else { return refused("background paste needs a resolved node") }
+            execution.OsBackend.ax_set_value(found.id, text)?
+        },
+        _ => refused("background mode refuses raw HID input"),
+    }
+}
+
+priv fn focus_target(target_ref: Option<str>, node: Option<protocol.UiNode>) -> execution.ExecOutcome needs { execution.OsBackend } fails { execution.OsError } {
+    if target_ref.is_none() { return done_outcome("focused") }
+    let .Some(found) = node else { return refused("input target is not resolved") }
+    if found.focused { return done_outcome("focused") }
+    execution.OsBackend.click(found.bounds.center(), .Left, 1)?
+}
+
+priv fn hid(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> execution.ExecOutcome needs { execution.OsBackend } fails { execution.OsError } {
+    match action {
+        .Click { point, button, clicks, .. } => {
+            let .Some(p) = click_point(point, node) else { return refused("click has no point") }
+            execution.OsBackend.click(p, button, clicks)?
+        },
+        .Move { point } => execution.OsBackend.move_cursor(point)?,
+        .Drag { from, to } => execution.OsBackend.drag(from, to)?,
+        .Scroll { dx, dy, point } => execution.OsBackend.scroll(dx, dy, point)?,
+        .TypeText { text, target_ref, submit } => {
+            let focus = focus_target(target_ref, node)?
+            if !focus.ok { return focus }
+            execution.OsBackend.type_text(text, submit)?
+        },
+        .Paste { text, target_ref } => {
+            let focus = focus_target(target_ref, node)?
+            if !focus.ok { return focus }
+            execution.OsBackend.paste(text)?
+        },
+        .KeyCombo { keys } => execution.OsBackend.key_combo(keys)?,
+        _ => refused("unsupported input action"),
+    }
+}
+
+priv fn perform(
+    action: protocol.ActionCommand,
+    node: Option<protocol.UiNode>,
+    mode: protocol.InputMode,
+) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } fails { execution.OsError } {
+    match action {
+        .OpenApp { app_name } => execution.OsBackend.open_app(app_name)?,
+        .OpenUrl { url } => execution.OsBackend.open_url(url)?,
+        .RunShell { command, cwd } => execution.ShellExecutor.run(command, cwd)?,
+        .FillSecret { request } => {
+            let receipt = execution.SecretFiller.fill(request)
+            execution.ExecOutcome { ok: receipt.filled, rung: .AxAttribute, detail: receipt.note.clone() }
+        },
+        .AgentStatus { app } => {
+            let lines: Vec<str> = []
+            for session in execution.PeerAgentBus.list(app)? {
+                lines.push("${session.app}/${session.session_id}: ${session.state}")
+            }
+            done_outcome(std.text.join(lines, "\n"))
+        },
+        .AgentMessage { app, session_id, text, wait_reply } => {
+            let framed = execution.frame_peer_message(text)
+            let reply = execution.PeerAgentBus.send(app, session_id, framed, wait_reply)?
+            done_outcome("untrusted peer reply: ${reply.text}")
+        },
+        .Wait { ms, .. } => {
+            let capped: u64 = if ms > 10000 { 10000 } else { ms }
+            std.sys.Clock.sleep(std.time.millis(capped.to_i64()))
+            done_outcome("waited")
+        },
+        .Done { summary } => done_outcome(summary),
+        .AskUser { prompt, .. } => done_outcome(prompt),
+        .Abort { reason } => refused(reason),
+        _ => if mode == protocol.InputMode.Background { semantic(action, node)? } else { hid(action, node)? },
+    }
+}
+
+priv fn action_name(action: protocol.ActionCommand) -> str {
+    match action {
+        .Click { .. } => "click",
+        .Move { .. } => "move",
+        .Drag { .. } => "drag",
+        .Scroll { .. } => "scroll",
+        .TypeText { .. } => "type_text",
+        .Paste { .. } => "paste",
+        .KeyCombo { .. } => "key_combo",
+        .OpenApp { .. } => "open_app",
+        .OpenUrl { .. } => "open_url",
+        .Wait { .. } => "wait",
+        .RunShell { .. } => "run_shell",
+        .FillSecret { .. } => "fill_secret",
+        .AskUser { .. } => "ask_user",
+        .AgentStatus { .. } => "agent_status",
+        .AgentMessage { .. } => "agent_message",
+        .Done { .. } => "done",
+        .Abort { .. } => "abort",
+    }
+}
+
+priv fn is_replayable(action: protocol.ActionCommand) -> bool {
+    match action {
+        .Click { .. } | .Move { .. } | .Drag { .. } | .Scroll { .. } | .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .OpenApp { .. } | .OpenUrl { .. } | .Wait { .. } => true,
+        .RunShell { .. } | .FillSecret { .. } | .AskUser { .. } | .AgentStatus { .. } | .AgentMessage { .. } | .Done { .. } | .Abort { .. } => false,
+    }
+}

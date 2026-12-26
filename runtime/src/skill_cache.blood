@@ -1,0 +1,95 @@
+namespace runtime
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SkillEntry {
+    pub key: str,
+    pub app_name: str,
+    pub goal: str,
+    pub actions: Vec<protocol.ActionCommand>,
+    pub hits: u64 = 1,
+}
+
+@derive(std.Json)
+struct SkillFile {
+    entries: Vec<SkillEntry> = [],
+}
+
+pub struct SkillCache {
+    entries: Vec<SkillEntry>,
+    max_entries: u64,
+}
+
+pub fn SkillCache.new(max_entries: u64) -> SkillCache {
+    SkillCache { entries: [], max_entries: max_entries }
+}
+
+priv fn skill_key(app_name: str, goal: str) -> str {
+    let app = std.text.lower(app_name.trim())
+    let task = goal.trim()
+    "${app}\n${task}"
+}
+
+pub fn SkillCache.lookup(cache: SkillCache, app_name: str, goal: str) -> Option<SkillEntry> {
+    let key = skill_key(app_name, goal)
+    for entry in cache.entries {
+        if entry.key == key { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn keep_newest(mut cache: SkillCache) {
+    let count = cache.entries.len()
+    if count > cache.max_entries {
+        cache.entries = cache.entries.slice(count - cache.max_entries, count)
+    }
+}
+
+pub fn SkillCache.promote(mut cache: SkillCache, app_name: str, goal: str, actions: Vec<protocol.ActionCommand>) {
+    let key = skill_key(app_name, goal)
+    let hits: u64 = 1
+    let kept: Vec<SkillEntry> = []
+    for entry in cache.entries {
+        if entry.key == key {
+            hits = entry.hits + 1
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    kept.push(SkillEntry {
+        key: key,
+        app_name: app_name.clone(),
+        goal: goal.clone(),
+        actions: actions.clone(),
+        hits: hits,
+    })
+    cache.entries = kept
+    keep_newest(mut cache)
+}
+
+pub fn SkillCache.save_atomic(cache: SkillCache, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(SkillFile { entries: cache.entries.clone() })
+    let staged = "${path}.tmp"
+    std.sys.Fs.write(staged, std.bytes.of_str(text))?
+    std.sys.Fs.rename(staged, path)?
+}
+
+pub fn SkillCache.load(path: str, max_entries: u64) -> SkillCache needs { std.sys.Fs } {
+    let cache = SkillCache.new(max_entries)
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let file = std.json.decode<SkillFile>(text)?
+        cache.entries = file.entries.clone()
+    } catch {
+        std.sys.IoError { .. } => {
+            cache.entries = []
+        },
+        std.Malformed { .. } => {
+            cache.entries = []
+        },
+        std.json.Bad { .. } => {
+            cache.entries = []
+        },
+    }
+    keep_newest(mut cache)
+    cache
+}

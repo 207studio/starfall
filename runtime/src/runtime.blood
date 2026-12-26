@@ -1,5 +1,343 @@
 namespace runtime
 
-pub fn placeholder_ok() -> bool {
-    true
+struct Ending {
+    state: protocol.RunState,
+    reason: protocol.StopReason,
+    summary: str,
+    steps: u32,
+}
+
+priv fn ending(state: protocol.RunState, reason: protocol.StopReason, summary: str, steps: u32) -> Ending {
+    Ending { state: state, reason: reason, summary: summary.clone(), steps: steps }
+}
+
+priv fn failed(summary: str, steps: u32) -> Ending {
+    ending(.Failed, .Error, summary, steps)
+}
+
+priv fn killed(steps: u32) -> Ending {
+    ending(.Cancelled, .KillSwitch, "kill switch tripped", steps)
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+priv fn micros_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start_ns) / 1000
+}
+
+priv fn record(run_id: str, step_index: u32, phase: execution.AuditPhase, summary: str) needs { execution.ReceiptSink, std.sys.Clock } {
+    execution.ReceiptSink.append(execution.AuditReceipt {
+        run_id: run_id.clone(),
+        step_index: step_index,
+        phase: phase,
+        summary: summary.clone(),
+        at_ms: now_ms(),
+    })
+}
+
+priv fn guide(req: protocol.TaskRunRequest, run_id: str, kill_switch: safety.KillSwitch) -> Ending needs { execution.OsBackend, EventSink } {
+    let observed: Result<protocol.DisplayInfo, str> = try {
+        Result.Ok(execution.OsBackend.observe_tree()?.display)
+    } catch {
+        e => Result.Err("observe failed: $e"),
+    }
+    let display = match observed {
+        .Ok(info) => info,
+        .Err(message) => return failed(message, 0),
+    }
+    let count = req.guide_steps.len()
+    let taken: u32 = 0
+    for i in 0..count {
+        if kill_switch.is_tripped() { return killed(taken) }
+        let step = req.guide_steps[i].clone()
+        EventSink.emit(protocol.SessionEvent.Overlay {
+            command: protocol.OverlayCommand.Guide { display: display.bounds(), step: step.clone() },
+        })
+        EventSink.emit(protocol.SessionEvent.GuideStepChanged { run_id: run_id.clone(), step: step.clone() })
+        if i + 1 < count {
+            EventSink.emit(protocol.SessionEvent.GuideAdvanced {
+                run_id: run_id.clone(),
+                from_index: step.index,
+                to_index: req.guide_steps[i + 1].index,
+            })
+        }
+        taken = taken + 1
+    }
+    ending(.Completed, .Completed, "guide completed", taken)
+}
+
+priv fn drive_loop(
+    req: protocol.TaskRunRequest,
+    run_id: str,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    mut cache: SkillCache,
+    started_ns: u64,
+) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+    let history: Vec<str> = []
+    let recorded: Vec<protocol.ActionCommand> = []
+    let cacheable = true
+    let origin_app = ""
+    let previous: Option<protocol.UiTreeSnapshot> = .None
+    let replay: Vec<protocol.ActionCommand> = []
+    let replaying = false
+
+    for step in 0..req.max_steps {
+        if kill_switch.is_tripped() { return killed(step) }
+        let observed: Result<protocol.UiTreeSnapshot, str> = try {
+            Result.Ok(execution.OsBackend.observe_tree()?)
+        } catch {
+            e => Result.Err("observe failed: $e"),
+        }
+        let tree = match observed {
+            .Ok(snapshot) => snapshot.clone(),
+            .Err(message) => return failed(message, step),
+        }
+        let redacted = safety.redact_snapshot(tree)
+        if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+            record(run_id, step, .Blocked, "surface denied")
+            return ending(.Failed, .SafetyDenied, "surface denied by policy", step)
+        }
+        let marked = perception.assign_som_marks(redacted.0)
+        let packet = perception.build_packet(previous, redacted.0, true, 0, redacted.1)
+        previous = .Some(redacted.0.clone())
+
+        if step == 0 {
+            origin_app = tree.app_name.clone()
+            if req.allow_skill_cache {
+                if cache.lookup(tree.app_name, req.goal) is .Some(entry) {
+                    replay = entry.actions.clone()
+                    replaying = !replay.is_empty()
+                }
+            }
+        }
+
+        let chosen: Option<protocol.ActionCommand> = .None
+        let via = "planner"
+        let infer_us: u64 = 0
+        if replaying {
+            let cursor = step.to_u64()
+            if is_stale_replay(replay[cursor], marked.0) {
+                replaying = false
+            } else {
+                chosen = .Some(replay[cursor].clone())
+                via = "skill_cache"
+            }
+        }
+        if chosen.is_none() && step == 0 && req.allow_reflex {
+            if perception.match_reflex(req.goal, marked.0) is .Some(reflex) {
+                chosen = .Some(reflex.clone())
+                via = "reflex"
+            }
+        }
+        if chosen.is_none() {
+            let asked_ns = std.sys.Clock.now()
+            let planned: Result<protocol.ActionCommand, engine.EngineError> = try engine.Planner.plan_step(req.goal, packet, history)
+            infer_us = micros_since(asked_ns)
+            match planned {
+                .Ok(command) => chosen = .Some(command.clone()),
+                .Err(error) => {
+                    if error == engine.EngineError.Cancelled {
+                        return ending(.Cancelled, .UserCancelled, "planner cancelled", step)
+                    }
+                    return failed("planner failed: $error", step)
+                },
+            }
+        }
+        let action = chosen ?? protocol.ActionCommand.Abort { reason: "no action selected" }
+        let name = action_name(action)
+        let node = target_node(action, marked.0)
+
+        EventSink.emit(protocol.SessionEvent.StepPlanned {
+            run_id: run_id.clone(),
+            step_index: step,
+            action: action.clone(),
+            via: via.clone(),
+        })
+
+        let verdict = safety.evaluate(action, node, kill_switch.is_tripped())
+        match verdict.action {
+            .Deny => {
+                EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: run_id.clone(), verdict: verdict.clone() })
+                record(run_id, step, .Blocked, "$name blocked: ${verdict.rule_id}")
+                if verdict.rule_id == "kill_switch" { return killed(step) }
+                return ending(.Failed, .SafetyDenied, verdict.reason, step)
+            },
+            .Confirm => {
+                EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: run_id.clone(), verdict: verdict.clone() })
+                EventSink.emit(protocol.SessionEvent.NeedsHumanInput {
+                    run_id: run_id.clone(),
+                    prompt: verdict.reason.clone(),
+                    reason: verdict.rule_id.clone(),
+                })
+                return ending(.WaitingConfirmation, .NeedsHumanInput, verdict.reason, step)
+            },
+            .Allow => {},
+        }
+
+        for point in touched_points(action, node, req.mode) {
+            if shield.is_shielded(point) {
+                EventSink.emit(protocol.SessionEvent.SafetyDecision {
+                    run_id: run_id.clone(),
+                    verdict: protocol.SafetyVerdict {
+                        action: .Deny,
+                        effect: verdict.effect,
+                        rule_id: "dispatch_shield",
+                        reason: "Target is under a shielded HUD region",
+                    },
+                })
+                record(run_id, step, .Blocked, "$name blocked: dispatch_shield")
+                return ending(.Failed, .SafetyDenied, "target is under a shielded HUD region", step)
+            }
+        }
+
+        if req.mode == protocol.InputMode.DryRun {
+            record(run_id, step, .Planned, "$name via $via")
+            return ending(.Completed, .Completed, "dry run planned $name", step + 1)
+        }
+
+        if action is .AskUser { prompt, reason } {
+            EventSink.emit(protocol.SessionEvent.NeedsHumanInput {
+                run_id: run_id.clone(),
+                prompt: prompt.clone(),
+                reason: reason.clone(),
+            })
+            return ending(.WaitingHumanInput, .NeedsHumanInput, prompt, step)
+        }
+
+        let exec_ns = std.sys.Clock.now()
+        let outcome = try {
+            perform(action, node, req.mode)?
+        } catch {
+            e => refused("$e"),
+        }
+        let exec_us = micros_since(exec_ns)
+
+        EventSink.emit(protocol.SessionEvent.StepExecuted {
+            run_id: run_id.clone(),
+            telemetry: protocol.ActionTelemetry {
+                step_index: step,
+                via: via.clone(),
+                rung: outcome.rung,
+                infer_us: infer_us,
+                exec_us: exec_us,
+                tokens_used: 0,
+                ok: outcome.ok,
+            },
+            detail: outcome.detail.clone(),
+        })
+
+        let target: Option<protocol.Rect> = .None
+        if node is .Some(found) { target = .Some(found.bounds) }
+        let cursor_point: Option<protocol.Point> = .None
+        let ripple = false
+        if action is .Click { point, .. } {
+            cursor_point = click_point(point, node)
+            ripple = outcome.ok
+        }
+        let phase: protocol.OverlayPhase = if replaying { .SkillReplay } else { .Acting }
+        EventSink.emit(protocol.SessionEvent.Overlay {
+            command: protocol.OverlayCommand.Show {
+                display: tree.display.bounds(),
+                window: .Some(tree.window_bounds),
+                target: target,
+                cursor: cursor_point,
+                click_ripple: ripple,
+                phase: phase,
+                label: name.clone(),
+                elapsed_ms: micros_since(started_ns) / 1000,
+            },
+        })
+
+        if !outcome.ok {
+            record(run_id, step, .Failed, "$name failed: ${outcome.detail}")
+            return failed(outcome.detail, step + 1)
+        }
+        record(run_id, step, .Executed, "$name via $via")
+        history.push("$via $name: ${outcome.detail}")
+
+        let finished: Option<str> = .None
+        if action is .Done(summary) {
+            finished = .Some(summary.clone())
+        } else {
+            if !is_replayable(action) { cacheable = false }
+            recorded.push(canonical_action(action, node))
+            if via == "reflex" {
+                finished = .Some("reflex $name completed")
+            } else if replaying && step.to_u64() + 1 == replay.len() {
+                finished = .Some("skill replay completed")
+            }
+        }
+        if finished is .Some(summary) {
+            if req.allow_skill_cache && cacheable && !recorded.is_empty() {
+                cache.promote(origin_app, req.goal, recorded)
+            }
+            return ending(.Completed, .Completed, summary, step + 1)
+        }
+    }
+    ending(.Failed, .MaxSteps, "step budget exhausted", req.max_steps)
+}
+
+priv fn drive_leased(
+    req: protocol.TaskRunRequest,
+    run_id: str,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    mut cache: SkillCache,
+    started_ns: u64,
+) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+    if kill_switch.is_tripped() { return killed(0) }
+    let observed: Result<u32, str> = try {
+        Result.Ok(execution.OsBackend.observe_tree()?.display.id)
+    } catch {
+        e => Result.Err("observe failed: $e"),
+    }
+    let display_id = match observed {
+        .Ok(id) => id,
+        .Err(message) => return failed(message, 0),
+    }
+    let conflict: Option<str> = try {
+        let _ = locks.acquire(display_id, run_id, now_ms())?
+        Option.None
+    } catch {
+        execution.LeaseError.Conflict { current_holder, .. } => Option.Some("display lease held by $current_holder"),
+    }
+    if conflict is .Some(message) { return failed(message, 0) }
+    let result = drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns)
+    let _ = locks.release(display_id, run_id)
+    result
+}
+
+pub fn run_task(
+    req: protocol.TaskRunRequest,
+    run_id: str,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    mut cache: SkillCache,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    EventSink.emit(protocol.SessionEvent.RunStarted { run_id: run_id.clone(), goal: req.goal.clone(), mode: req.mode })
+    let result = if req.mode == protocol.InputMode.Guide {
+        guide(req, run_id, kill_switch)
+    } else if execution.DisplayLockTable.requires_lease(req.mode) {
+        drive_leased(req, run_id, locks, kill_switch, shield, mut cache, started_ns)
+    } else {
+        drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns)
+    }
+    let status = protocol.TaskRunStatus {
+        run_id: run_id.clone(),
+        state: result.state,
+        mode: req.mode,
+        steps_taken: result.steps,
+        max_steps: req.max_steps,
+        stop_reason: .Some(result.reason),
+        summary: result.summary.clone(),
+        elapsed_ms: micros_since(started_ns) / 1000,
+    }
+    EventSink.emit(protocol.SessionEvent.RunFinished { status: status.clone() })
+    status
 }

@@ -1,0 +1,41 @@
+namespace runtime
+
+struct BrokerState {
+    prompts: Map<str, str>,
+    answers: Map<str, str>,
+}
+
+pub struct HumanInputBroker {
+    state: std.sync.Mutex<BrokerState>,
+}
+
+pub fn HumanInputBroker.new() -> HumanInputBroker {
+    HumanInputBroker { state: std.sync.Mutex.new(BrokerState { prompts: Map.new(), answers: Map.new() }) }
+}
+
+pub fn HumanInputBroker.close(move broker: HumanInputBroker) {
+    let _ = std.sync.Mutex.into_inner(move broker.state)
+}
+
+pub fn HumanInputBroker.request(broker: HumanInputBroker, run_id: str, prompt: str) {
+    broker.state.with { mut g =>
+        let _ = g.answers.remove(run_id)
+        g.prompts.insert(run_id.clone(), prompt.clone())
+    }
+}
+
+pub fn HumanInputBroker.respond(broker: HumanInputBroker, run_id: str, answer: str) -> bool {
+    broker.state.with { mut g =>
+        if g.prompts.remove(run_id).is_none() { return false }
+        g.answers.insert(run_id.clone(), answer.clone())
+        true
+    }
+}
+
+pub fn HumanInputBroker.take_response(broker: HumanInputBroker, run_id: str) -> Option<str> {
+    broker.state.with { mut g => g.answers.remove(run_id) }
+}
+
+pub fn HumanInputBroker.pending_prompt(broker: HumanInputBroker, run_id: str) -> Option<str> {
+    broker.state.with { mut g => g.prompts.lookup(run_id) }
+}

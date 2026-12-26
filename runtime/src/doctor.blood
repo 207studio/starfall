@@ -1,0 +1,18 @@
+namespace runtime
+
+pub fn run_doctor(engines: Vec<protocol.EngineStatus>, overlay_ready: bool) -> protocol.DoctorReport needs { execution.OsBackend, execution.AudioBridge } {
+    let permissions = execution.OsBackend.permissions()
+    let engine_ready = false
+    for status in engines {
+        if status.available { engine_ready = true }
+    }
+    let ok = permissions.accessibility && permissions.screen_recording && engine_ready
+    protocol.DoctorReport {
+        platform: execution.OsBackend.platform(),
+        permissions: permissions,
+        engines: engines.clone(),
+        overlay_ready: overlay_ready,
+        audio: execution.AudioBridge.capabilities(),
+        ok: ok,
+    }
+}

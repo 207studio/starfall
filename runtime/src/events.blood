@@ -1,0 +1,11 @@
+namespace runtime
+
+pub shareable service EventSink {
+    fn emit(event: protocol.SessionEvent)
+}
+
+pub layer MemoryEventSink(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>): EventSink {
+    fn emit(event: protocol.SessionEvent) {
+        events.with_mutex { mut g => g.push(event.clone()) }
+    }
+}

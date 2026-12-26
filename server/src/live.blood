@@ -197,7 +197,20 @@ priv const VALUE_SHOWN: u64 = 200
 priv const LABELS_SHOWN: u64 = 5
 
 @derive(std.Json)
+struct SelectedTarget {
+    kind: str = "element",
+    app_name: str = "",
+    window_title: str = "",
+    title: str = "",
+    role: str = "",
+    bounds: protocol.Rect = protocol.Rect { x: 0, y: 0, w: 0, h: 0 },
+    observed_at_ms: i64 = 0,
+    secure: bool = false,
+}
+
+@derive(std.Json)
 struct AskBody {
+    targets: Vec<SelectedTarget> = [],
     text: Option<str> = Option.None,
     goal: Option<str> = Option.None,
     context: Option<execution.CursorElement> = Option.None,
@@ -409,7 +422,64 @@ priv fn region_labels(tree: protocol.UiTreeSnapshot, area: protocol.Rect) -> Vec
     labels
 }
 
-fn question_answer(text: str, context: Option<execution.CursorElement>, area: Option<protocol.Rect>) -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+priv fn target_title(target: SelectedTarget) -> str {
+    if target.secure { return "보안 입력란" }
+    if !target.title.is_empty() { return target.title.clone() }
+    if !target.window_title.is_empty() { return target.window_title.clone() }
+    if target.kind == "region" { "선택한 영역" } else { "선택한 항목" }
+}
+
+priv fn target_line(target: SelectedTarget) -> str {
+    let rect = target.bounds
+    let title = target_title(target)
+    let app = if target.app_name.is_empty() { "화면" } else { target.app_name.clone() }
+    let place = if !target.secure && !target.window_title.is_empty() && target.window_title != title {
+        "${app} · ${target.window_title}"
+    } else {
+        app.clone()
+    }
+    "${place} · ${title} (x=${rect.x}, y=${rect.y}, w=${rect.w}, h=${rect.h})"
+}
+
+fn denied_targets(targets: Vec<SelectedTarget>) -> bool needs { execution.SurfacePolicy } {
+    for target in targets {
+        if execution.SurfacePolicy.check_surface(target.app_name, target.window_title) == execution.SurfaceVerdict.Deny {
+            return true
+        }
+    }
+    false
+}
+
+priv fn selection_answer(tree: protocol.UiTreeSnapshot, targets: Vec<SelectedTarget>) -> Answer {
+    let lines: Vec<str> = []
+    for target in targets {
+        let line = target_line(target)
+        let labels = if target.secure { [] } else { region_labels(tree, target.bounds) }
+        let listed = if labels.is_empty() { "없음" } else { std.text.join(labels, ", ") }
+        lines.push("${line} — 화면에 보이는 항목: ${listed}")
+    }
+    let first = targets[0].clone()
+    answer(std.json.encode(AskReply {
+        kind: "answer",
+        answer: std.text.join(lines, "\n"),
+        context: execution.CursorElement {
+            app_name: first.app_name.clone(),
+            window_title: first.window_title.clone(),
+            title: target_title(first),
+            role: if first.role.is_empty() { first.kind.clone() } else { first.role.clone() },
+            bounds: first.bounds,
+            secure: first.secure,
+        },
+    }))
+}
+
+fn question_answer(text: str, context: Option<execution.CursorElement>, area: Option<protocol.Rect>, targets: Vec<SelectedTarget>) -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+    if !targets.is_empty() {
+        return match visible_tree() {
+            .Ok(tree) => selection_answer(tree, targets),
+            .Err(refused) => refused,
+        }
+    }
     if area is .Some(rect) {
         if rect.w > 0 && rect.h > 0 {
             match visible_tree() {
@@ -478,13 +548,19 @@ priv fn guide_target(text: str, tree: protocol.UiTreeSnapshot) -> Vec<protocol.G
     steps
 }
 
-fn ask_request(text: str, area: Option<protocol.Rect>) -> Result<protocol.TaskRunRequest, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
+fn ask_request(text: str, area: Option<protocol.Rect>, targets: Vec<SelectedTarget>) -> Result<protocol.TaskRunRequest, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
     let mode = classify_auto_mode(text)
     let steps: Vec<protocol.GuideStep> = []
     if mode == protocol.InputMode.Guide {
         match visible_tree() {
             .Ok(tree) => steps = guide_target(text, tree),
             .Err(refused) => return Result.Err(refused),
+        }
+        if steps.is_empty() && !targets.is_empty() {
+            let first = targets[0].clone()
+            if first.bounds.w > 0 && first.bounds.h > 0 {
+                steps.push(protocol.GuideStep { index: 0, total: 1, rect: first.bounds, title: target_title(first), hint: "선택한 대상을 확인해 주세요." })
+            }
         }
         if steps.is_empty() {
             if area is .Some(rect) {
@@ -494,7 +570,12 @@ fn ask_request(text: str, area: Option<protocol.Rect>) -> Result<protocol.TaskRu
             }
         }
     }
-    let goal = if area is .Some(rect) {
+    let goal = if !targets.is_empty() {
+        let lines: Vec<str> = []
+        for target in targets { lines.push(target_line(target)) }
+        let listed = std.text.join(lines, "\n")
+        "[선택 대상]\n${listed}\n${text}"
+    } else if area is .Some(rect) {
         if rect.w > 0 && rect.h > 0 {
             "[선택한 화면 영역: x=${rect.x}, y=${rect.y}, w=${rect.w}, h=${rect.h}] ${text}"
         } else {

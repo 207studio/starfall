@@ -53,6 +53,7 @@ struct ExecOutcome: Codable, Equatable {
 }
 
 enum OsBridge {
+    static let inputMarker: Int64 = 0x5354415246414C4C
     static let commands = ["permissions", "observe", "open-app"]
 
     static func run(_ arguments: [String]) -> Int32 {

@@ -138,6 +138,7 @@ enum Input {
     static func post(_ event: CGEvent?, flags: CGEventFlags = []) -> Bool {
         guard let event else { return false }
         event.flags = flags
+        event.setIntegerValueField(.eventSourceUserData, value: OsBridge.inputMarker)
         event.post(tap: .cghidEventTap)
         usleep(8_000)
         return true

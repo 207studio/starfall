@@ -788,6 +788,9 @@ test "cursor context never leaks secure values from the tree or the bridge" {
             assert !seen.contains("hunter2")
             assert !seen.contains("tree-secret")
             assert !seen.contains("tree-title")
+            let selected = body_of(posted("/v1/starfall/ask", r#"{"text":"이거 뭐야?","targets":[{"kind":"region","bounds":{"x":10,"y":20,"w":30,"h":40}},{"title":"private-title","secure":true}]}"#))
+            assert selected.contains("보안 입력란")
+            assert !selected.contains("tree-title") && !selected.contains("tree-secret") && !selected.contains("private-title")
             let answered_body = body_of(posted("/v1/starfall/ask", r#"{"text":"이거 뭐야?"}"#))
             assert answered_body.contains(r#""kind":"answer""#)
             assert !answered_body.contains("tree-secret")
@@ -838,6 +841,14 @@ test "ask answers screen questions without acting and runs commands" {
         assert bare.contains("Save, Search")
         assert clicks(state).is_empty()
 
+        let multi = body_of(posted("/v1/starfall/ask", r#"{"text":"이거 뭐야?","region":{"x":0,"y":0,"w":10,"h":10},"targets":[{"app_name":"Finder","title":"First","bounds":{"x":99,"y":99,"w":2,"h":2},"observed_at_ms":1740000000123},{"kind":"region","bounds":{"x":201,"y":101,"w":10,"h":10},"display":{"x":0,"y":0,"w":1440,"h":900}}]}"#))
+        assert multi.contains("Finder · First (x=99, y=99, w=2, h=2) — 화면에 보이는 항목: Save")
+        assert multi.contains("선택한 영역 (x=201, y=101, w=10, h=10) — 화면에 보이는 항목: Search")
+        let overlap = body_of(posted("/v1/starfall/ask", r#"{"text":"이거 뭐야?","targets":[],"region":{"x":179,"y":100,"w":21,"h":2}}"#))
+        assert overlap.contains("Save")
+        assert !overlap.contains("Search")
+        assert clicks(state).is_empty()
+
         let unnamed = status_of(posted("/v1/starfall/ask", r#"{"text":"어디서 켜?"}"#))
         assert unnamed.mode == protocol.InputMode.Guide
         assert unnamed.summary.contains("찾지 못했어요")
@@ -848,6 +859,13 @@ test "ask answers screen questions without acting and runs commands" {
         assert named.summary.contains("Save")
         assert sent(driver).len() == 1
         assert sent(driver)[0].contains("Save")
+        assert clicks(state).is_empty()
+
+        let selected = status_of(posted("/v1/starfall/ask", r#"{"text":"어디서 켜?","targets":[{"title":"First","bounds":{"x":22,"y":44,"w":88,"h":99}},{"title":"Second"}]}"#))
+        assert selected.mode == protocol.InputMode.Guide
+        assert selected.summary.contains("First")
+        assert sent(driver).len() == 2
+        assert sent(driver)[1].contains(r#""x":22"#)
         assert clicks(state).is_empty()
 
         let scrolled = status_of(posted("/v1/starfall/ask", r#"{"goal":"scroll down"}"#))
@@ -894,8 +912,40 @@ test "denied surfaces are refused by cursor context and ask" {
     } {
         assert http.call_exchange(http.TestReq.get("/v1/starfall/cursor-context")).status == 403
         assert posted("/v1/starfall/ask", r#"{"text":"이거 뭐야?"}"#).status == 403
+        assert posted("/v1/starfall/ask", r#"{"text":"scroll down","targets":[{"app_name":"Vault"}]}"#).status == 403
         assert posted("/v1/starfall/ask", r#"{"text":"뭐야","context":{"app_name":"Vault","title":"Key"}}"#).status == 403
         assert posted("/v1/starfall/ask", r#"{"text":"Save 어디 있어?"}"#).status == 403
+    }
+}
+
+test "ask includes all targets in drive and guide goals without overriding named matches" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    provide { execution.MockOsBackend(state), execution.AllowAllSurfacePolicy() } {
+        let targets: Vec<SelectedTarget> = [
+            SelectedTarget { app_name: "Finder", title: "First", bounds: protocol.Rect.new(-10, 20, 50, 60) },
+            SelectedTarget { window_title: "Second", bounds: protocol.Rect.new(80, 40, 20, 10) },
+        ]
+        for text in ["scroll down", "어디서 켜?", "Save 어디 있어?"] {
+            match ask_request(text, .None, targets) {
+                .Ok(request) => {
+                    assert request.goal.contains("Finder · First (x=-10, y=20, w=50, h=60)")
+                    assert request.goal.contains("Second (x=80, y=40, w=20, h=10)")
+                    assert request.goal.contains(text)
+                    if text == "scroll down" {
+                        assert request.mode == protocol.InputMode.Drive && request.guide_steps.is_empty()
+                    } else {
+                        assert request.mode == protocol.InputMode.Guide && request.guide_steps.len() == 1
+                        if text.contains("Save") {
+                            assert request.guide_steps[0].title == "Save"
+                        } else {
+                            assert request.guide_steps[0].rect.x == -10
+                        }
+                    }
+                },
+                .Err(_) => assert false,
+            }
+        }
     }
 }
 

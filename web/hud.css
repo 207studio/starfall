@@ -114,14 +114,19 @@ html, body {
 .ask-actions .btn-no { background: rgb(var(--ink-rgb) / 0.08); }
 
 .attach-pills {
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px;
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
 }
-.attach-pills:not(:has(> :not([hidden]))) { display: none; }
+.attach-pills::-webkit-scrollbar { display: none; }
+.attach-pills:empty { display: none; }
 
 .att-pill {
+  flex-shrink: 0;
   height: 30px;
   padding: 0 6px 0 10px;
   border-radius: 15px;
@@ -138,7 +143,6 @@ html, body {
   box-shadow: inset 0 0 0 0.5px var(--line), var(--glass-shadow);
 }
 .att-pill.pinned { box-shadow: inset 0 0 0 1.5px var(--me), var(--glass-shadow); }
-.ctx-icon { width: 15px; height: 15px; flex-shrink: 0; display: grid; }
 .ctx-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .att-pill .x-btn {
   width: 18px;
@@ -188,6 +192,7 @@ html, body {
   outline: none;
   user-select: text;
 }
+.bar:has(.field-input:focus) { outline: 2px solid var(--me); outline-offset: 1px; }
 .field-input::placeholder { color: var(--muted); }
 
 .lens-btn {

@@ -14,15 +14,13 @@
         <button class="btn-yes" id="confirm-yes" type="button">네, 진행할게요</button>
         <button class="btn-no" id="confirm-no" type="button">아니요</button>
       </div>
+      <div class="ask-actions" id="run-actions" hidden>
+        <button class="btn-no" id="wait-cancel" type="button">취소</button>
+        <button class="btn-yes" id="pause-resume" type="button">다시 확인 후 재개</button>
+      </div>
     </section>
 
-    <div class="attach-pills">
-      <div class="att-pill" id="ctx-chip" hidden>
-        <span class="ctx-icon" id="ctx-icon" aria-hidden="true"></span>
-        <span class="ctx-label" id="ctx-label"></span>
-        <button class="x-btn" id="ctx-clear" type="button" title="대상 빼기" aria-label="대상 빼기">✕</button>
-      </div>
-    </div>
+    <div class="attach-pills" id="ctx-chips" aria-label="선택 대상"></div>
 
     <form class="bar hud-bar" id="pill-form">
       <div class="face-host" id="bar-face" aria-hidden="true">

@@ -10,81 +10,64 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.runs_on }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runs_on: [self-hosted, macOS, mac-mini]
-            ext: ""
-            archive: tar.gz
-          - target: x86_64-unknown-linux-gnu
-            runs_on: ubuntu-latest
-            ext: ""
-            archive: tar.gz
-          - target: x86_64-pc-windows-msvc
-            runs_on: [self-hosted, Windows, workstation]
-            ext: ".exe"
-            archive: zip
+  build-macos:
+    name: Build (aarch64-apple-darwin)
+    runs-on: [self-hosted, macOS, mac-mini]
     steps:
       - uses: actions/checkout@v7
-      - uses: 207studio-oss/houston@v1
-        with:
-          cache-key: starfall-release-${{ matrix.target }}
-          cap: 3G
-          max-sessions: "1"
-          min-free-disk: "1G"
-          fast-linker: ${{ runner.os != 'macOS' && 'true' || 'false' }}
-          remote-url: ${{ vars.HSTN_REMOTE_URL }}
-          remote-token: ${{ secrets.HSTN_REMOTE_TOKEN }}
-          remote-write: "1"
-      - name: Install Linux GUI system libraries
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev libwayland-dev
-      - name: Build release binaries
+      - name: Build Starfall Blood CLI & macOS native shell
         shell: bash
         run: |
           set -euo pipefail
-          hstn cargo build --release --locked -p sf-cli -p sf-overlay -p sf-hud
-      - name: Package release bundle
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          EXT: ${{ matrix.ext }}
-          ARCHIVE: ${{ matrix.archive }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          tag="${REF_NAME}"
-          stage="dist/starfall-${tag}-${TARGET}"
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          vein blood pkg fetch
+          mkdir -p .blood/bin
+          vein blood build cli -o .blood/bin/starfall
+          (cd platforms/macos && ./build.sh)
+          tag="${GITHUB_REF_NAME}"
+          stage="dist/starfall-${tag}-aarch64-apple-darwin"
           mkdir -p "$stage"
-          cp "target/release/starfall${EXT}" "$stage/"
-          cp "target/release/starfall-overlay${EXT}" "$stage/"
-          cp "target/release/starfall-hud${EXT}" "$stage/"
+          cp .blood/bin/starfall "$stage/"
+          cp platforms/macos/build/starfall-overlay "$stage/"
+          cp platforms/macos/build/starfall-hud "$stage/"
+          cp -r web "$stage/web"
           cp LICENSE README.md "$stage/"
-
-          "$stage/starfall${EXT}" --help >/dev/null
-
-          if [[ "$ARCHIVE" == "tar.gz" ]]; then
-            tar -czf "dist/starfall-${tag}-${TARGET}.tar.gz" -C dist "starfall-${tag}-${TARGET}"
-          else
-            STAGE_DIR="$stage" ZIP_PATH="dist/starfall-${tag}-${TARGET}.zip" \
-              pwsh -NoProfile -Command 'Compress-Archive -Force -Path $env:STAGE_DIR -DestinationPath $env:ZIP_PATH'
-          fi
+          "$stage/starfall" version >/dev/null
+          tar -czf "dist/starfall-${tag}-aarch64-apple-darwin.tar.gz" -C dist "starfall-${tag}-aarch64-apple-darwin"
       - uses: actions/upload-artifact@v7
         with:
-          name: starfall-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
+          name: starfall-aarch64-apple-darwin
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build (x86_64-pc-windows-msvc)
+    runs-on: [self-hosted, Windows, workstation]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build Windows native shell & overlay
+        shell: pwsh
+        run: |
+          Set-Location platforms/windows
+          .\build.ps1
+          Set-Location ../..
+          $tag = $env:GITHUB_REF_NAME
+          $stage = "dist/starfall-$tag-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item platforms/windows/build/starfall-overlay.exe $stage/
+          Copy-Item platforms/windows/build/starfall-hud.exe $stage/
+          Copy-Item -Recurse web "$stage/web"
+          Copy-Item LICENSE, README.md $stage/
+          Compress-Archive -Force -Path $stage -DestinationPath "dist/starfall-$tag-x86_64-pc-windows-msvc.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: starfall-x86_64-pc-windows-msvc
+          path: dist/*.zip
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-macos, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

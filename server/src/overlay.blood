@@ -45,7 +45,7 @@ pub fn OverlayDriver.sent_lines(driver: OverlayDriver) -> Vec<str> {
     driver.lines.with { mut g => g.clone() }
 }
 
-priv fn overlay_disabled() -> bool needs { std.sys.Env } {
+fn overlay_disabled() -> bool needs { std.sys.Env } {
     std.sys.Env.var("STARFALL_NO_OVERLAY") == .Some("1")
 }
 
@@ -87,6 +87,10 @@ priv fn write_child(mut slot: Option<std.sys.IoChild>, bin: str, line: str) -> b
 
 pub fn OverlayDriver.send_command(driver: OverlayDriver, cmd: protocol.OverlayCommand) -> bool needs { std.sys.Env, std.sys.Process } {
     if overlay_disabled() { return false }
+    deliver(driver, cmd)
+}
+
+fn deliver(driver: OverlayDriver, cmd: protocol.OverlayCommand) -> bool needs { std.sys.Process } {
     let line = encode_overlay_ndjson(cmd)
     match driver.sink {
         .Noop => false,

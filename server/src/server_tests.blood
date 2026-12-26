@@ -323,6 +323,8 @@ test "http routes serve health, doctor, observe, run, events, mode and stop" {
         runtime.MemoryEventSink(events),
         std.sys.Clock.Fixed,
         std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
         StarfallRoutes(ServerConfig {}, move locks, move kill, events),
     } {
         for prefix in ["", "/v1/starfall"] {
@@ -377,6 +379,8 @@ test "http refuses foreign hosts, origins and non-loopback configs without actin
         runtime.MemoryEventSink(events),
         std.sys.Clock.Fixed,
         std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
         StarfallRoutes(ServerConfig {}, move locks, move kill, events),
     } {
         let body = r#"{"goal":"click Save"}"#
@@ -405,6 +409,8 @@ test "http refuses foreign hosts, origins and non-loopback configs without actin
         runtime.MemoryEventSink(other_events),
         std.sys.Clock.Fixed,
         std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
         StarfallRoutes(ServerConfig { host: "0.0.0.0" }, move other_locks, move other_kill, other_events),
     } {
         assert http.call_exchange(http.TestReq.get("/health")).status == 403
@@ -448,6 +454,8 @@ test "static files come only from the web directory" {
         runtime.MemoryEventSink(events),
         std.sys.Clock.Fixed,
         std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
         StarfallRoutes(ServerConfig { web_dir: dir }, move locks, move kill, events),
     } {
         let css = http.call_exchange(http.TestReq.get("/hud.css"))
@@ -456,4 +464,227 @@ test "static files come only from the web directory" {
         assert http.call_exchange(http.TestReq.get("/hud.js")).status == 404
         assert http.call_exchange(http.TestReq.get("/%2e%2e/etc/passwd")).status == 404
     }
+}
+
+priv layer LogShell(state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>): execution.ShellExecutor {
+    fn run(command: str, _cwd: Option<str>) -> execution.ExecOutcome fails { execution.OsError } {
+        state.with_mutex { mut g => g.log.push("shell:${command}") }
+        execution.ExecOutcome { ok: true, rung: .AxAction, detail: "ran" }
+    }
+}
+
+priv fn sent(driver: std.sync.Shared<OverlayDriver>) -> Vec<str> {
+    driver.with { owned => owned.sent_lines() }
+}
+
+priv fn posted(path: str, body: str) -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(http.TestReq.post(path).body_json(body))
+}
+
+priv fn status_of(response: http.TestRes) -> protocol.TaskRunStatus {
+    try {
+        std.json.decode<protocol.TaskRunStatus>(body_of(response))?
+    } catch {
+        std.json.Bad { .. } => protocol.TaskRunStatus { run_id: "", state: .Idle, mode: .Drive },
+    }
+}
+
+priv fn run_goal(mode: str) -> protocol.TaskRunStatus needs { http.Exchange } {
+    status_of(posted("/v1/starfall/run", "{\"goal\":\"tidy things up\",\"mode\":\"${mode}\"}"))
+}
+
+priv fn decide(run_id: str, approve: bool) -> http.TestRes needs { http.Exchange } {
+    posted("/v1/starfall/approve", "{\"run_id\":\"${run_id}\",\"approve\":${approve}}")
+}
+
+test "confirmed actions queue until approved, rejected or stopped" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let driver = std.sync.Shared.new(OverlayDriver.buffer())
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([
+            protocol.ActionCommand.RunShell { command: "one" },
+            protocol.ActionCommand.RunShell { command: "two" },
+            protocol.ActionCommand.RunShell { command: "three" },
+            protocol.ActionCommand.RunShell { command: "four" },
+        ]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallDrivenRoutes(ServerConfig {}, move locks, move kill, events, driver),
+    } {
+        let first = run_goal("drive")
+        assert first.state == protocol.RunState.WaitingConfirmation
+        let listed = fetched(http.TestReq.get("/v1/starfall/approvals"))
+        assert listed.contains(first.run_id)
+        assert listed.contains("shell_command")
+        assert clicks(state).is_empty()
+        assert posted("/v1/starfall/respond", "{\"run_id\":\"${first.run_id}\",\"answer\":\"yes\"}").status == 409
+        let approved = status_of(decide(first.run_id, true))
+        assert approved.state == protocol.RunState.Completed
+        assert clicks(state) == ["shell:one"]
+        assert fetched(http.TestReq.get("/v1/starfall/approvals")) == "[]"
+        assert decide(first.run_id, true).status == 404
+
+        let second = run_goal("drive")
+        let rejected = status_of(decide(second.run_id, false))
+        assert rejected.state == protocol.RunState.Cancelled
+        assert clicks(state).len() == 1
+
+        let third = run_goal("dry_run")
+        let planned = status_of(decide(third.run_id, true))
+        assert planned.mode == protocol.InputMode.DryRun
+        assert planned.summary.contains("dry run")
+        assert clicks(state).len() == 1
+
+        let fourth = run_goal("drive")
+        assert posted("/v1/starfall/stop", "{}").status == 200
+        assert decide(fourth.run_id, true).status == 404
+        assert clicks(state).len() == 1
+        assert posted("/v1/starfall/approve", "{}").status == 400
+    }
+    provide { std.sys.SystemProcess } { release_driver(move driver) }
+}
+
+test "a pending question accepts one answer" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let driver = std.sync.Shared.new(OverlayDriver.buffer())
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([protocol.ActionCommand.AskUser { prompt: "which file?" }]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallDrivenRoutes(ServerConfig {}, move locks, move kill, events, driver),
+    } {
+        let asked = run_goal("drive")
+        assert asked.state == protocol.RunState.WaitingHumanInput
+        let body = "{\"run_id\":\"${asked.run_id}\",\"answer\":\"notes.txt\"}"
+        let reply = posted("/v1/starfall/respond", body)
+        assert reply.status == 200
+        assert body_of(reply) == "{\"ok\":true,\"run_id\":\"${asked.run_id}\"}"
+        assert posted("/v1/starfall/respond", body).status == 404
+        assert posted("/v1/starfall/respond", "{}").status == 400
+    }
+    provide { std.sys.SystemProcess } { release_driver(move driver) }
+}
+
+test "audio sources report and toggle their enabled state" {
+    let ring = std.sync.Shared.new(std.sync.Mutex.new(execution.AudioRingState { mic_enabled: false, loopback_enabled: false, segments: [] }))
+    defer { std.sync.Shared.release_mutex(move ring) }
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let driver = std.sync.Shared.new(OverlayDriver.buffer())
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.LocalAudioBridge(ring, protocol.AudioCapabilities { mic_available: true }),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallDrivenRoutes(ServerConfig {}, move locks, move kill, events, driver),
+    } {
+        let before = fetched(http.TestReq.get("/v1/starfall/audio"))
+        assert before.contains("\"mic_available\":true")
+        assert before.contains("\"mic_enabled\":false")
+        assert before.contains("\"loopback_enabled\":false")
+        let on = posted("/v1/starfall/audio", "{\"source\":\"mic\",\"enabled\":true}")
+        assert on.status == 200
+        assert body_of(on).contains("\"mic_enabled\":true")
+        assert fetched(http.TestReq.get("/v1/starfall/audio")).contains("\"mic_enabled\":true")
+        let denied = posted("/v1/starfall/audio", "{\"source\":\"system_loopback\",\"enabled\":true}")
+        assert denied.status == 501
+        assert body_of(denied).contains("error")
+        assert posted("/v1/starfall/audio", "{\"source\":\"mic\"}").status == 400
+    }
+    provide { std.sys.SystemProcess } { release_driver(move driver) }
+}
+
+test "overlay commands and guide runs reach the overlay driver" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let driver = std.sync.Shared.new(OverlayDriver.buffer())
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallDrivenRoutes(ServerConfig {}, move locks, move kill, events, driver),
+    } {
+        for body in [
+            r#"{"type":"summon"}"#,
+            r#"{"type":"guide","display":{"x":0,"y":0,"w":9,"h":9},"step":{"index":0,"total":1,"rect":{"x":1,"y":2,"w":3,"h":4},"title":"Save","hint":"Press"}}"#,
+            r#"{"type":"dismiss"}"#,
+        ] {
+            let response = posted("/v1/starfall/overlay", body)
+            assert response.status == 200
+            assert body_of(response) == r#"{"ok":true,"sent":true}"#
+        }
+        assert posted("/v1/starfall/overlay", r#"{"type":"explode"}"#).status == 400
+        assert sent(driver).len() == 3
+        assert fetched(http.TestReq.get("/v1/starfall/events")).contains("overlay")
+        let guided = posted("/v1/starfall/run", r#"{"goal":"save","mode":"guide","guide_steps":[{"index":0,"total":1,"rect":{"x":1,"y":2,"w":3,"h":4},"title":"Run step","hint":"Press"}]}"#)
+        assert guided.status == 200
+        assert sent(driver).len() == 4
+        assert sent(driver)[3].contains("Run step")
+    }
+    provide { std.sys.SystemProcess } { release_driver(move driver) }
 }

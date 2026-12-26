@@ -1,0 +1,194 @@
+namespace server
+
+struct Session {
+    state: std.sync.Mutex<RouteState>,
+    modes: std.sync.Mutex<Map<str, protocol.InputMode>>,
+    approvals: runtime.ApprovalQueue,
+    broker: runtime.HumanInputBroker,
+}
+
+fn Session.new() -> Session {
+    Session {
+        state: std.sync.Mutex.new(RouteState {
+            cache: runtime.SkillCache.new(SKILL_CACHE_ENTRIES),
+            loaded: false,
+            mode: protocol.InputMode.Drive,
+            runs: 0,
+        }),
+        modes: std.sync.Mutex.new(Map.new()),
+        approvals: runtime.ApprovalQueue.new(),
+        broker: runtime.HumanInputBroker.new(),
+    }
+}
+
+fn config_driver(config: ServerConfig) -> std.sync.Shared<OverlayDriver> {
+    std.sync.Shared.new(OverlayDriver.from_bin(config.overlay_bin))
+}
+
+fn release_driver(move driver: std.sync.Shared<OverlayDriver>) needs { std.sys.Process } {
+    std.sync.Shared.release_with(move driver) { move owned => owned.close() }
+}
+
+layer OverlayForwarder(driver: std.sync.Shared<OverlayDriver>, muted: bool): runtime.EventSink needs { runtime.EventSink, std.sys.Process } {
+    fn emit(event: protocol.SessionEvent) {
+        runtime.EventSink.emit(event.clone())
+        if event is .Overlay { command } {
+            if !muted {
+                let _ = driver.with { owned => deliver(owned, command) }
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+struct ApproveBody {
+    run_id: str,
+    approve: bool,
+    mode: Option<protocol.InputMode> = Option.None,
+}
+
+@derive(std.Json)
+struct RespondBody {
+    run_id: str,
+    answer: str,
+}
+
+@derive(std.Json)
+struct RespondReply {
+    ok: bool,
+    run_id: str,
+}
+
+@derive(std.Json)
+struct OverlayReply {
+    ok: bool,
+    sent: bool,
+}
+
+@derive(std.Json)
+struct AudioToggle {
+    source: protocol.AudioSourceKind,
+    enabled: bool,
+}
+
+@derive(std.Json)
+struct AudioStatus {
+    mic_available: bool,
+    loopback_available: bool,
+    local_stt_ready: bool,
+    mic_enabled: bool,
+    loopback_enabled: bool,
+    @std.Json(omit_empty: true) note: Option<str> = Option.None,
+}
+
+fn approve_body(req: http.Request) -> Option<ApproveBody> {
+    try {
+        .Some(std.json.decode_bytes<ApproveBody>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn respond_body(req: http.Request) -> Option<RespondBody> {
+    try {
+        .Some(std.json.decode_bytes<RespondBody>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn audio_toggle(req: http.Request) -> Option<AudioToggle> {
+    try {
+        .Some(std.json.decode_bytes<AudioToggle>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn overlay_command(req: http.Request) -> Option<protocol.OverlayCommand> {
+    try {
+        .Some(std.json.decode_bytes<protocol.OverlayCommand>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn Session.close(move session: Session) {
+    let Session { state, modes, approvals, broker } = move session
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move modes)
+    runtime.ApprovalQueue.close(move approvals)
+    runtime.HumanInputBroker.close(move broker)
+}
+
+fn drop_prompt(broker: runtime.HumanInputBroker, run_id: str) {
+    if broker.respond(run_id, "") {
+        let _ = broker.take_response(run_id)
+    }
+}
+
+fn take_mode(session: Session, run_id: str) -> protocol.InputMode {
+    let stored: Option<protocol.InputMode> = session.modes.with { mut g => g.remove(run_id) }
+    stored ?? protocol.InputMode.Drive
+}
+
+fn approve_answer(
+    session: Session,
+    body: ApproveBody,
+    kill_switch: safety.KillSwitch,
+) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, runtime.EventSink, std.sys.Clock } {
+    let .Some(pending) = session.approvals.take(body.run_id) else { return refusal(404, "no pending approval for run") }
+    drop_prompt(session.broker, body.run_id)
+    let original = take_mode(session, body.run_id)
+    let mode = body.mode ?? original
+    let status = if body.approve {
+        runtime.execute_approved(pending, mode, kill_switch, runtime.DispatchShield.new())
+    } else {
+        runtime.reject_approval(pending)
+    }
+    status.mode = mode
+    answer(std.json.encode(status))
+}
+
+fn cancel_pending(session: Session) needs { execution.ReceiptSink, runtime.EventSink, std.sys.Clock } {
+    for waiting in session.approvals.list() {
+        if session.approvals.take(waiting.run_id) is .Some(pending) {
+            drop_prompt(session.broker, waiting.run_id)
+            let _ = take_mode(session, waiting.run_id)
+            let _ = runtime.reject_approval(pending)
+        }
+    }
+}
+
+fn respond_answer(session: Session, body: RespondBody) -> Answer {
+    if session.approvals.get(body.run_id).is_some() { return refusal(409, "run is waiting for approval") }
+    if !session.broker.respond(body.run_id, body.answer) { return refusal(404, "no pending question for run") }
+    answer(std.json.encode(RespondReply { ok: true, run_id: body.run_id.clone() }))
+}
+
+fn overlay_answer(driver: std.sync.Shared<OverlayDriver>, command: protocol.OverlayCommand) -> Answer needs { runtime.EventSink, std.sys.Env, std.sys.Process } {
+    runtime.EventSink.emit(protocol.SessionEvent.Overlay { command: command.clone() })
+    answer(std.json.encode(OverlayReply { ok: true, sent: driver.with { owned => owned.send_command(command) } }))
+}
+
+fn audio_answer() -> Answer needs { execution.AudioBridge } {
+    let caps = execution.AudioBridge.capabilities()
+    answer(std.json.encode(AudioStatus {
+        mic_available: caps.mic_available,
+        loopback_available: caps.loopback_available,
+        local_stt_ready: caps.local_stt_ready,
+        mic_enabled: execution.AudioBridge.is_enabled(.Mic),
+        loopback_enabled: execution.AudioBridge.is_enabled(.SystemLoopback),
+        note: caps.note.clone(),
+    }))
+}
+
+fn audio_set_answer(toggle: AudioToggle) -> Answer needs { execution.AudioBridge } {
+    try {
+        execution.AudioBridge.set_enabled(toggle.source, toggle.enabled)?
+        audio_answer()
+    } catch {
+        execution.OsError.Unsupported { detail } => refusal(501, detail),
+        e => refusal(400, "audio toggle failed: $e"),
+    }
+}

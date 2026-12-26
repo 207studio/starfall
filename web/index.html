@@ -16,7 +16,7 @@
       </div>
       <input
         id="goal-input"
-        class="goal-input"
+        class="text-input"
         type="text"
         placeholder="Ask Starfall to act or guide..."
         autocomplete="off"
@@ -31,10 +31,43 @@
       <button id="run-btn" class="action-btn primary" type="button">Run</button>
       <button id="stop-btn" class="action-btn danger hidden" type="button">Stop</button>
     </header>
-    <section class="status-row" id="status-row">
+    <section class="status-row">
       <span class="phase-pill" id="phase-pill">Idle</span>
-      <span class="status-text" id="status-text">Ready</span>
-      <span class="voice-dot hidden" id="voice-dot" title="Voice active"></span>
+      <span class="status-text" id="status-text" aria-live="polite">Ready</span>
+    </section>
+    <section class="status-row">
+      <button class="chip health" id="health-pill" type="button">
+        <span class="dot" id="health-dot"></span>
+        <span class="chip-label" id="health-label">Checking...</span>
+      </button>
+      <span class="spacer"></span>
+      <button class="chip" id="mic-btn" type="button" data-source="mic" aria-pressed="false">
+        <span class="dot"></span>Mic
+      </button>
+      <button class="chip" id="loopback-btn" type="button" data-source="system_loopback" aria-pressed="false">
+        <span class="dot"></span>System
+      </button>
+    </section>
+    <section class="card hidden" id="guide-card">
+      <div class="card-row">
+        <span class="phase-pill" id="guide-count">Guide</span>
+        <span class="card-title" id="guide-title"></span>
+        <button class="action-btn ghost" id="guide-dismiss" type="button">Dismiss</button>
+      </div>
+      <progress id="guide-progress" max="1" value="0"></progress>
+      <p class="card-text" id="guide-hint"></p>
+    </section>
+    <section class="card hidden" id="prompt-card" role="alertdialog" aria-labelledby="prompt-text">
+      <p class="card-text strong" id="prompt-text"></p>
+      <div class="card-row hidden" id="confirm-row">
+        <span class="spacer"></span>
+        <button class="action-btn ghost" id="reject-btn" type="button">Reject</button>
+        <button class="action-btn primary" id="approve-btn" type="button">Approve</button>
+      </div>
+      <form class="card-row hidden" id="reply-row">
+        <input id="reply-input" class="text-input" type="text" placeholder="Type your reply..." autocomplete="off" />
+        <button class="action-btn primary" id="reply-btn" type="submit">Send</button>
+      </form>
     </section>
     <ul class="event-feed" id="event-feed"></ul>
   </main>

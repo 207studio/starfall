@@ -8,6 +8,7 @@ pub struct ServerConfig {
     pub web_dir: str = "web",
     pub skill_cache_path: str = "",
     pub overlay_bin: str = "",
+    pub bridge_bin: str = "",
 }
 
 @derive(std.Eq, std.Show)

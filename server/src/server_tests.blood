@@ -688,3 +688,228 @@ test "overlay commands and guide runs reach the overlay driver" {
     }
     provide { std.sys.SystemProcess } { release_driver(move driver) }
 }
+
+priv const HOVER_BRIDGE: str = r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+  *'"op":"cursor_pos"'*) echo '{"x":5,"y":6}' ;;
+  *'"op":"element_at"'*) echo '{"app_name":"Safari","window_title":"Login","role":"text_field","title":"hunter2-title","value":"hunter2","bounds":{"x":1,"y":2,"w":3,"h":4},"secure":true}' ;;
+  *) echo '{"ok":false,"error":"unknown_op"}'; exit 1 ;;
+esac
+"#
+
+priv fn install_bridge(bin: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tmp/starfall-server-ask-test")?
+    std.sys.Fs.write(bin, std.bytes.of_str(HOVER_BRIDGE))?
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", bin.clone()]))?
+}
+
+test "botface script is served as javascript" {
+    let dir = "/tmp/starfall-server-botface-test"
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("${dir}/botface.js", std.bytes.of_str("window.BotFace={}"))?
+    }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig { web_dir: dir }, move locks, move kill, events),
+    } {
+        let script = http.call_exchange(http.TestReq.get("/botface.js"))
+        assert script.status == 200
+        assert body_of(script) == "window.BotFace={}"
+        assert script.header("content-type") == .Some("text/javascript; charset=utf-8")
+    }
+}
+
+test "cursor context never leaks secure values from the tree or the bridge" {
+    let bin = "/tmp/starfall-server-ask-test/bridge.sh"
+    provide { std.sys.SystemFs, std.sys.SystemProcess } { install_bridge(bin)? }
+    for bridge in ["", "/tmp/starfall-server-ask-test/missing", bin.clone()] {
+        let state = mock_state()
+        defer { std.sync.Shared.release_mutex(move state) }
+        state.with_mutex { mut g =>
+            g.tree.nodes.push(protocol.UiNode {
+                id: "n3",
+                role: .TextField,
+                title: "tree-title",
+                value: .Some("tree-secret"),
+                bounds: protocol.Rect.new(10, 20, 30, 40),
+                focused: true,
+                secure: true,
+            })
+        }
+        let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+        defer { std.sync.Shared.release_mutex(move events) }
+        let locks = execution.DisplayLockTable.new()
+        let kill = safety.KillSwitch.new()
+        provide {
+            execution.MockOsBackend(state),
+            execution.AllowAllSurfacePolicy(),
+            execution.MemoryLatchStore(),
+            execution.MemoryReceiptSink(),
+            execution.DenyAllSecretFiller(),
+            execution.NoopBrowserExecutor(),
+            execution.NoopShellExecutor(),
+            execution.NoopAudioBridge(),
+            execution.NoopPeerAgentBus(),
+            engine.ScriptedPlanner([]),
+            runtime.MemoryEventSink(events),
+            std.sys.Clock.Fixed,
+            std.sys.SystemFs,
+            std.sys.Env.Empty,
+            std.sys.SystemProcess,
+            StarfallRoutes(ServerConfig { bridge_bin: bridge.clone() }, move locks, move kill, events),
+        } {
+            let response = http.call_exchange(http.TestReq.get("/v1/starfall/cursor-context"))
+            assert response.status == 200
+            let seen = body_of(response)
+            assert seen.contains(if bridge == bin { "Safari" } else { "Finder" })
+            assert seen.contains(r#""secure":true"#)
+            assert !seen.contains("hunter2")
+            assert !seen.contains("tree-secret")
+            assert !seen.contains("tree-title")
+            let answered_body = body_of(posted("/v1/starfall/ask", r#"{"text":"이거 뭐야?"}"#))
+            assert answered_body.contains(r#""kind":"answer""#)
+            assert !answered_body.contains("tree-secret")
+            assert !answered_body.contains("tree-title")
+        }
+    }
+    provide { std.sys.SystemProcess } {
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/rm", "-rf", "/tmp/starfall-server-ask-test"]))?
+    }
+}
+
+test "ask answers screen questions without acting and runs commands" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let driver = std.sync.Shared.new(OverlayDriver.buffer())
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([protocol.ActionCommand.RunShell { command: "rm" }]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallDrivenRoutes(ServerConfig {}, move locks, move kill, events, driver),
+    } {
+        let priced = posted("/v1/starfall/ask", r#"{"text":"너무 비싼가?","context":{"app_name":"Safari","role":"button","title":"Pro plan","value":"₩29,000"}}"#)
+        assert priced.status == 200
+        let reply = body_of(priced)
+        assert reply.contains(r#""kind":"answer""#)
+        assert reply.contains("Pro plan")
+        assert reply.contains("₩29,000")
+        assert clicks(state).is_empty()
+
+        let bare = body_of(posted("/v1/starfall/ask", r#"{"text":"what is on screen","context":null}"#))
+        assert bare.contains("Desktop")
+        assert bare.contains("Save, Search")
+        assert clicks(state).is_empty()
+
+        let unnamed = status_of(posted("/v1/starfall/ask", r#"{"text":"어디서 켜?"}"#))
+        assert unnamed.mode == protocol.InputMode.Guide
+        assert unnamed.summary.contains("찾지 못했어요")
+        assert sent(driver).is_empty()
+
+        let named = status_of(posted("/v1/starfall/ask", r#"{"text":"Save 어디 있어?"}"#))
+        assert named.mode == protocol.InputMode.Guide
+        assert named.summary.contains("Save")
+        assert sent(driver).len() == 1
+        assert sent(driver)[0].contains("Save")
+        assert clicks(state).is_empty()
+
+        let scrolled = status_of(posted("/v1/starfall/ask", r#"{"goal":"scroll down"}"#))
+        assert scrolled.mode == protocol.InputMode.Drive
+        assert scrolled.state == protocol.RunState.Completed
+        assert scrolled.steps_taken == 1
+        assert clicks(state) == ["scroll:0,-600"]
+
+        let risky = status_of(posted("/v1/starfall/ask", r#"{"text":"tidy things up"}"#))
+        assert risky.state == protocol.RunState.WaitingConfirmation
+        assert fetched(http.TestReq.get("/v1/starfall/approvals")).contains(risky.run_id)
+        assert clicks(state).len() == 1
+
+        assert posted("/v1/starfall/ask", r#"{"text":"  "}"#).status == 400
+        assert posted("/v1/starfall/ask", "{").status == 400
+    }
+    provide { std.sys.SystemProcess } { release_driver(move driver) }
+}
+
+test "denied surfaces are refused by cursor context and ask" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        DenySurfaces(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/cursor-context")).status == 403
+        assert posted("/v1/starfall/ask", r#"{"text":"이거 뭐야?"}"#).status == 403
+        assert posted("/v1/starfall/ask", r#"{"text":"뭐야","context":{"app_name":"Vault","title":"Key"}}"#).status == 403
+        assert posted("/v1/starfall/ask", r#"{"text":"Save 어디 있어?"}"#).status == 403
+    }
+}
+
+test "ask text picks question, guide or drive" {
+    for text in ["너무 비싼가?", "이게 뭐야", "설명해줘", "explain this", "Is it safe?"] {
+        assert is_screen_question(text)
+        assert classify_auto_mode(text) == protocol.InputMode.DryRun
+    }
+    for text in ["어디서 켜?", "어떻게 저장해", "저장 버튼 알려줘", "where is save", "How do I export?", "show me how"] {
+        assert !is_screen_question(text)
+        assert classify_auto_mode(text) == protocol.InputMode.Guide
+    }
+    for text in ["scroll down", "설명 버튼 눌러줘", "click Explain", "저장해"] {
+        assert !is_screen_question(text)
+        assert classify_auto_mode(text) == protocol.InputMode.Drive
+    }
+}

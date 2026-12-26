@@ -192,3 +192,273 @@ fn audio_set_answer(toggle: AudioToggle) -> Answer needs { execution.AudioBridge
         e => refusal(400, "audio toggle failed: $e"),
     }
 }
+
+priv const VALUE_SHOWN: u64 = 200
+priv const LABELS_SHOWN: u64 = 5
+
+@derive(std.Json)
+struct AskBody {
+    text: Option<str> = Option.None,
+    goal: Option<str> = Option.None,
+    context: Option<execution.CursorElement> = Option.None,
+}
+
+@derive(std.Json)
+struct AskReply {
+    kind: str,
+    answer: str,
+    context: execution.CursorElement,
+}
+
+fn ask_body(req: http.Request) -> Option<AskBody> {
+    try {
+        .Some(std.json.decode_bytes<AskBody>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mentions(text: str, needles: Vec<str>) -> bool {
+    for needle in needles {
+        if text.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn is_command(text: str) -> bool {
+    if text.ends_with("?") { return false }
+    for prefix in ["click ", "open ", "scroll ", "press "] {
+        if text.starts_with(prefix) { return true }
+    }
+    for suffix in ["클릭", "클릭해", "클릭해줘", "눌러", "눌러줘", "열어", "열어줘", "내려줘", "올려줘"] {
+        if text.ends_with(suffix) { return true }
+    }
+    false
+}
+
+pub fn is_screen_question(text: str) -> bool {
+    let said = std.text.lower(text.trim())
+    if mentions(said, ["어디", "어떻게", "where", "how to", "how do i", "show me how"]) || is_command(said) { return false }
+    said.ends_with("?") || said.ends_with("？") || mentions(said, ["비싼", "비싸", "뭐야", "설명", "괜찮", "필요", "어때", "what is", "what's", "explain", "expensive"])
+}
+
+pub fn classify_auto_mode(text: str) -> protocol.InputMode {
+    if is_screen_question(text) { return protocol.InputMode.DryRun }
+    let said = std.text.lower(text.trim())
+    if mentions(said, ["어디", "어떻게", "알려", "show me how", "where is", "where's", "how do i", "how to"]) {
+        protocol.InputMode.Guide
+    } else {
+        protocol.InputMode.Drive
+    }
+}
+
+priv fn guarded(element: execution.CursorElement) -> execution.CursorElement {
+    let safe = element.clone()
+    if safe.secure {
+        safe.title = "[redacted]"
+        safe.value = ""
+    }
+    safe
+}
+
+priv fn admit(element: execution.CursorElement) -> Result<execution.CursorElement, Answer> needs { execution.SurfacePolicy } {
+    if execution.SurfacePolicy.check_surface(element.app_name, element.window_title) == execution.SurfaceVerdict.Deny {
+        return Result.Err(refusal(403, "surface denied by policy"))
+    }
+    Result.Ok(guarded(element))
+}
+
+priv fn visible_tree() -> Result<protocol.UiTreeSnapshot, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
+    try {
+        let tree = execution.OsBackend.observe_tree()?
+        if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+            Result.Err(refusal(403, "surface denied by policy"))
+        } else {
+            let redacted = safety.redact_snapshot(tree)
+            Result.Ok(redacted.0.clone())
+        }
+    } catch {
+        e => Result.Err(refusal(500, "observe failed: $e")),
+    }
+}
+
+priv fn focused_element(tree: protocol.UiTreeSnapshot) -> execution.CursorElement {
+    let found: Option<protocol.UiNode> = .None
+    let depth: u32 = 0
+    for node in tree.nodes {
+        if node.focused && (found.is_none() || node.depth >= depth) {
+            depth = node.depth
+            found = .Some(node.clone())
+        }
+    }
+    if found is .Some(node) {
+        execution.CursorElement {
+            app_name: tree.app_name.clone(),
+            window_title: tree.window_title.clone(),
+            role: std.json.encode(node.role).replace("\"", ""),
+            title: node.title.clone(),
+            value: node.value ?? "",
+            bounds: node.bounds,
+            secure: node.secure,
+        }
+    } else {
+        execution.CursorElement {
+            app_name: tree.app_name.clone(),
+            window_title: tree.window_title.clone(),
+            role: "window",
+            title: tree.window_title.clone(),
+            bounds: tree.window_bounds,
+        }
+    }
+}
+
+priv fn cursor_context(bridge_bin: str) -> Result<execution.CursorElement, Answer> needs { execution.OsBackend, execution.SurfacePolicy, std.sys.Process } {
+    if !bridge_bin.is_empty() {
+        let hovered: Option<execution.CursorElement> = try {
+            .Some(execution.query_cursor_element(bridge_bin)?)
+        } catch {
+            e => .None,
+        }
+        if hovered is .Some(element) { return admit(element) }
+    }
+    match visible_tree() {
+        .Ok(tree) => Result.Ok(focused_element(tree)),
+        .Err(refused) => Result.Err(refused),
+    }
+}
+
+fn cursor_answer(bridge_bin: str) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, std.sys.Process } {
+    match cursor_context(bridge_bin) {
+        .Ok(element) => answer(std.json.encode(element)),
+        .Err(refused) => refused,
+    }
+}
+
+priv fn visible_labels(tree: protocol.UiTreeSnapshot) -> Vec<str> {
+    let labels: Vec<str> = []
+    for node in tree.nodes {
+        if labels.len() < LABELS_SHOWN && !node.secure && !node.title.is_empty() {
+            labels.push(node.title.clone())
+        }
+    }
+    labels
+}
+
+priv fn clipped(value: str) -> str {
+    if value.len() <= VALUE_SHOWN { return value.clone() }
+    let head = value[0..value.floor_char_boundary(VALUE_SHOWN)].clone()
+    "${head}…"
+}
+
+priv fn described(text: str, element: execution.CursorElement, labels: Vec<str>) -> str {
+    let subject = if element.secure {
+        "보안 입력란"
+    } else if !element.title.is_empty() {
+        element.title.clone()
+    } else if !element.window_title.is_empty() {
+        element.window_title.clone()
+    } else {
+        element.app_name.clone()
+    }
+    if subject.is_empty() && element.value.is_empty() {
+        return "화면에서 확인할 수 있는 대상이 없어요. 원하는 대상 위에 커서를 올려 주세요."
+    }
+    let parts: Vec<str> = []
+    let origin: Vec<str> = []
+    for piece in [element.app_name.clone(), element.role.clone()] {
+        if !piece.is_empty() { origin.push(piece.clone()) }
+    }
+    let place = std.text.join(origin, " · ")
+    parts.push(if place.is_empty() { "「${subject}」 항목이에요." } else { "「${subject}」 항목이에요 (${place})." })
+    if element.secure {
+        parts.push("보안 입력란이라 내용은 읽지 않아요.")
+    } else if !element.value.is_empty() {
+        let shown = clipped(element.value)
+        parts.push("표시된 내용: ${shown}")
+    }
+    if !labels.is_empty() {
+        let listed = std.text.join(labels, ", ")
+        parts.push("화면에 보이는 항목: ${listed}")
+    }
+    if mentions(std.text.lower(text), ["비싼", "비싸", "괜찮", "필요", "어때", "expensive"]) {
+        parts.push("좋고 나쁨이나 가격 수준은 화면 정보만으로는 판단할 수 없어요.")
+    }
+    std.text.join(parts, "\n")
+}
+
+fn question_answer(text: str, context: Option<execution.CursorElement>) -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+    let pointed: Option<execution.CursorElement> = .None
+    if context is .Some(element) {
+        if !(element.app_name.is_empty() && element.title.is_empty() && element.value.is_empty()) {
+            pointed = .Some(element.clone())
+        }
+    }
+    let labels: Vec<str> = []
+    let grounded: Result<execution.CursorElement, Answer> = if pointed is .Some(element) {
+        admit(element)
+    } else {
+        match visible_tree() {
+            .Ok(tree) => {
+                labels = visible_labels(tree)
+                Result.Ok(focused_element(tree))
+            },
+            .Err(refused) => Result.Err(refused),
+        }
+    }
+    match grounded {
+        .Ok(element) => answer(std.json.encode(AskReply {
+            kind: "answer",
+            answer: described(text, element, labels),
+            context: element.clone(),
+        })),
+        .Err(refused) => refused,
+    }
+}
+
+priv fn guide_target(text: str, tree: protocol.UiTreeSnapshot) -> Vec<protocol.GuideStep> {
+    let said = std.text.lower(text)
+    let best: Option<protocol.UiNode> = .None
+    let longest: u64 = 1
+    for node in tree.nodes {
+        if !node.secure && node.role != protocol.UiRole.Window && node.title.len() > longest && said.contains(std.text.lower(node.title)) {
+            longest = node.title.len()
+            best = .Some(node.clone())
+        }
+    }
+    let steps: Vec<protocol.GuideStep> = []
+    if best is .Some(node) {
+        steps.push(protocol.GuideStep { index: 0, total: 1, rect: node.bounds, title: node.title.clone(), hint: "여기를 눌러 보세요." })
+    }
+    steps
+}
+
+fn ask_request(text: str) -> Result<protocol.TaskRunRequest, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
+    let mode = classify_auto_mode(text)
+    let steps: Vec<protocol.GuideStep> = []
+    if mode == protocol.InputMode.Guide {
+        match visible_tree() {
+            .Ok(tree) => steps = guide_target(text, tree),
+            .Err(refused) => return Result.Err(refused),
+        }
+    }
+    Result.Ok(protocol.TaskRunRequest {
+        goal: text.clone(),
+        mode: mode,
+        allow_reflex: true,
+        allow_skill_cache: true,
+        guide_steps: steps,
+    })
+}
+
+fn guide_summary(status: protocol.TaskRunStatus, steps: Vec<protocol.GuideStep>) -> protocol.TaskRunStatus {
+    let out = status.clone()
+    if out.mode == protocol.InputMode.Guide && out.state == protocol.RunState.Completed {
+        if steps.is_empty() {
+            out.summary = "화면에서 해당 항목을 찾지 못했어요. 항목 이름을 함께 말씀해 주세요."
+        } else {
+            let title = steps[0].title.clone()
+            out.summary = "「${title}」 위치를 표시했어요."
+        }
+    }
+    out
+}

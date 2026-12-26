@@ -8,6 +8,9 @@ priv const APPROVE_ROUTE: u32 = 15
 priv const RESPOND_ROUTE: u32 = 16
 priv const OVERLAY_ROUTE: u32 = 17
 priv const AUDIO_SET_ROUTE: u32 = 18
+priv const BOTFACE_ROUTE: u32 = 19
+priv const CURSOR_ROUTE: u32 = 20
+priv const ASK_ROUTE: u32 = 21
 
 priv const VERSIONED: u32 = 100
 
@@ -134,6 +137,44 @@ priv fn recent_events(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.Sessio
     std.json.encode(recent)
 }
 
+priv fn launch(
+    req: protocol.TaskRunRequest,
+    config: ServerConfig,
+    session: Session,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+    driver: std.sync.Shared<OverlayDriver>,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let first = session.state.with { mut g =>
+        let was: bool = g.loaded
+        g.loaded = true
+        !was
+    }
+    if first {
+        let stored = load_cache(config.skill_cache_path)
+        session.state.with { mut g => g.cache = stored }
+    }
+    let cache = session.state.with { mut g => std.mem.replace(mut g.cache, runtime.SkillCache.new(SKILL_CACHE_ENTRIES)) }
+    let number = session.state.with { mut g =>
+        g.runs = g.runs + 1
+        g.runs
+    }
+    let stamp = std.sys.Clock.now()
+    let run_id = "run-${stamp}-${number}"
+    let status = provide { OverlayForwarder(driver, overlay_disabled()) } {
+        kill_switch.reset()
+        runtime.run_task_with_approvals(req, run_id, locks, kill_switch, runtime.DispatchShield.new(), mut cache, session.approvals, session.broker)
+    }
+    if status.state == protocol.RunState.WaitingConfirmation {
+        session.modes.with { mut g => g.insert(run_id.clone(), status.mode) }
+    }
+    save_cache(cache, config.skill_cache_path)
+    session.state.with { mut g => g.cache = cache }
+    trim_events(events)
+    status
+}
+
 priv fn dispatch(
     mut req: http.Request,
     config: ServerConfig,
@@ -159,32 +200,7 @@ priv fn dispatch(
         RUN_ROUTE => {
             let fallback = session.state.with { mut g => g.mode }
             if run_request(req, fallback) is .Some(request) {
-                let first = session.state.with { mut g =>
-                    let was: bool = g.loaded
-                    g.loaded = true
-                    !was
-                }
-                if first {
-                    let stored = load_cache(config.skill_cache_path)
-                    session.state.with { mut g => g.cache = stored }
-                }
-                let cache = session.state.with { mut g => std.mem.replace(mut g.cache, runtime.SkillCache.new(SKILL_CACHE_ENTRIES)) }
-                let number = session.state.with { mut g =>
-                    g.runs = g.runs + 1
-                    g.runs
-                }
-                let stamp = std.sys.Clock.now()
-                let run_id = "run-${stamp}-${number}"
-                let status = provide { OverlayForwarder(driver, overlay_disabled()) } {
-                    kill_switch.reset()
-                    runtime.run_task_with_approvals(request, run_id, locks, kill_switch, runtime.DispatchShield.new(), mut cache, session.approvals, session.broker)
-                }
-                if status.state == protocol.RunState.WaitingConfirmation {
-                    session.modes.with { mut g => g.insert(run_id.clone(), status.mode) }
-                }
-                save_cache(cache, config.skill_cache_path)
-                session.state.with { mut g => g.cache = cache }
-                trim_events(events)
+                let status = launch(request, config, session, locks, kill_switch, events, driver)
                 reply_json(answer(std.json.encode(status)))
             } else {
                 reply_json(refusal(400, "invalid run request"))
@@ -249,9 +265,31 @@ priv fn dispatch(
                 reply_json(refusal(400, "invalid audio toggle"))
             }
         },
+        CURSOR_ROUTE => reply_json(cursor_answer(config.bridge_bin)),
+        ASK_ROUTE => {
+            if ask_body(req) is .Some(body) {
+                let text = (body.text ?? body.goal ?? "").trim().clone()
+                if text.is_empty() {
+                    reply_json(refusal(400, "text is required"))
+                } else if is_screen_question(text) {
+                    reply_json(question_answer(text, body.context))
+                } else {
+                    match ask_request(text) {
+                        .Ok(request) => {
+                            let status = launch(request, config, session, locks, kill_switch, events, driver)
+                            reply_json(answer(std.json.encode(guide_summary(status, request.guide_steps))))
+                        },
+                        .Err(refused) => reply_json(refused),
+                    }
+                }
+            } else {
+                reply_json(refusal(400, "invalid ask request"))
+            }
+        },
         INDEX_ROUTE => static_answer(config, "index.html", "text/html; charset=utf-8"),
         CSS_ROUTE => static_answer(config, "hud.css", "text/css; charset=utf-8"),
         JS_ROUTE => static_answer(config, "hud.js", "text/javascript; charset=utf-8"),
+        BOTFACE_ROUTE => static_answer(config, "botface.js", "text/javascript; charset=utf-8"),
         _ => reply_json(refusal(404, "not found")),
     }
     http.Outcome.Reply(response)
@@ -279,6 +317,9 @@ priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/", INDEX_ROUTE)?
     b.add(.Get, "/hud.css", CSS_ROUTE)?
     b.add(.Get, "/hud.js", JS_ROUTE)?
+    b.add(.Get, "/botface.js", BOTFACE_ROUTE)?
+    b.add(.Get, "/v1/starfall/cursor-context", CURSOR_ROUTE)?
+    b.add(.Post, "/v1/starfall/ask", ASK_ROUTE)?
 }
 
 pub layer StarfallRoutes(

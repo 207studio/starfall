@@ -284,15 +284,15 @@ priv fn run_job(
             0u8
         }
         .Serve { host, port, web_dir, .. } => {
-            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone() }
+            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone(), bridge_bin: bins.bridge.clone() }
             serve_job(config, "", events)
         }
         .Up { host, port, web_dir, .. } => {
-            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone() }
+            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone(), bridge_bin: bins.bridge.clone() }
             serve_job(config, bins.hud, events)
         }
         .Mcp { .. } => {
-            let config = server.ServerConfig { overlay_bin: bins.overlay.clone() }
+            let config = server.ServerConfig { overlay_bin: bins.overlay.clone(), bridge_bin: bins.bridge.clone() }
             let locks = execution.DisplayLockTable.new()
             defer { execution.DisplayLockTable.close(move locks) }
             let ks = safety.KillSwitch.new()

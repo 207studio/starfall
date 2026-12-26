@@ -32,6 +32,55 @@ priv fn default_platform() -> protocol.Platform needs { std.sys.Env } {
     .Macos
 }
 
+pub fn discover_binary(explicit: str, candidates: Vec<str>) -> str needs { std.sys.Fs } {
+    if !explicit.is_empty() && file_exists(explicit) { return runnable_path(explicit) }
+    for candidate in candidates {
+        if file_exists(candidate) { return runnable_path(candidate) }
+    }
+    ""
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn runnable_path(path: str) -> str {
+    if path.contains("/") || path.contains("\\") { path.clone() } else { "./${path}" }
+}
+
+priv fn self_dir() -> str needs { std.sys.Process } {
+    try {
+        let path = std.sys.Process.self_path()?
+        let parts = path.split("/")
+        let name = parts.get_cloned(parts.len() - 1) ?? ""
+        if name.len() + 1 >= path.len() { "" } else { path[0..path.len() - name.len() - 1].clone() }
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+}
+
+priv fn binary_candidates(name: str, plat: protocol.Platform) -> Vec<str> needs { std.sys.Process } {
+    let file = match plat {
+        .Macos => if name == "os" { "starfall-os-macos" } else { "starfall-${name}" },
+        .Windows => if name == "os" { "starfall-os-windows.exe" } else { "starfall-${name}.exe" },
+        .Linux => return [],
+    }
+    let repo = match plat {
+        .Windows => "platforms/windows/build/${file}",
+        .Macos | .Linux => "platforms/macos/build/${file}",
+    }
+    let out: Vec<str> = []
+    let dir = self_dir()
+    if !dir.is_empty() { out.push("${dir}/${file}") }
+    out.push(repo.clone())
+    if !dir.is_empty() { out.push("${dir}/../../${repo}") }
+    out
+}
+
 pub fn overlay_smoke_lines() -> Vec<str> {
     let display = protocol.Rect.new(0, 0, 1440, 900)
     let step = protocol.GuideStep {
@@ -52,7 +101,287 @@ pub fn overlay_smoke_lines() -> Vec<str> {
     ]
 }
 
-pub fn dispatch_command(cmd: CliCommand) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv struct Binaries {
+    plat: protocol.Platform,
+    bridge: str,
+    overlay: str,
+    hud: str,
+}
+
+priv fn stack_options(cmd: CliCommand) -> StackOptions {
+    match cmd {
+        .Doctor { stack, .. } => stack.clone(),
+        .Observe { stack, .. } => stack.clone(),
+        .Run { stack, .. } => stack.clone(),
+        .Serve { stack, .. } => stack.clone(),
+        .Up { stack, .. } => stack.clone(),
+        .Mcp { stack, .. } => stack.clone(),
+        .Version | .Help | .OverlayTest | .Invalid { .. } => StackOptions {},
+    }
+}
+
+priv fn overlay_option(cmd: CliCommand) -> str {
+    match cmd {
+        .Serve { overlay_bin, .. } => overlay_bin.clone(),
+        .Up { overlay_bin, .. } => overlay_bin.clone(),
+        .Mcp { overlay_bin, .. } => overlay_bin.clone(),
+        _ => "",
+    }
+}
+
+priv fn missing_explicit(stack: StackOptions) -> str needs { std.sys.Fs } {
+    if stack.mock { return "" }
+    if !stack.bridge_bin.is_empty() && !file_exists(stack.bridge_bin) { return stack.bridge_bin.clone() }
+    if !stack.hud_bin.is_empty() && !file_exists(stack.hud_bin) { return stack.hud_bin.clone() }
+    ""
+}
+
+priv fn locate(cmd: CliCommand, stack: StackOptions) -> Binaries needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let plat = default_platform()
+    if stack.mock {
+        return Binaries { plat: plat, bridge: "", overlay: overlay_option(cmd), hud: discover_binary(stack.hud_bin, binary_candidates("hud", plat)) }
+    }
+    let bridge = discover_binary(stack.bridge_bin, binary_candidates("os", plat))
+    let requested = overlay_option(cmd)
+    let overlay = if !requested.is_empty() {
+        requested
+    } else if bridge.is_empty() {
+        ""
+    } else {
+        discover_binary("", binary_candidates("overlay", plat))
+    }
+    Binaries { plat: plat, bridge: bridge, overlay: overlay, hud: discover_binary(stack.hud_bin, binary_candidates("hud", plat)) }
+}
+
+priv fn os_error_text(error: execution.OsError) -> str {
+    match error {
+        .PermissionDenied { what } => "permission denied: ${what}",
+        .TargetNotFound { target } => "target not found: ${target}",
+        .Unsupported { detail } => "unsupported: ${detail}",
+        .Failed { message } => message.clone(),
+    }
+}
+
+priv fn run_doctor_job(bins: Binaries) -> u8 needs { execution.OsBackend, execution.AudioBridge, engine.Planner, std.sys.Fs, std.sys.Stdio } {
+    let live = !bins.bridge.is_empty()
+    let statuses: Vec<protocol.EngineStatus> = []
+    if live {
+        statuses = engine.Planner.status()
+    } else {
+        for spec in engine.builtin_local_providers() {
+            statuses.push(protocol.EngineStatus {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                transport: .OpenAiCompat,
+                available: false,
+                detail: spec.default_endpoint.clone(),
+            })
+        }
+    }
+    let overlay_ready = live && !bins.overlay.is_empty() && file_exists(bins.overlay)
+    let report = runtime.run_doctor(statuses, overlay_ready)
+    write_stdout("${std.json.encode(report)}\n")
+    0u8
+}
+
+priv fn run_observe_job() -> u8 needs { execution.OsBackend, std.sys.Stdio } {
+    try {
+        let tree = execution.OsBackend.observe_tree()?
+        let (redacted, _) = safety.redact_snapshot(tree)
+        write_stdout("${std.json.encode(redacted)}\n")
+        0u8
+    } catch {
+        e => {
+            write_stderr("error: observe failed: ${os_error_text(e)}\n")
+            1u8
+        }
+    }
+}
+
+priv fn serve_job(
+    config: server.ServerConfig,
+    hud_bin: str,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+) -> u8 needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let locks = execution.DisplayLockTable.new()
+    let ks = safety.KillSwitch.new()
+    provide { server.StarfallRoutes(config, locks, ks, events) } {
+        let hud = start_hud(hud_bin, config)
+        let code = try {
+            server.serve_http(config)?
+            0u8
+        } catch {
+            server.ServeError.NotLoopback { host } => {
+                write_stderr("error: refusing non-loopback host ${host}\n")
+                2u8
+            }
+            std.sys.IoError { .. } => {
+                write_stderr("error: io failure starting server\n")
+                1u8
+            }
+            _ => {
+                write_stderr("error: route conflict\n")
+                1u8
+            }
+        }
+        stop_hud(move hud)
+        code
+    }
+}
+
+pub fn hud_url(host: str, port: u16) -> str {
+    if host == "::1" { "http://[::1]:${port}/" } else { "http://${host}:${port}/" }
+}
+
+priv fn start_hud(bin: str, config: server.ServerConfig) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if bin.is_empty() || !server.is_loopback_host(config.host) { return .None }
+    if std.sys.Env.var("STARFALL_NO_HUD") == .Some("1") { return .None }
+    let command = std.sys.command(bin)
+    command.args = ["--url", hud_url(config.host, config.port)]
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    options.stdout = std.sys.Stream.Null
+    options.stderr = std.sys.Stream.Null
+    options.own_group = false
+    try {
+        .Some(std.sys.spawn_io(command, options)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr("warning: cannot start HUD ${bin}\n")
+            .None
+        }
+    }
+}
+
+priv fn stop_hud(move hud: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move hud {
+        .Some(child) => child.abort(),
+        .None => {},
+    }
+}
+
+priv fn run_job(
+    cmd: CliCommand,
+    bins: Binaries,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+) -> u8 needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    match cmd {
+        .Doctor { .. } => run_doctor_job(bins),
+        .Observe { .. } => run_observe_job(),
+        .Run { goal, mode, allow_reflex, .. } => {
+            let locks = execution.DisplayLockTable.new()
+            defer { execution.DisplayLockTable.close(move locks) }
+            let ks = safety.KillSwitch.new()
+            let shield = runtime.DispatchShield.new()
+            let cache = runtime.SkillCache.new(64)
+            let req = protocol.TaskRunRequest {
+                goal: goal.clone(),
+                mode: mode,
+                allow_reflex: allow_reflex,
+            }
+            let status = runtime.run_task(req, "cli-run-1", locks, ks, shield, mut cache)
+            write_stdout("${std.json.encode(status)}\n")
+            0u8
+        }
+        .Serve { host, port, web_dir, .. } => {
+            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone() }
+            serve_job(config, "", events)
+        }
+        .Up { host, port, web_dir, .. } => {
+            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone() }
+            serve_job(config, bins.hud, events)
+        }
+        .Mcp { .. } => {
+            let config = server.ServerConfig { overlay_bin: bins.overlay.clone() }
+            let locks = execution.DisplayLockTable.new()
+            defer { execution.DisplayLockTable.close(move locks) }
+            let ks = safety.KillSwitch.new()
+            try {
+                server.run_mcp_stdio(config, locks, ks, events)?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => {
+                    write_stderr("error: mcp stdio io error\n")
+                    1u8
+                }
+            }
+        }
+        .Version | .Help | .OverlayTest | .Invalid { .. } => 2u8,
+    }
+}
+
+priv fn run_mock(cmd: CliCommand, bins: Binaries) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(bins.plat)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let script: Vec<protocol.ActionCommand> = if cmd is .Run { .. } {
+        [protocol.ActionCommand.Done { summary: "completed" }]
+    } else {
+        [protocol.ActionCommand.Done { summary: "ok" }]
+    }
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner(script),
+        runtime.MemoryEventSink(events),
+    } {
+        run_job(cmd, bins, events)
+    }
+}
+
+priv fn run_live(cmd: CliCommand, bins: Binaries, stack: StackOptions) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let audio = std.sync.Shared.new(std.sync.Mutex.new(execution.AudioRingState { mic_enabled: false, loopback_enabled: false, segments: [] }))
+    defer { std.sync.Shared.release_mutex(move audio) }
+    let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let capabilities = protocol.AudioCapabilities { note: .Some("no audio capture source connected") }
+    let planner = engine.LivePlannerConfig { endpoint: stack.endpoint.clone(), model: stack.model.clone(), cli_bin: stack.cli_bin.clone() }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        provide {
+            execution.NativeOsBackend(bins.bridge, bins.plat),
+            execution.AllowAllSurfacePolicy(),
+            execution.MemoryLatchStore(),
+            execution.MemoryReceiptSink(),
+            execution.DenyAllSecretFiller(),
+            execution.NoopBrowserExecutor(),
+            execution.LocalShellExecutor(),
+            execution.LocalAudioBridge(audio, capabilities),
+            execution.LocalPeerAgentBus([]),
+            engine.LivePlanner(planner),
+            runtime.MemoryEventSink(events),
+        } {
+            run_job(cmd, bins, events)
+        }
+    }
+}
+
+priv fn run_stack(cmd: CliCommand) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let stack = stack_options(cmd)
+    let missing = missing_explicit(stack)
+    if !missing.is_empty() {
+        write_stderr("error: no such binary: ${missing}\n")
+        return 2u8
+    }
+    let bins = locate(cmd, stack)
+    if stack.mock {
+        return run_mock(cmd, bins)
+    }
+    if bins.bridge.is_empty() {
+        write_stderr("warning: no native OS bridge found; using the mock backend\n")
+        return run_mock(cmd, bins)
+    }
+    run_live(cmd, bins, stack)
+}
+
+pub fn dispatch_command(cmd: CliCommand) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     match cmd {
         .Version => {
             write_stdout("starfall ${VERSION} (blood 0.0.22)\n")
@@ -72,156 +401,7 @@ pub fn dispatch_command(cmd: CliCommand) -> u8 needs { std.sys.Clock, std.sys.En
             write_stderr("error: ${message}\n")
             2u8
         }
-        .Doctor { .. } => {
-            let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(default_platform())))
-            defer { std.sync.Shared.release_mutex(move state) }
-            provide { execution.MockOsBackend(state), execution.NoopAudioBridge(), engine.ScriptedPlanner([]) } {
-                let providers = engine.builtin_local_providers()
-                let statuses: Vec<protocol.EngineStatus> = []
-                for spec in providers {
-                    statuses.push(protocol.EngineStatus {
-                        id: spec.id.clone(),
-                        name: spec.name.clone(),
-                        transport: .OpenAiCompat,
-                        available: false,
-                        detail: spec.default_endpoint.clone(),
-                    })
-                }
-                let report = runtime.run_doctor(statuses, false)
-                write_stdout("${std.json.encode(report)}\n")
-            }
-            0u8
-        }
-        .Observe { .. } => {
-            let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(default_platform())))
-            defer { std.sync.Shared.release_mutex(move state) }
-            provide { execution.MockOsBackend(state) } {
-                let res = try {
-                    let tree = execution.OsBackend.observe_tree()?
-                    let (redacted, _) = safety.redact_snapshot(tree)
-                    write_stdout("${std.json.encode(redacted)}\n")
-                    0u8
-                } catch {
-                    _ => {
-                        write_stderr("error: observe failed\n")
-                        1u8
-                    }
-                }
-                res
-            }
-        }
-        .Run { goal, mode, allow_reflex } => {
-            let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(default_platform())))
-            defer { std.sync.Shared.release_mutex(move state) }
-            let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
-            defer { std.sync.Shared.release_mutex(move events) }
-            let locks = execution.DisplayLockTable.new()
-            defer { execution.DisplayLockTable.close(move locks) }
-            let ks = safety.KillSwitch.new()
-            let shield = runtime.DispatchShield.new()
-            let cache = runtime.SkillCache.new(64)
-            let req = protocol.TaskRunRequest {
-                goal: goal.clone(),
-                mode: mode,
-                allow_reflex: allow_reflex,
-            }
-            provide {
-                execution.MockOsBackend(state),
-                execution.AllowAllSurfacePolicy(),
-                execution.MemoryLatchStore(),
-                execution.MemoryReceiptSink(),
-                execution.DenyAllSecretFiller(),
-                execution.NoopBrowserExecutor(),
-                execution.NoopShellExecutor(),
-                execution.NoopPeerAgentBus(),
-                engine.ScriptedPlanner([protocol.ActionCommand.Done { summary: "completed" }]),
-                runtime.MemoryEventSink(events),
-            } {
-                let status = runtime.run_task(req, "cli-run-1", locks, ks, shield, mut cache)
-                write_stdout("${std.json.encode(status)}\n")
-            }
-            0u8
-        }
-        .Serve { host, port, web_dir, overlay_bin } => {
-            let config = server.ServerConfig {
-                host: host.clone(),
-                port: port,
-                web_dir: web_dir.clone(),
-                overlay_bin: overlay_bin.clone(),
-            }
-            let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(default_platform())))
-            defer { std.sync.Shared.release_mutex(move state) }
-            let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
-            defer { std.sync.Shared.release_mutex(move events) }
-            let locks = execution.DisplayLockTable.new()
-            let ks = safety.KillSwitch.new()
-            provide {
-                execution.MockOsBackend(state),
-                execution.AllowAllSurfacePolicy(),
-                execution.MemoryLatchStore(),
-                execution.MemoryReceiptSink(),
-                execution.DenyAllSecretFiller(),
-                execution.NoopBrowserExecutor(),
-                execution.NoopShellExecutor(),
-                execution.NoopAudioBridge(),
-                execution.NoopPeerAgentBus(),
-                engine.ScriptedPlanner([protocol.ActionCommand.Done { summary: "ok" }]),
-                runtime.MemoryEventSink(events),
-            } {
-                provide { server.StarfallRoutes(config, locks, ks, events) } {
-                    try {
-                        server.serve_http(config)?
-                        0u8
-                    } catch {
-                        server.ServeError.NotLoopback { host } => {
-                            write_stderr("error: refusing non-loopback host ${host}\n")
-                            2u8
-                        }
-                        std.sys.IoError { .. } => {
-                            write_stderr("error: io failure starting server\n")
-                            1u8
-                        }
-                        _ => {
-                            write_stderr("error: route conflict\n")
-                            1u8
-                        }
-                    }
-                }
-            }
-        }
-        .Mcp { overlay_bin } => {
-            let config = server.ServerConfig { overlay_bin: overlay_bin.clone() }
-            let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(default_platform())))
-            defer { std.sync.Shared.release_mutex(move state) }
-            let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
-            defer { std.sync.Shared.release_mutex(move events) }
-            let locks = execution.DisplayLockTable.new()
-            defer { execution.DisplayLockTable.close(move locks) }
-            let ks = safety.KillSwitch.new()
-            provide {
-                execution.MockOsBackend(state),
-                execution.AllowAllSurfacePolicy(),
-                execution.MemoryLatchStore(),
-                execution.MemoryReceiptSink(),
-                execution.DenyAllSecretFiller(),
-                execution.NoopBrowserExecutor(),
-                execution.NoopShellExecutor(),
-                execution.NoopAudioBridge(),
-                execution.NoopPeerAgentBus(),
-                engine.ScriptedPlanner([protocol.ActionCommand.Done { summary: "ok" }]),
-                runtime.MemoryEventSink(events),
-            } {
-                try {
-                    server.run_mcp_stdio(config, locks, ks, events)?
-                    0u8
-                } catch {
-                    std.sys.IoError { .. } => {
-                        write_stderr("error: mcp stdio io error\n")
-                        1u8
-                    }
-                }
-            }
-        }
+        .Doctor { .. } | .Observe { .. } | .Run { .. } | .Serve { .. } | .Up { .. } | .Mcp { .. } => run_stack(cmd),
     }
 }
 

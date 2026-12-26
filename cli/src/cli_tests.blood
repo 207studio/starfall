@@ -3,23 +3,70 @@ namespace cli
 test "parse_args handles all subcommands and flags" {
     assert parse_args([]) == .Help
     assert parse_args(["--version"]) == .Version
-    assert parse_args(["doctor", "--json"]) == .Doctor { json: true }
-    assert parse_args(["observe"]) == .Observe { json: false }
+    assert parse_args(["doctor", "--json"]) == .Doctor { json: true, stack: StackOptions {} }
+    assert parse_args(["observe"]) == .Observe { json: false, stack: StackOptions {} }
     assert parse_args(["run", "scroll", "down", "--mode", "background", "--no-reflex"]) == .Run {
         goal: "scroll down",
         mode: .Background,
         allow_reflex: false,
+        stack: StackOptions {},
     }
     assert parse_args(["serve", "--port", "4400", "--host", "127.0.0.1"]) == .Serve {
         host: "127.0.0.1",
         port: 4400,
         web_dir: "web",
         overlay_bin: "",
+        stack: StackOptions {},
     }
-    assert parse_args(["mcp", "--overlay-bin", "/tmp/ov"]) == .Mcp { overlay_bin: "/tmp/ov" }
+    assert parse_args(["mcp", "--overlay-bin", "/tmp/ov"]) == .Mcp { overlay_bin: "/tmp/ov", stack: StackOptions {} }
     assert parse_args(["overlay-test"]) == .OverlayTest
     assert parse_args(["serve", "--port", "99999"]) is .Invalid { .. }
     assert parse_args(["run"]) is .Invalid { .. }
+}
+
+test "parse_args handles up and stack flags" {
+    assert parse_args(["up"]) == .Up { host: "127.0.0.1", port: 4317, web_dir: "web", overlay_bin: "", stack: StackOptions {} }
+    assert parse_args(["up", "--port", "4500", "--web-dir", "ui", "--hud-bin", "/tmp/hud", "--mock"]) == .Up {
+        host: "127.0.0.1",
+        port: 4500,
+        web_dir: "ui",
+        overlay_bin: "",
+        stack: StackOptions { mock: true, hud_bin: "/tmp/hud" },
+    }
+    assert parse_args(["run", "open", "--bridge-bin", "/tmp/os", "mail", "--endpoint", "http://127.0.0.1:1234/v1", "--model", "m", "--cli-bin", "claude"]) == .Run {
+        goal: "open mail",
+        mode: .Drive,
+        allow_reflex: true,
+        stack: StackOptions { bridge_bin: "/tmp/os", endpoint: "http://127.0.0.1:1234/v1", model: "m", cli_bin: "claude" },
+    }
+    assert parse_args(["doctor", "--mock"]) == .Doctor { json: false, stack: StackOptions { mock: true } }
+    assert parse_args(["mcp", "--model", "m"]) == .Mcp { overlay_bin: "", stack: StackOptions { model: "m" } }
+    assert parse_args(["observe", "--bridge-bin"]) is .Invalid { .. }
+    assert parse_args(["up", "--nope"]) is .Invalid { .. }
+}
+
+test "discover_binary prefers explicit then first existing candidate" {
+    provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/a")?
+            std.sys.Fs.make_dir_all("/b")?
+            std.sys.Fs.write("/a/explicit", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/b/second", std.bytes.of_str("x"))?
+            std.sys.Fs.write("/b/third", std.bytes.of_str("x"))?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let candidates: Vec<str> = ["/b/first", "/b/second", "/b/third"]
+        assert discover_binary("/a/explicit", candidates.clone()) == "/a/explicit"
+        assert discover_binary("/a/absent", candidates.clone()) == "/b/second"
+        assert discover_binary("", candidates) == "/b/second"
+        assert discover_binary("", ["/b/first"]) == ""
+    }
+}
+
+test "hud_url brackets the IPv6 loopback" {
+    assert hud_url("127.0.0.1", 4317) == "http://127.0.0.1:4317/"
+    assert hud_url("::1", 80) == "http://[::1]:80/"
 }
 
 test "overlay_smoke_lines emit valid ndjson commands" {

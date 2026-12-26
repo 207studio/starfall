@@ -1070,3 +1070,10 @@ test "run and ask summaries hide provider failures without changing run metadata
     status.summary = r#"{"raw":"private"}"#
     assert localized_status(status).summary == "작업을 완료했어요."
 }
+
+test "control_secret blocks unauthorized approve and respond requests" {
+    assert !control_secret_matches("local-hidden-key", .None)
+    assert !control_secret_matches("local-hidden-key", .Some("wrong-key"))
+    assert control_secret_matches("local-hidden-key", .Some("local-hidden-key"))
+    assert control_secret_matches("", .None)
+}

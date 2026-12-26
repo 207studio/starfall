@@ -5,12 +5,23 @@ $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-Write-Host "Building Starfall release binaries (starfall, starfall-overlay, starfall-hud)..."
+Write-Host "Building Starfall Blood CLI and Windows native helpers..."
 Push-Location $RootDir
 try {
-    cargo build --release --locked -p sf-cli -p sf-overlay -p sf-hud
-    foreach ($bin in @("starfall.exe", "starfall-overlay.exe", "starfall-hud.exe")) {
-        $src = Join-Path $RootDir "target\release\$bin"
+    New-Item -ItemType Directory -Force -Path ".blood\bin" | Out-Null
+    vein blood build cli --release -o ".blood\bin\starfall.exe"
+    Copy-Item -Force ".blood\bin\starfall.exe" (Join-Path $InstallDir "starfall.exe")
+    Write-Host "Installed $(Join-Path $InstallDir 'starfall.exe')"
+
+    Push-Location "platforms\windows"
+    try {
+        .\build.ps1
+    } finally {
+        Pop-Location
+    }
+
+    foreach ($bin in @("starfall-os-windows.exe", "starfall-overlay.exe", "starfall-hud.exe", "WebView2Loader.dll")) {
+        $src = Join-Path $RootDir "platforms\windows\build\$bin"
         if (Test-Path $src) {
             Copy-Item -Force $src (Join-Path $InstallDir $bin)
             Write-Host "Installed $(Join-Path $InstallDir $bin)"
@@ -23,4 +34,4 @@ try {
 Write-Host ""
 Write-Host "Done. Ensure $InstallDir is on your PATH, then run:"
 Write-Host "  starfall doctor"
-Write-Host "  starfall hud"
+Write-Host "  starfall up"

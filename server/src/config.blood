@@ -9,6 +9,7 @@ pub struct ServerConfig {
     pub skill_cache_path: str = "",
     pub overlay_bin: str = "",
     pub bridge_bin: str = "",
+    pub control_secret: str = "",
 }
 
 @derive(std.Eq, std.Show)

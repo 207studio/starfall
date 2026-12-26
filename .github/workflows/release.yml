@@ -28,6 +28,7 @@ jobs:
           stage="dist/starfall-${tag}-aarch64-apple-darwin"
           mkdir -p "$stage"
           cp .blood/bin/starfall "$stage/"
+          cp platforms/macos/build/starfall-os-macos "$stage/"
           cp platforms/macos/build/starfall-overlay "$stage/"
           cp platforms/macos/build/starfall-hud "$stage/"
           cp -r web "$stage/web"
@@ -54,6 +55,8 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $stage = "dist/starfall-$tag-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force $stage | Out-Null
+          if (Test-Path platforms/windows/build/starfall-os-windows.exe) { Copy-Item platforms/windows/build/starfall-os-windows.exe $stage/ }
+          if (Test-Path platforms/windows/build/WebView2Loader.dll) { Copy-Item platforms/windows/build/WebView2Loader.dll $stage/ }
           Copy-Item platforms/windows/build/starfall-overlay.exe $stage/
           Copy-Item platforms/windows/build/starfall-hud.exe $stage/
           Copy-Item -Recurse web "$stage/web"

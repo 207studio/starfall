@@ -178,6 +178,15 @@ priv fn launch(
     localized_status(status)
 }
 
+priv fn control_secret_matches(expected: str, provided: Option<str>) -> bool {
+    if expected.is_empty() { return true }
+    (provided ?? "") == expected
+}
+
+priv fn control_authorized(req: http.Request, config: ServerConfig) -> bool {
+    control_secret_matches(config.control_secret, req.header("x-starfall-secret"))
+}
+
 priv fn dispatch(
     mut req: http.Request,
     config: ServerConfig,
@@ -248,7 +257,9 @@ priv fn dispatch(
         },
         APPROVALS_ROUTE => reply_json(answer(std.json.encode(session.approvals.list()))),
         APPROVE_ROUTE => {
-            if approve_body(req) is .Some(body) {
+            if !control_authorized(req, config) {
+                reply_json(refusal(403, "승인 권한이 없는 요청이에요."))
+            } else if approve_body(req) is .Some(body) {
                 let out = approve_answer(session, body, kill_switch)
                 trim_events(events)
                 reply_json(out)
@@ -257,7 +268,9 @@ priv fn dispatch(
             }
         },
         RESPOND_ROUTE => {
-            if respond_body(req) is .Some(body) {
+            if !control_authorized(req, config) {
+                reply_json(refusal(403, "응답 권한이 없는 요청이에요."))
+            } else if respond_body(req) is .Some(body) {
                 reply_json(respond_answer(session, body))
             } else {
                 reply_json(refusal(400, "invalid response"))

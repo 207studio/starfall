@@ -284,11 +284,13 @@ priv fn run_job(
             0u8
         }
         .Serve { host, port, web_dir, .. } => {
-            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone(), bridge_bin: bins.bridge.clone() }
+            let secret = std.sys.Env.var("STARFALL_SECRET") ?? ""
+            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone(), bridge_bin: bins.bridge.clone(), control_secret: secret }
             serve_job(config, "", events)
         }
         .Up { host, port, web_dir, .. } => {
-            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone(), bridge_bin: bins.bridge.clone() }
+            let secret = std.sys.Env.var("STARFALL_SECRET") ?? ""
+            let config = server.ServerConfig { host: host.clone(), port: port, web_dir: web_dir.clone(), overlay_bin: bins.overlay.clone(), bridge_bin: bins.bridge.clone(), control_secret: secret }
             serve_job(config, bins.hud, events)
         }
         .Mcp { .. } => {
@@ -375,8 +377,11 @@ priv fn run_stack(cmd: CliCommand) -> u8 needs { std.sys.Clock, std.sys.Dns, std
         return run_mock(cmd, bins)
     }
     if bins.bridge.is_empty() {
-        write_stderr("warning: no native OS bridge found; using the mock backend\n")
-        return run_mock(cmd, bins)
+        if cmd is .Doctor { .. } {
+            return run_mock(cmd, bins)
+        }
+        write_stderr("error: native OS bridge not found; build/install starfall-os-* or pass --mock explicitly\n")
+        return 2u8
     }
     run_live(cmd, bins, stack)
 }

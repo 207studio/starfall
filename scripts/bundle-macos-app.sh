@@ -7,7 +7,7 @@ BIN_DIR="${STARFALL_BIN_DIR:-$HOME/.local/bin}"
 VERSION="${STARFALL_VERSION:-0.4.0}"
 SIGN_IDENTITY="${STARFALL_CODESIGN_IDENTITY:--}"
 
-for bin in starfall-hud starfall-overlay starfall; do
+for bin in starfall-hud starfall-overlay starfall-os-macos starfall; do
   if [ ! -x "$BIN_DIR/$bin" ]; then
     echo "missing executable: $BIN_DIR/$bin" >&2
     exit 1
@@ -22,8 +22,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$BIN_DIR/starfall-hud" "$APP/Contents/MacOS/starfall-hud"
 cp "$BIN_DIR/starfall-overlay" "$APP/Contents/MacOS/starfall-overlay"
+cp "$BIN_DIR/starfall-os-macos" "$APP/Contents/MacOS/starfall-os-macos"
 cp "$BIN_DIR/starfall" "$APP/Contents/MacOS/starfall"
-chmod 755 "$APP/Contents/MacOS/starfall-hud" "$APP/Contents/MacOS/starfall-overlay" "$APP/Contents/MacOS/starfall"
+chmod 755 "$APP/Contents/MacOS/starfall-hud" "$APP/Contents/MacOS/starfall-overlay" "$APP/Contents/MacOS/starfall-os-macos" "$APP/Contents/MacOS/starfall"
 
 if [ -f "$ROOT/assets/Starfall.icns" ]; then
   cp "$ROOT/assets/Starfall.icns" "$APP/Contents/Resources/Starfall.icns"

@@ -72,7 +72,10 @@ private:
     Handler<Interface, First, Second>* handler;
 };
 
+constexpr UINT kToggleMessage = WM_APP + 7;
+
 HWND g_window = nullptr;
+bool g_chord_latched = false;
 ICoreWebView2Controller* g_controller = nullptr;
 ICoreWebView2* g_view = nullptr;
 const wchar_t* g_notice = L"Loading Starfall\x2026";
@@ -383,8 +386,56 @@ void start_webview() {
     if (FAILED(started)) notice(L"The WebView2 Runtime is not available.");
 }
 
+void dock() {
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor)) return;
+    const RECT work = monitor.rcWork;
+    SetWindowPos(g_window, nullptr, work.left, work.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    const int dpi = static_cast<int>(GetDpiForWindow(g_window));
+    const int w = MulDiv(560, dpi, 96), h = MulDiv(220, dpi, 96);
+    SetWindowPos(g_window, nullptr, work.left + (work.right - work.left - w) / 2, work.bottom - h - MulDiv(24, dpi, 96), w, h,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void toggle() {
+    if (IsWindowVisible(g_window) && !IsIconic(g_window)) {
+        ShowWindow(g_window, SW_HIDE);
+        return;
+    }
+    if (IsIconic(g_window)) ShowWindow(g_window, SW_SHOWNOACTIVATE);
+    dock();
+    ShowWindow(g_window, SW_SHOW);
+    SetForegroundWindow(g_window);
+    if (g_controller) g_controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+}
+
+LRESULT CALLBACK keyboard(int code, WPARAM wparam, LPARAM lparam) {
+    if (code == HC_ACTION) {
+        const KBDLLHOOKSTRUCT& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+        const bool shift = key.vkCode == VK_LSHIFT || key.vkCode == VK_RSHIFT;
+        if (shift && !(key.flags & LLKHF_INJECTED) && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN)) {
+            const int other = key.vkCode == VK_LSHIFT ? VK_RSHIFT : VK_LSHIFT;
+            if (!(GetAsyncKeyState(other) & 0x8000)) {
+                g_chord_latched = false;
+            } else if (!g_chord_latched) {
+                g_chord_latched = true;
+                PostMessageW(g_window, kToggleMessage, 0, 0);
+            }
+        } else if (shift && (wparam == WM_KEYUP || wparam == WM_SYSKEYUP)) {
+            g_chord_latched = false;
+        }
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
 LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
+        case kToggleMessage:
+            toggle();
+            return 0;
         case WM_SIZE:
             fit();
             return 0;
@@ -430,23 +481,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     type.lpszClassName = L"StarfallHud";
     if (!RegisterClassW(&type)) return 1;
-    RECT work{0, 0, 1280, 720};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    const int dpi = static_cast<int>(GetDpiForSystem());
-    const int w = MulDiv(640, dpi, 96), h = MulDiv(260, dpi, 96);
-    g_window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_APPWINDOW, type.lpszClassName, L"Starfall", WS_POPUP | WS_CLIPCHILDREN,
-                               work.left + (work.right - work.left - w) / 2, work.top + MulDiv(48, dpi, 96), w, h, nullptr,
-                               nullptr, instance, nullptr);
+    g_window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_APPWINDOW, type.lpszClassName, L"Starfall", WS_POPUP | WS_CLIPCHILDREN, 0, 0,
+                               560, 220, nullptr, nullptr, instance, nullptr);
     if (!g_window) return 1;
     const DWORD corners = 2;
     DwmSetWindowAttribute(g_window, 33, &corners, sizeof(corners));
+    dock();
     ShowWindow(g_window, show);
     start_webview();
+    const HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard, instance, 0);
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    if (hook) UnhookWindowsHookEx(hook);
     if (g_view) g_view->Release();
     if (g_controller) g_controller->Release();
     CoUninitialize();

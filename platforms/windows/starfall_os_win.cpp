@@ -2,6 +2,8 @@
 #include <mmdeviceapi.h>
 #include <shellapi.h>
 #include <objidl.h>
+#include <fcntl.h>
+#include <io.h>
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
@@ -181,6 +183,36 @@ Reply observe() {
     Walk walk{window, info.hwndFocus, &snapshot};
     EnumChildWindows(window, visit, reinterpret_cast<LPARAM>(&walk));
     return {true, sfb::snapshot_json(snapshot)};
+}
+
+Reply cursor_pos() {
+    POINT at{};
+    if (!GetCursorPos(&at)) return {false, sfb::failure_json("failed", "cursor position unavailable")};
+    return {true, sfb::cursor_json({at.x, at.y})};
+}
+
+Reply element_at(const sfb::Request& r) {
+    POINT point{r.point.x, r.point.y};
+    if (!r.has_point && !GetCursorPos(&point)) return {false, sfb::failure_json("failed", "cursor position unavailable")};
+    const HWND window = WindowFromPoint(point);
+    if (!window) return {false, sfb::failure_json("target_not_found", "no window at point")};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    wchar_t class_name[256] = {};
+    GetClassNameW(window, class_name, 256);
+    const sfb::Control control = sfb::classify(sfw::narrow(class_name), static_cast<std::uint32_t>(GetWindowLongW(window, GWL_STYLE)));
+    const HWND root = GetAncestor(window, GA_ROOT);
+    sfb::Element element;
+    element.app_name = process_name(pid);
+    element.role = control.role;
+    element.bounds = bounds_of(window);
+    element.secure = control.secure || (control.editable && masks_input(window));
+    if (root && !(element.secure && root == window)) element.window_title = caption(root);
+    if (!element.secure) {
+        if (control.editable) element.value = control_text(window);
+        else element.title = caption(window);
+    }
+    return {true, sfb::element_json(element)};
 }
 
 std::vector<unsigned char> encode_jpeg(int width, int height, void* pixels) {
@@ -515,6 +547,9 @@ Reply run(const sfb::Request& r) {
     switch (r.op) {
     case sfb::Op::Permissions: return {true, sfb::permissions_json(desktop_available(), elevated())};
     case sfb::Op::AudioCaps: return {true, audio_caps()};
+    case sfb::Op::CursorPos: return cursor_pos();
+    case sfb::Op::ElementAt: return element_at(r);
+    case sfb::Op::Quit: return {true, sfb::quit_json()};
     case sfb::Op::Observe: return observe();
     case sfb::Op::Capture: return capture();
     case sfb::Op::Click:
@@ -565,6 +600,43 @@ std::string read_stdin() {
     return input;
 }
 
+bool read_line(std::string& line, bool& oversized) {
+    line.clear();
+    oversized = false;
+    std::streambuf* in = std::cin.rdbuf();
+    for (int c = in->sbumpc(); c != std::char_traits<char>::eof(); c = in->sbumpc()) {
+        if (c == '\n') return true;
+        if (line.size() < sfb::kMaxRequest) line.push_back(static_cast<char>(c));
+        else oversized = true;
+    }
+    return !line.empty();
+}
+
+int daemon() {
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    std::string line;
+    bool oversized = false;
+    while (read_line(line, oversized)) {
+        if (!oversized && line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        sfb::Request request;
+        std::string error, op, json;
+        bool quit = false;
+        if (oversized) {
+            json = sfb::rejection_json(op, "request is too large");
+        } else if (!sfb::parse_request(line, request, error, &op)) {
+            json = sfb::rejection_json(op, error);
+        } else {
+            json = run(request).json;
+            quit = request.op == sfb::Op::Quit;
+        }
+        std::printf("%s\n", json.c_str());
+        if (std::fflush(stdout) != 0) return 1;
+        if (quit) break;
+    }
+    return 0;
+}
+
 std::vector<std::string> arguments() {
     std::vector<std::string> out;
     int count = 0;
@@ -575,7 +647,7 @@ std::vector<std::string> arguments() {
 }
 
 bool parse_arguments(const std::vector<std::string>& args, sfb::Request& out, std::string& error, std::string& op) {
-    error = "usage: starfall-os-windows --self-test | --rpc [json] | <op> [args-json]";
+    error = "usage: starfall-os-windows --self-test | --daemon | --rpc [json] | <op> [args-json]";
     if (args.empty() || args.size() > 2) return false;
     if (args[0] == "--rpc") return sfb::parse_request(args.size() == 2 ? args[1] : read_stdin(), out, error, &op);
     op = args[0];
@@ -603,6 +675,7 @@ int main() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const std::vector<std::string> args = arguments();
     if (args.size() == 1 && args[0] == "--self-test") return self_test();
+    if (args.size() == 1 && args[0] == "--daemon") return daemon();
     sfb::Request request;
     std::string error, op;
     if (!parse_arguments(args, request, error, op)) {

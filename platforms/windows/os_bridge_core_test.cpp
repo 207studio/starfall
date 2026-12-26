@@ -145,6 +145,45 @@ void responses() {
     CHECK(sfb::hex64(sfb::fnv1a("", 0)) == "cbf29ce484222325");
 }
 
+void cursor_aware() {
+    CHECK(request(R"({"op":"cursor_pos"})").op == sfb::Op::CursorPos);
+    CHECK(request(R"({"op":"quit"})").op == sfb::Op::Quit);
+    const sfb::Request at = request(R"({"op":"element_at","args":{"x":-5,"y":7}})");
+    CHECK(at.op == sfb::Op::ElementAt && at.has_point && at.point.x == -5 && at.point.y == 7);
+    const sfb::Request here = request(R"({"op":"element_at"})");
+    CHECK(here.op == sfb::Op::ElementAt && !here.has_point);
+    CHECK(request(R"({"op":"element_at","args":{"point":{"x":1,"y":2}}})").point.y == 2);
+    for (const char* bad : {R"({"op":"element_at","args":{"x":1}})",
+                            R"({"op":"element_at","args":{"x":"1","y":2}})"}) {
+        sfb::Request junk;
+        std::string error;
+        CHECK(!sfb::parse_request(bad, junk, error));
+        CHECK(!error.empty());
+    }
+
+    CHECK(json(sfb::rejection_json("element_at", "x")).get("error")->text == "invalid_request");
+    CHECK(sfb::quit_json() == R"({"ok":true})");
+    CHECK(sfb::cursor_json({-3, 4}) == R"({"x":-3,"y":4})");
+    sfb::Element e;
+    e.app_name = "notepad";
+    e.window_title = "a\nb";
+    e.role = "text_field";
+    e.title = "t";
+    e.value = "v\"w";
+    e.bounds = {-1, 2, 3, 4};
+    const std::string shown = sfb::element_json(e);
+    CHECK(shown.find('\n') == std::string::npos);
+    CHECK(json(shown).get("window_title")->text == "a\nb" && json(shown).get("value")->text == "v\"w");
+    CHECK(json(shown).get("bounds")->get("x")->number == -1 && json(shown).get("bounds")->get("h")->number == 4);
+    CHECK(!json(shown).get("secure")->boolean);
+    e.secure = true;
+    e.title = "hunter2";
+    e.value = "hunter2";
+    const std::string masked = sfb::element_json(e);
+    CHECK(masked.find("hunter2") == std::string::npos);
+    CHECK(json(masked).get("secure")->boolean && json(masked).get("value")->text.empty());
+}
+
 }
 
 int main() {
@@ -152,6 +191,7 @@ int main() {
     guards();
     keys();
     responses();
+    cursor_aware();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

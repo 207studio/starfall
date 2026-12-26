@@ -5,11 +5,12 @@ namespace sfb {
 
 enum class Op {
     Permissions, Observe, Capture, Click, MoveCursor, Drag, Scroll, TypeText, Paste, KeyCombo,
-    OpenApp, OpenUrl, AxAction, AxSetValue, AudioCaps
+    OpenApp, OpenUrl, AxAction, AxSetValue, AudioCaps, CursorPos, ElementAt, Quit
 };
 
 static const char* const kOps[] = {"permissions", "observe", "capture", "click", "move_cursor", "drag", "scroll", "type_text",
-                                   "paste", "key_combo", "open_app", "open_url", "ax_action", "ax_set_value", "audio_caps"};
+                                   "paste", "key_combo", "open_app", "open_url", "ax_action", "ax_set_value", "audio_caps",
+                                   "cursor_pos", "element_at", "quit"};
 
 enum class Button { Left, Right, Middle };
 
@@ -88,7 +89,11 @@ inline bool build_request(const std::string& op, const sfo::Json& args, Request&
     case Op::Observe:
     case Op::Capture:
     case Op::AudioCaps:
+    case Op::CursorPos:
+    case Op::Quit:
         return true;
+    case Op::ElementAt:
+        return optional_point(args, out.point, out.has_point, error);
     case Op::Click: {
         static const char* const buttons[] = {"left", "right", "middle"};
         if (!optional_point(args, out.point, out.has_point, error)) return false;
@@ -391,6 +396,24 @@ inline std::string snapshot_json(const Snapshot& s) {
            nodes + ",\"content_hash\":\"" + hex64(fnv1a(seed.data(), seed.size())) + "\"}";
 }
 
+struct Element {
+    std::string app_name, window_title, role, title, value;
+    Bounds bounds;
+    bool secure = false;
+};
+
+inline std::string quit_json() { return "{\"ok\":true}"; }
+
+inline std::string cursor_json(Point p) { return "{\"x\":" + std::to_string(p.x) + ",\"y\":" + std::to_string(p.y) + "}"; }
+
+inline std::string element_json(const Element& e) {
+    const std::string hidden;
+    return "{\"app_name\":" + sfo::quote_json(e.app_name) + ",\"window_title\":" + sfo::quote_json(e.window_title) +
+           ",\"role\":" + sfo::quote_json(e.role) + ",\"title\":" + sfo::quote_json(e.secure ? hidden : e.title) +
+           ",\"value\":" + sfo::quote_json(e.secure ? hidden : e.value) + ",\"bounds\":" + bounds_json(e.bounds) +
+           ",\"secure\":" + boolean(e.secure) + "}";
+}
+
 inline std::string permissions_json(bool desktop, bool elevated) {
     const char* note = !desktop   ? "No interactive input desktop (locked, service session or secure desktop)"
                        : elevated ? ""
@@ -456,6 +479,7 @@ inline std::string rejection_json(const std::string& op, const std::string& erro
     if (!known_op(op)) return failure_json("unknown_op", "unknown op: " + op);
     std::size_t index = 0;
     while (op != kOps[index]) ++index;
+    if (static_cast<Op>(index) == Op::ElementAt) return failure_json("invalid_request", error);
     return outcome_json(false, rung_of(static_cast<Op>(index)), "invalid arguments: " + error);
 }
 

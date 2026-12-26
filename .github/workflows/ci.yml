@@ -13,22 +13,31 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  blood-and-macos:
+  macos:
     name: Blood 0.0.22 & macOS Native
-    runs-on: [self-hosted, macOS, mac-mini]
+    runs-on: macos-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - name: Install Blood 0.0.22
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C /tmp
+          find /tmp -maxdepth 3 -name blood -type f -perm +111 -exec cp {} "$HOME/.blood/bin/blood" \;
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
       - name: Check, test, and build Starfall (Blood 0.0.22)
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
-          vein blood pkg fetch
-          vein blood check
-          vein blood test
+          blood pkg fetch
+          blood check
+          blood test
           mkdir -p .blood/bin
-          vein blood build cli -o .blood/bin/starfall
+          blood build cli -o .blood/bin/starfall
           .blood/bin/starfall version
           .blood/bin/starfall overlay-test >/dev/null
       - name: Build and test macOS native shell & overlay
@@ -37,17 +46,11 @@ jobs:
           set -euo pipefail
           cd platforms/macos
           ./test.sh
-      - name: Cross-check Windows & Linux platform cores
-        shell: bash
-        run: |
-          set -euo pipefail
-          (cd platforms/windows && ./cross-check.sh)
-          (cd platforms/linux && ./cross-check.sh)
 
-  windows-native:
+  windows:
     name: Windows Native (Win32/GDI+/WebView2)
-    runs-on: [self-hosted, Windows, workstation]
-    timeout-minutes: 15
+    runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - name: Build and test Windows native shell & overlay
@@ -56,12 +59,29 @@ jobs:
           Set-Location platforms/windows
           .\build.ps1
 
-  linux-native:
-    name: Linux Native (C++17 Core)
+  linux:
+    name: Blood 0.0.22 & Linux Native
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - name: Install Blood 0.0.22
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C /tmp
+          find /tmp -maxdepth 3 -name blood -type f -executable -exec cp {} "$HOME/.blood/bin/blood" \;
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+      - name: Check and test Starfall (Blood 0.0.22)
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+          blood test
       - name: Test Linux native core
         shell: bash
         run: |

@@ -1,0 +1,229 @@
+namespace runtime
+
+priv layer RecordingShell(state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>): execution.ShellExecutor {
+    fn run(command: str, _cwd: Option<str>) -> execution.ExecOutcome fails { execution.OsError } {
+        state.with_mutex { mut g => g.log.push("shell:${command}") }
+        execution.ExecOutcome { ok: true, rung: .AxAction, detail: "ran" }
+    }
+}
+
+priv layer RecordingPeers(state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>): execution.PeerAgentBus {
+    fn list(_app: Option<str>) -> Vec<protocol.PeerSessionSummary> fails { execution.OsError } {
+        []
+    }
+
+    fn read(_app: str, _session_id: str, _limit: u64) -> Vec<protocol.PeerMessage> fails { execution.OsError } {
+        []
+    }
+
+    fn send(app: str, _session_id: Option<str>, text: str, _wait_reply: bool) -> protocol.PeerMessage fails { execution.OsError } {
+        state.with_mutex { mut g => g.log.push("peer:${app}:${text}") }
+        protocol.PeerMessage { role: "assistant", text: "ok" }
+    }
+}
+
+enum Decision {
+    Leave,
+    Approve,
+    Reject,
+}
+
+struct Flow {
+    first: protocol.TaskRunStatus,
+    second: Option<protocol.TaskRunStatus>,
+    queued: u64,
+    prompt: Option<str>,
+    log: Vec<str>,
+    receipts: Vec<execution.AuditReceipt>,
+}
+
+priv fn drive_request(goal: str) -> protocol.TaskRunRequest {
+    protocol.TaskRunRequest { goal: goal.clone(), mode: .Drive, max_steps: 3 }
+}
+
+priv fn run_flow(req: protocol.TaskRunRequest, steps: Vec<protocol.ActionCommand>, decision: Decision) -> Flow {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    defer { execution.DisplayLockTable.close(move locks) }
+    let approvals = ApprovalQueue.new()
+    defer { ApprovalQueue.close(move approvals) }
+    let broker = HumanInputBroker.new()
+    defer { HumanInputBroker.close(move broker) }
+    let kill = safety.KillSwitch.new()
+    let cache = SkillCache.new(4)
+    let receipts: Vec<execution.AuditReceipt> = []
+    let second: Option<protocol.TaskRunStatus> = .None
+    let queued: u64 = 0
+    let prompt: Option<str> = .None
+    let first = provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        RecordingShell(state),
+        RecordingPeers(state),
+        engine.ScriptedPlanner(steps.clone()),
+        MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+    } {
+        let status = run_task_with_approvals(req, "run-a", locks, kill, DispatchShield.new(), mut cache, approvals, broker)
+        queued = approvals.list().len()
+        prompt = broker.pending_prompt("run-a")
+        match decision {
+            .Leave => {},
+            .Approve => {
+                if approvals.take("run-a") is .Some(pending) {
+                    second = .Some(execute_approved(pending, req.mode, kill, DispatchShield.new()))
+                }
+            },
+            .Reject => {
+                if approvals.take("run-a") is .Some(pending) {
+                    second = .Some(reject_approval(pending))
+                }
+            },
+        }
+        receipts = execution.ReceiptSink.recent(20)
+        status
+    }
+    Flow {
+        first: first,
+        second: second,
+        queued: queued,
+        prompt: prompt,
+        log: state.with_mutex { mut g => g.log.clone() },
+        receipts: receipts,
+    }
+}
+
+priv fn approve_forged(action: protocol.ActionCommand, verdict: protocol.SafetyVerdict, tripped: bool) -> Flow {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let kill = safety.KillSwitch.new()
+    if tripped { kill.trip() }
+    let pending = PendingApproval { run_id: "run-a", step_index: 0, action: action.clone(), verdict: verdict.clone(), prompt: "go?" }
+    let receipts: Vec<execution.AuditReceipt> = []
+    let status = provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        RecordingShell(state),
+        RecordingPeers(state),
+        MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+    } {
+        let result = execute_approved(pending, .Drive, kill, DispatchShield.new())
+        receipts = execution.ReceiptSink.recent(20)
+        result
+    }
+    Flow {
+        first: status,
+        second: .None,
+        queued: 0,
+        prompt: .None,
+        log: state.with_mutex { mut g => g.log.clone() },
+        receipts: receipts,
+    }
+}
+
+test "approved agent message is sent with the owner framing" {
+    let steps: Vec<protocol.ActionCommand> = [protocol.ActionCommand.AgentMessage { app: "codex", text: "hello" }]
+    let flow = run_flow(drive_request("greet the other agent"), steps, .Approve)
+    assert flow.first.state == .WaitingConfirmation
+    assert flow.queued == 1
+    assert flow.prompt.is_some()
+    let .Some(done) = flow.second else {
+        assert false
+        return
+    }
+    assert done.state == .Completed
+    assert flow.log.len() == 1
+    assert flow.log[0] == "peer:codex:[From Starfall, acting on owner's behalf]\nhello"
+    assert flow.receipts[flow.receipts.len() - 1].phase == .Executed
+}
+
+test "approved shell command runs through the shell executor" {
+    let steps: Vec<protocol.ActionCommand> = [protocol.ActionCommand.RunShell { command: "ls" }]
+    let flow = run_flow(drive_request("list the files here"), steps, .Approve)
+    assert flow.first.state == .WaitingConfirmation
+    let .Some(prompt) = flow.prompt else {
+        assert false
+        return
+    }
+    assert prompt.contains("ls")
+    let .Some(done) = flow.second else {
+        assert false
+        return
+    }
+    assert done.state == .Completed
+    assert done.steps_taken == 1
+    assert flow.log.len() == 1
+    assert flow.log[0] == "shell:ls"
+}
+
+test "deny verdicts and forged confirmations cannot be approved" {
+    let command = protocol.ActionCommand.RunShell { command: "rm -rf /" }
+    for claimed in [protocol.SafetyAction.Deny, protocol.SafetyAction.Confirm] {
+        let verdict = protocol.SafetyVerdict { action: claimed, effect: .Irreversible, rule_id: "shell_command", reason: "Confirm shell command" }
+        let flow = approve_forged(command, verdict, false)
+        assert flow.first.state == .Failed
+        assert flow.first.stop_reason == .Some(.SafetyDenied)
+        assert flow.log.is_empty()
+        assert flow.receipts[0].phase == .Blocked
+    }
+}
+
+test "kill switch cancels an approved action" {
+    let verdict = protocol.SafetyVerdict { action: .Confirm, effect: .ExternalSideEffect, rule_id: "shell_command", reason: "Confirm shell command" }
+    let flow = approve_forged(protocol.ActionCommand.RunShell { command: "ls" }, verdict, true)
+    assert flow.first.state == .Cancelled
+    assert flow.first.stop_reason == .Some(.KillSwitch)
+    assert flow.log.is_empty()
+}
+
+test "rejected approval cancels and records a block" {
+    let steps: Vec<protocol.ActionCommand> = [protocol.ActionCommand.RunShell { command: "ls" }]
+    let flow = run_flow(drive_request("list the files here"), steps, .Reject)
+    let .Some(done) = flow.second else {
+        assert false
+        return
+    }
+    assert done.state == .Cancelled
+    assert done.stop_reason == .Some(.UserCancelled)
+    assert flow.log.is_empty()
+    assert flow.receipts.len() == 1
+    assert flow.receipts[0].phase == .Blocked
+}
+
+test "planner questions are registered with the broker" {
+    let steps: Vec<protocol.ActionCommand> = [protocol.ActionCommand.AskUser { prompt: "2FA code?" }]
+    let flow = run_flow(drive_request("sign in to the portal"), steps, .Leave)
+    assert flow.first.state == .WaitingHumanInput
+    assert flow.prompt == .Some("2FA code?")
+    assert flow.queued == 0
+}
+
+test "target app is opened before acting" {
+    let req = drive_request("jot the meeting down")
+    req.target_app = .Some("Notes")
+    let steps: Vec<protocol.ActionCommand> = [protocol.ActionCommand.TypeText { text: "hi", target_ref: .Some("n2") }]
+    let flow = run_flow(req, steps, .Leave)
+    assert flow.log.len() >= 2
+    assert flow.log[0] == "open_app:Notes"
+}
+
+test "unknown engine id fails closed" {
+    let req = drive_request("jot the meeting down")
+    req.engine_id = .Some("missing")
+    let flow = run_flow(req, [protocol.ActionCommand.RunShell { command: "ls" }], .Leave)
+    assert flow.first.state == .Failed
+    assert flow.log.is_empty()
+    assert flow.queued == 0
+}

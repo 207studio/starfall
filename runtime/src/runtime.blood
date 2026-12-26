@@ -68,6 +68,55 @@ priv fn guide(req: protocol.TaskRunRequest, run_id: str, kill_switch: safety.Kil
     ending(.Completed, .Completed, "guide completed", taken)
 }
 
+priv fn same_app(left: str, right: str) -> bool {
+    std.text.lower(left.trim()) == std.text.lower(right.trim())
+}
+
+priv fn engine_available(wanted: str) -> bool needs { engine.Planner } {
+    for status in engine.Planner.status() {
+        if status.id == wanted && status.available { return true }
+    }
+    false
+}
+
+priv fn enter_target_app(
+    req: protocol.TaskRunRequest,
+    run_id: str,
+    tree: protocol.UiTreeSnapshot,
+) -> Result<protocol.UiTreeSnapshot, Ending> needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, std.sys.Clock } {
+    let .Some(app) = req.target_app else { return Result.Ok(tree.clone()) }
+    let acts = req.mode == protocol.InputMode.Drive || req.mode == protocol.InputMode.Background
+    if !acts || same_app(tree.app_name, app) { return Result.Ok(tree.clone()) }
+    if execution.SurfacePolicy.check_surface(app, "") == execution.SurfaceVerdict.Deny {
+        record(run_id, 0, .Blocked, "surface denied")
+        return Result.Err(ending(.Failed, .SafetyDenied, "surface denied by policy", 0))
+    }
+    let switched: Result<protocol.UiTreeSnapshot, str> = try {
+        let opened = execution.OsBackend.open_app(app)?
+        if opened.ok {
+            Result.Ok(execution.OsBackend.observe_tree()?)
+        } else {
+            Result.Err("open $app failed: ${opened.detail}")
+        }
+    } catch {
+        e => Result.Err("open $app failed: $e"),
+    }
+    match switched {
+        .Ok(snapshot) => {
+            if !same_app(snapshot.app_name, app) {
+                record(run_id, 0, .Failed, "open_app did not focus $app")
+                return Result.Err(failed("target app $app is not in front", 0))
+            }
+            record(run_id, 0, .Executed, "open_app $app for target_app")
+            Result.Ok(snapshot.clone())
+        },
+        .Err(message) => {
+            record(run_id, 0, .Failed, message)
+            Result.Err(failed(message, 0))
+        },
+    }
+}
+
 priv fn drive_loop(
     req: protocol.TaskRunRequest,
     run_id: str,
@@ -75,6 +124,8 @@ priv fn drive_loop(
     shield: DispatchShield,
     mut cache: SkillCache,
     started_ns: u64,
+    approvals: ApprovalQueue,
+    broker: HumanInputBroker,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
     let history: Vec<str> = []
     let recorded: Vec<protocol.ActionCommand> = []
@@ -91,9 +142,18 @@ priv fn drive_loop(
         } catch {
             e => Result.Err("observe failed: $e"),
         }
-        let tree = match observed {
+        let current = match observed {
             .Ok(snapshot) => snapshot.clone(),
             .Err(message) => return failed(message, step),
+        }
+        let settled: Result<protocol.UiTreeSnapshot, Ending> = if step == 0 {
+            enter_target_app(req, run_id, current)
+        } else {
+            Result.Ok(current.clone())
+        }
+        let tree = match settled {
+            .Ok(snapshot) => snapshot.clone(),
+            .Err(stopped) => return ending(stopped.state, stopped.reason, stopped.summary, stopped.steps),
         }
         let redacted = safety.redact_snapshot(tree)
         if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
@@ -133,6 +193,11 @@ priv fn drive_loop(
             }
         }
         if chosen.is_none() {
+            if req.engine_id is .Some(wanted) {
+                if !engine_available(wanted) {
+                    return failed("engine '$wanted' is not available", step)
+                }
+            }
             let asked_ns = std.sys.Clock.now()
             let planned: Result<protocol.ActionCommand, engine.EngineError> = try engine.Planner.plan_step(req.goal, packet, history)
             infer_us = micros_since(asked_ns)
@@ -167,9 +232,18 @@ priv fn drive_loop(
             },
             .Confirm => {
                 EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: run_id.clone(), verdict: verdict.clone() })
+                let prompt = approval_prompt(action, verdict)
+                approvals.put(PendingApproval {
+                    run_id: run_id.clone(),
+                    step_index: step,
+                    action: action.clone(),
+                    verdict: verdict.clone(),
+                    prompt: prompt.clone(),
+                })
+                broker.request(run_id, prompt)
                 EventSink.emit(protocol.SessionEvent.NeedsHumanInput {
                     run_id: run_id.clone(),
-                    prompt: verdict.reason.clone(),
+                    prompt: prompt.clone(),
                     reason: verdict.rule_id.clone(),
                 })
                 return ending(.WaitingConfirmation, .NeedsHumanInput, verdict.reason, step)
@@ -199,6 +273,7 @@ priv fn drive_loop(
         }
 
         if action is .AskUser { prompt, reason } {
+            broker.request(run_id, prompt)
             EventSink.emit(protocol.SessionEvent.NeedsHumanInput {
                 run_id: run_id.clone(),
                 prompt: prompt.clone(),
@@ -288,6 +363,8 @@ priv fn drive_leased(
     shield: DispatchShield,
     mut cache: SkillCache,
     started_ns: u64,
+    approvals: ApprovalQueue,
+    broker: HumanInputBroker,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
     if kill_switch.is_tripped() { return killed(0) }
     let observed: Result<u32, str> = try {
@@ -306,7 +383,7 @@ priv fn drive_leased(
         execution.LeaseError.Conflict { current_holder, .. } => Option.Some("display lease held by $current_holder"),
     }
     if conflict is .Some(message) { return failed(message, 0) }
-    let result = drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns)
+    let result = drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker)
     let _ = locks.release(display_id, run_id)
     result
 }
@@ -319,14 +396,31 @@ pub fn run_task(
     shield: DispatchShield,
     mut cache: SkillCache,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+    let approvals = ApprovalQueue.new()
+    defer { ApprovalQueue.close(move approvals) }
+    let broker = HumanInputBroker.new()
+    defer { HumanInputBroker.close(move broker) }
+    run_task_with_approvals(req, run_id, locks, kill_switch, shield, mut cache, approvals, broker)
+}
+
+pub fn run_task_with_approvals(
+    req: protocol.TaskRunRequest,
+    run_id: str,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    mut cache: SkillCache,
+    approvals: ApprovalQueue,
+    broker: HumanInputBroker,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
     let started_ns = std.sys.Clock.now()
     EventSink.emit(protocol.SessionEvent.RunStarted { run_id: run_id.clone(), goal: req.goal.clone(), mode: req.mode })
     let result = if req.mode == protocol.InputMode.Guide {
         guide(req, run_id, kill_switch)
     } else if execution.DisplayLockTable.requires_lease(req.mode) {
-        drive_leased(req, run_id, locks, kill_switch, shield, mut cache, started_ns)
+        drive_leased(req, run_id, locks, kill_switch, shield, mut cache, started_ns, approvals, broker)
     } else {
-        drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns)
+        drive_loop(req, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker)
     }
     let status = protocol.TaskRunStatus {
         run_id: run_id.clone(),

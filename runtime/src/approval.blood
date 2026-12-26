@@ -1,0 +1,184 @@
+namespace runtime
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PendingApproval {
+    pub run_id: str,
+    pub step_index: u32,
+    pub action: protocol.ActionCommand,
+    pub verdict: protocol.SafetyVerdict,
+    pub prompt: str,
+}
+
+pub struct ApprovalQueue {
+    pending: std.sync.Mutex<Map<str, PendingApproval>>,
+}
+
+pub fn ApprovalQueue.new() -> ApprovalQueue {
+    ApprovalQueue { pending: std.sync.Mutex.new(Map.new()) }
+}
+
+pub fn ApprovalQueue.close(move queue: ApprovalQueue) {
+    let _ = std.sync.Mutex.into_inner(move queue.pending)
+}
+
+pub fn ApprovalQueue.put(queue: ApprovalQueue, approval: PendingApproval) {
+    queue.pending.with { mut g =>
+        g.insert(approval.run_id.clone(), approval.clone())
+    }
+}
+
+pub fn ApprovalQueue.get(queue: ApprovalQueue, run_id: str) -> Option<PendingApproval> {
+    queue.pending.with { mut g => g.get_cloned(run_id) }
+}
+
+pub fn ApprovalQueue.take(queue: ApprovalQueue, run_id: str) -> Option<PendingApproval> {
+    queue.pending.with { mut g => g.remove(run_id) }
+}
+
+pub fn ApprovalQueue.list(queue: ApprovalQueue) -> Vec<PendingApproval> {
+    queue.pending.with { mut g =>
+        let out: Vec<PendingApproval> = []
+        for run_id in g.keys_view() {
+            if g.get_cloned(run_id) is .Some(approval) { out.push(approval.clone()) }
+        }
+        out
+    }
+}
+
+priv fn approval_detail(action: protocol.ActionCommand) -> str {
+    match action {
+        .RunShell { command, cwd } => {
+            if cwd is .Some(dir) { "$command (in $dir)" } else { command.clone() }
+        },
+        .AgentMessage { app, text, .. } => "$app: $text",
+        .TypeText { text, .. } => text.clone(),
+        .Paste { text, .. } => text.clone(),
+        .OpenUrl { url } => url.clone(),
+        .KeyCombo { keys } => std.text.join(keys, "+"),
+        _ => action_name(action),
+    }
+}
+
+fn approval_prompt(action: protocol.ActionCommand, verdict: protocol.SafetyVerdict) -> str {
+    "${verdict.reason}: ${approval_detail(action)}"
+}
+
+priv fn finish(approval: PendingApproval, mode: protocol.InputMode, result: Ending, started_ns: u64) -> protocol.TaskRunStatus needs { EventSink, std.sys.Clock } {
+    let status = protocol.TaskRunStatus {
+        run_id: approval.run_id.clone(),
+        state: result.state,
+        mode: mode,
+        steps_taken: result.steps,
+        stop_reason: .Some(result.reason),
+        summary: result.summary.clone(),
+        elapsed_ms: micros_since(started_ns) / 1000,
+    }
+    EventSink.emit(protocol.SessionEvent.RunFinished { status: status.clone() })
+    status
+}
+
+priv fn block(approval: PendingApproval, move result: Ending, rule: str) -> Ending needs { execution.ReceiptSink, std.sys.Clock } {
+    let name = action_name(approval.action)
+    record(approval.run_id, approval.step_index, .Blocked, "$name blocked: $rule")
+    result
+}
+
+priv fn refuse(approval: PendingApproval, summary: str, rule: str) -> Ending needs { execution.ReceiptSink, std.sys.Clock } {
+    block(approval, ending(.Failed, .SafetyDenied, summary, approval.step_index), rule)
+}
+
+priv fn run_approved(
+    approval: PendingApproval,
+    mode: protocol.InputMode,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
+    let step = approval.step_index
+    if kill_switch.is_tripped() { return block(approval, move killed(step), "kill_switch") }
+    match approval.verdict.action {
+        .Confirm => {},
+        .Deny => return refuse(approval, "a denied action cannot be approved", approval.verdict.rule_id),
+        .Allow => return refuse(approval, "only a confirm verdict can be approved", "not_confirmable"),
+    }
+    if mode == protocol.InputMode.Guide {
+        return refuse(approval, "guide mode never acts", "guide_mode")
+    }
+    let observed: Result<protocol.UiTreeSnapshot, str> = try {
+        Result.Ok(execution.OsBackend.observe_tree()?)
+    } catch {
+        e => Result.Err("observe failed: $e"),
+    }
+    let tree = match observed {
+        .Ok(snapshot) => snapshot.clone(),
+        .Err(message) => return block(approval, failed(message, step), "observe_failed"),
+    }
+    if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+        return refuse(approval, "surface denied by policy", "surface_denied")
+    }
+    let redacted = safety.redact_snapshot(tree)
+    let marked = perception.assign_som_marks(redacted.0)
+    let action = approval.action.clone()
+    let name = action_name(action)
+    let node = target_node(action, marked.0)
+    let fresh = safety.evaluate(action, node, kill_switch.is_tripped())
+    let changed = match fresh.action {
+        .Deny => true,
+        .Confirm => fresh.rule_id != approval.verdict.rule_id,
+        .Allow => false,
+    }
+    if changed {
+        EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: approval.run_id.clone(), verdict: fresh.clone() })
+        return refuse(approval, "approval no longer matches the screen: ${fresh.reason}", fresh.rule_id)
+    }
+    for point in touched_points(action, node, mode) {
+        if shield.is_shielded(point) {
+            return refuse(approval, "target is under a shielded HUD region", "dispatch_shield")
+        }
+    }
+    if mode == protocol.InputMode.DryRun {
+        record(approval.run_id, step, .Planned, "$name via approval")
+        return ending(.Completed, .Completed, "dry run planned $name", step + 1)
+    }
+    if kill_switch.is_tripped() { return block(approval, move killed(step), "kill_switch") }
+
+    let exec_ns = std.sys.Clock.now()
+    let outcome = try {
+        perform(action, node, mode)?
+    } catch {
+        e => refused("$e"),
+    }
+    EventSink.emit(protocol.SessionEvent.StepExecuted {
+        run_id: approval.run_id.clone(),
+        telemetry: protocol.ActionTelemetry {
+            step_index: step,
+            via: "approval",
+            rung: outcome.rung,
+            exec_us: micros_since(exec_ns),
+            ok: outcome.ok,
+        },
+        detail: outcome.detail.clone(),
+    })
+    if !outcome.ok {
+        record(approval.run_id, step, .Failed, "$name failed: ${outcome.detail}")
+        return failed(outcome.detail, step + 1)
+    }
+    record(approval.run_id, step, .Executed, "$name via approval")
+    ending(.Completed, .Completed, outcome.detail, step + 1)
+}
+
+pub fn execute_approved(
+    approval: PendingApproval,
+    mode: protocol.InputMode,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    let result = run_approved(approval, mode, kill_switch, shield)
+    finish(approval, mode, result, started_ns)
+}
+
+pub fn reject_approval(approval: PendingApproval) -> protocol.TaskRunStatus needs { execution.ReceiptSink, EventSink, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    let result = block(approval, ending(.Cancelled, .UserCancelled, "approval rejected", approval.step_index), "rejected")
+    finish(approval, .Drive, result, started_ns)
+}

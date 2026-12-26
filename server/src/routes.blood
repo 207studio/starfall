@@ -272,9 +272,9 @@ priv fn dispatch(
                 if text.is_empty() {
                     reply_json(refusal(400, "text is required"))
                 } else if is_screen_question(text) {
-                    reply_json(question_answer(text, body.context))
+                    reply_json(question_answer(text, body.context, body.r#region))
                 } else {
-                    match ask_request(text) {
+                    match ask_request(text, body.r#region) {
                         .Ok(request) => {
                             let status = launch(request, config, session, locks, kill_switch, events, driver)
                             reply_json(answer(std.json.encode(guide_summary(status, request.guide_steps))))

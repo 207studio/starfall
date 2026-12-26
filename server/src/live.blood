@@ -201,6 +201,7 @@ struct AskBody {
     text: Option<str> = Option.None,
     goal: Option<str> = Option.None,
     context: Option<execution.CursorElement> = Option.None,
+    r#region: Option<protocol.Rect> = Option.None,
 }
 
 @derive(std.Json)
@@ -386,7 +387,52 @@ priv fn described(text: str, element: execution.CursorElement, labels: Vec<str>)
     std.text.join(parts, "\n")
 }
 
-fn question_answer(text: str, context: Option<execution.CursorElement>) -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+priv fn rects_overlap(a: protocol.Rect, b: protocol.Rect) -> bool {
+    let ax1 = a.x.to_i64()
+    let ay1 = a.y.to_i64()
+    let ax2 = ax1 + a.w.to_i64()
+    let ay2 = ay1 + a.h.to_i64()
+    let bx1 = b.x.to_i64()
+    let by1 = b.y.to_i64()
+    let bx2 = bx1 + b.w.to_i64()
+    let by2 = by1 + b.h.to_i64()
+    a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0 && ax1 < bx2 && ax2 > bx1 && ay1 < by2 && ay2 > by1
+}
+
+priv fn region_labels(tree: protocol.UiTreeSnapshot, area: protocol.Rect) -> Vec<str> {
+    let labels: Vec<str> = []
+    for node in tree.nodes {
+        if labels.len() < LABELS_SHOWN && !node.secure && !node.title.is_empty() && rects_overlap(node.bounds, area) {
+            labels.push(node.title.clone())
+        }
+    }
+    labels
+}
+
+fn question_answer(text: str, context: Option<execution.CursorElement>, area: Option<protocol.Rect>) -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+    if area is .Some(rect) {
+        if rect.w > 0 && rect.h > 0 {
+            match visible_tree() {
+                .Ok(tree) => {
+                    let labels = region_labels(tree, rect)
+                    let element = execution.CursorElement {
+                        app_name: tree.app_name.clone(),
+                        window_title: tree.window_title.clone(),
+                        role: "region",
+                        title: "선택한 영역 (${rect.w}×${rect.h})",
+                        value: "",
+                        bounds: rect,
+                    }
+                    return answer(std.json.encode(AskReply {
+                        kind: "answer",
+                        answer: described(text, element, labels),
+                        context: element.clone(),
+                    }))
+                },
+                .Err(refused) => return refused,
+            }
+        }
+    }
     let pointed: Option<execution.CursorElement> = .None
     if context is .Some(element) {
         if !(element.app_name.is_empty() && element.title.is_empty() && element.value.is_empty()) {
@@ -432,7 +478,7 @@ priv fn guide_target(text: str, tree: protocol.UiTreeSnapshot) -> Vec<protocol.G
     steps
 }
 
-fn ask_request(text: str) -> Result<protocol.TaskRunRequest, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
+fn ask_request(text: str, area: Option<protocol.Rect>) -> Result<protocol.TaskRunRequest, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
     let mode = classify_auto_mode(text)
     let steps: Vec<protocol.GuideStep> = []
     if mode == protocol.InputMode.Guide {
@@ -440,9 +486,25 @@ fn ask_request(text: str) -> Result<protocol.TaskRunRequest, Answer> needs { exe
             .Ok(tree) => steps = guide_target(text, tree),
             .Err(refused) => return Result.Err(refused),
         }
+        if steps.is_empty() {
+            if area is .Some(rect) {
+                if rect.w > 0 && rect.h > 0 {
+                    steps.push(protocol.GuideStep { index: 0, total: 1, rect: rect, title: "선택한 영역", hint: "지정한 영역을 확인해 주세요." })
+                }
+            }
+        }
+    }
+    let goal = if area is .Some(rect) {
+        if rect.w > 0 && rect.h > 0 {
+            "[선택한 화면 영역: x=${rect.x}, y=${rect.y}, w=${rect.w}, h=${rect.h}] ${text}"
+        } else {
+            text.clone()
+        }
+    } else {
+        text.clone()
     }
     Result.Ok(protocol.TaskRunRequest {
-        goal: text.clone(),
+        goal: goal,
         mode: mode,
         allow_reflex: true,
         allow_skill_cache: true,

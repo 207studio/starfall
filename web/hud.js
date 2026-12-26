@@ -10,6 +10,7 @@
   const noBtn = $("confirm-no");
   const chip = $("ctx-chip");
   const chipLabel = $("ctx-label");
+  const regionBtn = $("btn-region");
   const pickBtn = $("btn-pick");
   const micBtn = $("btn-mic");
   const waveBtn = $("btn-wave");
@@ -29,10 +30,82 @@
   let faceTimer = 0;
   let voiceOn = false;
   let lastCursorContext = null;
+  let selectedRegion = null;
   let dismissedContext = "";
   let pinned = false;
   let pickTimer = 0;
   let hovering = false;
+  let cstlConnected = false;
+  let bridgeSeq = 0;
+  const bridgePending = new Map();
+
+  window.__starfallBridgeReply = (id, ok, status, text) => {
+    const slot = bridgePending.get(id);
+    if (!slot) return;
+    bridgePending.delete(id);
+    let data = null;
+    try { data = JSON.parse(text); } catch {}
+    if (ok) slot.resolve(data || {});
+    else slot.reject(Object.assign(new Error((data && data.error) || `HTTP ${status}`), { status }));
+  };
+
+  function cstlApi(method, path, body) {
+    const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.starfallHud;
+    if (!bridge) return Promise.reject(new Error("no-bridge"));
+    const id = ++bridgeSeq;
+    return new Promise((resolve, reject) => {
+      bridgePending.set(id, { resolve, reject });
+      bridge.postMessage({ op: "constellation", id, method, path, body: body ? JSON.stringify(body) : undefined });
+      setTimeout(() => {
+        if (!bridgePending.has(id)) return;
+        bridgePending.delete(id);
+        reject(new Error("timeout"));
+      }, 15000);
+    });
+  }
+
+  async function syncConstellationLook() {
+    try {
+      const state = await cstlApi("GET", "/api/state");
+      cstlConnected = true;
+      const look = state && state.settings && state.settings.botLook;
+      if (look && face) {
+        face.update({ shape: look.shape || "star", color: look.color || "#7b86eb" });
+      }
+      const title = (look && look.title) ? `키위 · ${look.title}에게 메시지 보내기` : "키위에게 메시지 보내기";
+      input.placeholder = title;
+      input.setAttribute("aria-label", title);
+    } catch {
+      cstlConnected = false;
+    }
+  }
+
+  async function askConstellation(text, current) {
+    const before = await cstlApi("GET", "/api/state");
+    const prevBot = (before.chatMessages || []).filter((m) => m.kind === "bot" && !m.projectId).map((m) => m.id);
+    const seenIds = new Set(prevBot);
+    const regionNote = selectedRegion ? `[선택한 화면 영역: x=${selectedRegion.x}, y=${selectedRegion.y}, w=${selectedRegion.w}, h=${selectedRegion.h}]\n` : "";
+    const payload = { text: `${regionNote}${text}`, computerId: "local" };
+    if (lastCursorContext && !selectedRegion) {
+      payload.starfallAnswer = JSON.stringify({ kind: "answer", answer: "", context: lastCursorContext });
+    }
+    await cstlApi("POST", "/api/chat", payload);
+    clearRegion(false);
+    showWhisper("별채가 처리하고 있어요...");
+    setFace("working");
+    for (let i = 0; i < 120; i += 1) {
+      if (current !== turn) return null;
+      await new Promise((r) => setTimeout(r, 700));
+      const next = await cstlApi("GET", "/api/state").catch(() => null);
+      if (!next || current !== turn) return null;
+      const bots = (next.chatMessages || []).filter((m) => m.kind === "bot" && !m.projectId && !seenIds.has(m.id));
+      if (bots.length) {
+        const reply = bots[bots.length - 1];
+        return { answer: reply.text || "완료했어요." };
+      }
+    }
+    return { summary: "별채 대화창에서 이어서 진행 중이에요." };
+  }
 
   async function api(path, body) {
     const options = body === undefined
@@ -139,9 +212,16 @@
     }
   }
 
-  async function ask(text) {
+  async function ask(text, current) {
+    if (cstlConnected) {
+      try {
+        const reply = await askConstellation(text, current);
+        if (reply) return reply;
+      } catch {}
+    }
+    const region = selectedRegion ? { x: selectedRegion.x, y: selectedRegion.y, w: selectedRegion.w, h: selectedRegion.h } : undefined;
     try {
-      return await api("ask", { text, context: lastCursorContext });
+      return await api("ask", { text, context: lastCursorContext, region });
     } catch (err) {
       if (![404, 405, 501].includes(err.status)) throw err;
       return api("run", { goal: text, allow_reflex: true, allow_skill_cache: true });
@@ -172,8 +252,8 @@
         setFace("working");
         follow(runId, current, asked);
       } else {
-        const data = await ask(text);
-        if (current === turn) present(data, current);
+        const data = await ask(text, current);
+        if (current === turn && data) present(data, current);
       }
     } catch (err) {
       if (current !== turn) return;
@@ -262,6 +342,7 @@
     clearPrompts();
     hideWhisper();
     endPick();
+    clearRegion(true);
     const wasListening = voiceOn;
     showVoice(false);
     setFace("idle");
@@ -277,11 +358,74 @@
   };
 
   function showContext(context) {
+    if (selectedRegion) return;
     const text = contextText(context);
     lastCursorContext = text && text !== dismissedContext ? context : null;
     chip.hidden = !lastCursorContext;
     chip.title = lastCursorContext ? text : "";
     if (chipLabel.textContent !== text) chipLabel.textContent = text;
+  }
+
+  function clearRegion(dismissOverlay = true) {
+    if (!selectedRegion) return;
+    selectedRegion = null;
+    pinned = false;
+    chip.classList.remove("pinned");
+    if (regionBtn) regionBtn.setAttribute("aria-pressed", "false");
+    chip.hidden = true;
+    chipLabel.textContent = "";
+    if (dismissOverlay) api("overlay", { type: "dismiss" }).catch(() => {});
+  }
+
+  function applyRegion(region) {
+    if (!region || !region.w || !region.h) return;
+    endPick();
+    selectedRegion = region;
+    pinned = true;
+    const label = `선택한 영역 ${region.w}×${region.h}`;
+    chip.hidden = false;
+    chip.classList.add("pinned");
+    chip.title = `${label} (${region.x}, ${region.y})`;
+    chipLabel.textContent = label;
+    if (regionBtn) regionBtn.setAttribute("aria-pressed", "true");
+    if (region.display) {
+      api("overlay", {
+        type: "guide",
+        display: region.display,
+        step: {
+          index: 0,
+          total: 1,
+          rect: { x: region.x, y: region.y, w: region.w, h: region.h },
+          title: "선택한 영역",
+          hint: "이 영역에 대해 물어보거나 작업을 부탁하세요",
+          advance_on: "manual_next",
+        },
+      }).catch(() => {});
+    }
+    showWhisper("영역을 지정했어요. 무엇을 도와드릴까요?", 2600);
+    input.focus();
+  }
+
+  window.__starfallRegionSelected = applyRegion;
+  window.__starfallRegionCancelled = () => {
+    if (regionBtn) regionBtn.setAttribute("aria-pressed", String(Boolean(selectedRegion)));
+    input.focus();
+  };
+
+  function startRegionPick() {
+    if (selectedRegion) {
+      clearRegion(true);
+      hideWhisper();
+      return;
+    }
+    const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.starfallHud;
+    if (!bridge) {
+      showWhisper("영역 드래그는 데스크톱 Starfall 오버레이에서 사용할 수 있어요.", 3000);
+      return;
+    }
+    endPick();
+    if (regionBtn) regionBtn.setAttribute("aria-pressed", "true");
+    bridge.postMessage({ op: "pickRegion" });
   }
 
   async function pollContext() {
@@ -340,9 +484,11 @@
   noBtn.addEventListener("click", () => approve(false));
   micBtn.addEventListener("click", toggleVoice);
   waveBtn.addEventListener("click", toggleVoice);
+  if (regionBtn) regionBtn.addEventListener("click", startRegionPick);
   pickBtn.addEventListener("click", togglePick);
   $("ctx-clear").addEventListener("click", () => {
     dismissedContext = chipLabel.textContent;
+    clearRegion(true);
     endPick();
     showContext(null);
   });
@@ -350,6 +496,7 @@
   tray.addEventListener("mouseleave", () => (hovering = false));
 
   loadAudio();
+  syncConstellationLook();
   pollContext();
   input.focus();
 })();

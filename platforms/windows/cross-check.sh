@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+here="$(cd "$(dirname "$0")" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+clang++ -std=c++17 -Wall -Wextra -Werror "$here/overlay_core_test.cpp" -o "$work/overlay_core_test"
+"$work/overlay_core_test"
+
+mingw="${MINGW_CXX:-x86_64-w64-mingw32-g++}"
+command -v "$mingw" >/dev/null || { echo "cross-check: $mingw not found (brew install mingw-w64)" >&2; exit 1; }
+
+version=1.0.4402.50
+sha256=ce932a5fc2e49a050839434eec3d31f8ff0b7cb8e2ffcc79cb541b256f4b1f2b
+sdk="${WEBVIEW2_DIR:-}"
+if [ -z "$sdk" ]; then
+    package="$here/deps/webview2-$version.zip"
+    if [ ! -f "$package" ]; then
+        mkdir -p "$here/deps"
+        curl -fsSL -o "$work/webview2.zip" "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$version/microsoft.web.webview2.$version.nupkg"
+        mv "$work/webview2.zip" "$package"
+    fi
+    echo "$sha256  $package" | shasum -a 256 -c - >/dev/null
+    sdk="$work/webview2"
+    unzip -q "$package" 'build/native/include/*' -d "$sdk"
+fi
+
+flags="-std=c++17 -Wall -Wextra -Werror -static -DUNICODE -D_UNICODE -DNOMINMAX -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000007"
+"$mingw" $flags "$here/overlay_core_test.cpp" -o "$work/overlay_core_test.exe"
+"$mingw" $flags "$here/starfall_overlay.cpp" -o "$work/starfall-overlay.exe" -lgdiplus -lgdi32 -luser32 -lshcore
+"$mingw" $flags -isystem "$sdk/build/native/include" "$here/starfall_hud.cpp" -o "$work/starfall-hud.exe" \
+    -mwindows -municode -luser32 -lgdi32 -lole32 -loleaut32 -luuid -ldwmapi
+echo "cross-check: core tests passed; Windows binaries compiled and linked with mingw (not run)"

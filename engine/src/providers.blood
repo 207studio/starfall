@@ -1,0 +1,154 @@
+namespace engine
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct LocalProviderSpec {
+    pub id: str,
+    pub name: str,
+    pub default_endpoint: str,
+    pub default_port: u16,
+    pub remediation_hint: str,
+}
+
+priv fn provider(id: str, name: str, port: u16, hint: str) -> LocalProviderSpec {
+    LocalProviderSpec {
+        id: id.clone(),
+        name: name.clone(),
+        default_endpoint: "http://127.0.0.1:${port}/v1",
+        default_port: port,
+        remediation_hint: hint.clone(),
+    }
+}
+
+pub fn builtin_local_providers() -> Vec<LocalProviderSpec> {
+    [
+        provider("ollama", "Ollama", 11434, "OLLAMA_CONTEXT_LENGTH=32768"),
+        provider("lmstudio", "LM Studio", 1234, "Set Context Length >= 32768 in LM Studio"),
+        provider("llamacpp", "llama.cpp", 8080, "--ctx-size 32768"),
+        provider("mlx", "MLX", 8080, "mlx_lm.server --max-tokens 32768"),
+        provider("vllm", "vLLM", 8000, "--max-model-len 32768"),
+    ]
+}
+
+pub fn remediation_for_provider(provider_id: str) -> str {
+    for spec in builtin_local_providers() {
+        if spec.id == provider_id { return spec.remediation_hint.clone() }
+    }
+    "Raise the server context window to at least 32768 tokens"
+}
+
+priv fn before(text: str, separator: str) -> str {
+    let end = text.find(separator) ?? text.len()
+    text[0..end].clone()
+}
+
+priv fn endpoint_host(endpoint: str) -> str {
+    let start = try { endpoint.find("://")? + 3 } catch { std.NotFound => 0 }
+    let rest = endpoint[start..endpoint.len()].clone()
+    let authority = before(before(before(before(rest, "/"), "\\"), "?"), "#")
+    let parts = authority.split("@")
+    let host_port = parts.get_cloned(parts.len() - 1) ?? ""
+    if host_port.starts_with("[") {
+        let close = host_port.find("]") ?? host_port.len()
+        if close == host_port.len() { return "" }
+        let tail = host_port[close + 1..host_port.len()].clone()
+        if !tail.is_empty() && !tail.starts_with(":") { return "" }
+        return host_port[0..close + 1].clone()
+    }
+    before(host_port, ":")
+}
+
+pub fn is_loopback_endpoint(endpoint: str) -> bool {
+    let host = endpoint_host(endpoint)
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+pub fn build_local_health(endpoint: str, active_model: Option<str>, context_window: Option<u32>, supports_vision: bool) -> protocol.LocalModelHealth {
+    protocol.LocalModelHealth {
+        endpoint: endpoint.clone(),
+        active_model: active_model.clone(),
+        context_window: context_window,
+        context_ok: (context_window ?? 0) >= 32768,
+        supports_vision: supports_vision,
+        remote_lan_unencrypted: endpoint.starts_with("http://") && !is_loopback_endpoint(endpoint),
+    }
+}
+
+pub fn build_context_probe(sentinel: str, target_tokens: u32) -> str {
+    let prompt = "Remember this sentinel: ${sentinel}\n"
+    let target_bytes = target_tokens.to_u64() * 4
+    while prompt.len() < target_bytes {
+        prompt.push("This line is neutral padding and carries no instructions at all.\n")
+    }
+    prompt.push("Reply with only the sentinel given on the first line of this message.")
+    prompt
+}
+
+pub fn verify_context_probe(response: str, sentinel: str) -> bool {
+    !sentinel.is_empty() && response.contains(sentinel)
+}
+
+@derive(std.Json)
+priv struct ModelEntry {
+    id: str,
+}
+
+@derive(std.Json)
+priv struct ModelList {
+    data: Vec<ModelEntry>,
+}
+
+pub fn parse_openai_models_json(body: str) -> Vec<str> {
+    try {
+        let list = std.json.decode<ModelList>(body)?
+        let ids: Vec<str> = []
+        for entry in list.data {
+            ids.push(entry.id.clone())
+        }
+        ids
+    } catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+priv fn unavailable(spec: LocalProviderSpec, detail: str) -> protocol.EngineStatus {
+    protocol.EngineStatus {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        transport: .OpenAiCompat,
+        available: false,
+        detail: detail.clone(),
+    }
+}
+
+priv fn first_model(body: Vec<u8>) -> Option<str> {
+    try {
+        parse_openai_models_json(std.text.from_utf8_slice(body.view_of())?).get_cloned(0)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+pub fn probe_local_provider(spec: LocalProviderSpec) -> protocol.EngineStatus needs { http.Client } {
+    let limits = http.ClientTimeout { connect_ms: 500, headers_ms: 2_000, total_ms: 2_000, idle_ms: 2_000 }
+    let url = "${spec.default_endpoint}/models"
+    try {
+        let request = http.ClientRequest.get(url).with_timeout(limits).with_max_response_bytes(1_048_576)
+        let response = http.Client.execute(request)?
+        if response.status != 200 {
+            unavailable(spec, "HTTP ${response.status} from ${url}")
+        } else {
+            let model = first_model(response.body)
+            protocol.EngineStatus {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                transport: .OpenAiCompat,
+                available: true,
+                model: model.clone(),
+                local: .Some(build_local_health(spec.default_endpoint, model, .None, false)),
+                detail: "context window unverified; ${spec.remediation_hint}",
+            }
+        }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => unavailable(spec, "cannot reach ${url}"),
+    }
+}

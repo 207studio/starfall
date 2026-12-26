@@ -1,0 +1,138 @@
+namespace engine
+
+priv fn parsed(raw: str) -> Option<protocol.ActionCommand> {
+    try {
+        Option.Some(parse_action_response(raw)?)
+    } catch {
+        EngineError.InvalidResponse { .. } => Option.None,
+        EngineError.Unavailable { .. } | EngineError.Cancelled | EngineError.Network { .. } => {
+            assert false
+            Option.None
+        },
+    }
+}
+
+priv fn abort_action() -> protocol.ActionCommand {
+    protocol.ActionCommand.Abort { reason: "stop" }
+}
+
+priv fn packet() -> protocol.PerceptionPacket {
+    protocol.PerceptionPacket {}
+}
+
+test "built-in providers expose every endpoint, port and remediation" {
+    let specs = builtin_local_providers()
+    let ids = ["ollama", "lmstudio", "llamacpp", "mlx", "vllm"]
+    let ports: Vec<u16> = [11434, 1234, 8080, 8080, 8000]
+    let hints = [
+        "OLLAMA_CONTEXT_LENGTH=32768",
+        "Set Context Length >= 32768 in LM Studio",
+        "--ctx-size 32768",
+        "mlx_lm.server --max-tokens 32768",
+        "--max-model-len 32768",
+    ]
+    assert specs.len() == 5
+    for i in 0..specs.len() {
+        assert specs[i].id == ids[i]
+        assert specs[i].default_port == ports[i]
+        assert specs[i].default_endpoint == "http://127.0.0.1:${ports[i]}/v1"
+        assert specs[i].remediation_hint == hints[i]
+        assert remediation_for_provider(ids[i]) == hints[i]
+    }
+    assert remediation_for_provider("other").contains("32768")
+}
+
+test "loopback detection flags only plaintext remote endpoints" {
+    for local in ["http://127.0.0.1:11434/v1", "http://localhost/v1", "http://[::1]:8080/v1"] {
+        assert is_loopback_endpoint(local)
+        assert !build_local_health(local, .None, .None, false).remote_lan_unencrypted
+    }
+    for remote in [
+        "http://192.168.1.20:8000/v1",
+        "http://localhost.example.com/v1",
+        "http://127.0.0.1@10.0.0.2/v1",
+        "http://10.0.0.2\\@127.0.0.1/v1",
+        "http://10.0.0.2?@localhost",
+        "http://[::1].example.com/v1",
+    ] {
+        assert !is_loopback_endpoint(remote)
+        assert build_local_health(remote, .None, .None, false).remote_lan_unencrypted
+    }
+    assert !build_local_health("https://gpu.example.com/v1", .None, .None, false).remote_lan_unencrypted
+}
+
+test "health context threshold" {
+    let endpoint = "http://127.0.0.1:8000/v1"
+    assert build_local_health(endpoint, .Some("m"), .Some(32768), true).context_ok
+    assert !build_local_health(endpoint, .None, .Some(32767), false).context_ok
+    assert !build_local_health(endpoint, .None, .None, false).context_ok
+}
+
+test "context probe places the sentinel first and pads to size" {
+    let probe = build_context_probe("SENTINEL-42", 8000)
+    assert (probe.find("SENTINEL-42") ?? probe.len()) < 64
+    assert probe.len() >= 32000
+    assert probe.len() < 32500
+    assert verify_context_probe("The sentinel is SENTINEL-42.", "SENTINEL-42")
+    assert !verify_context_probe("I do not know.", "SENTINEL-42")
+    assert !verify_context_probe("anything", "")
+}
+
+test "action parsing accepts raw, fenced, SSE, NDJSON and prose-wrapped JSON" {
+    let json = r#"{"action":"abort","reason":"stop"}"#
+    let want = Option.Some(abort_action())
+    assert parsed(json) == want
+    assert parsed("Plan:\n```json\n${json}\n```\nDone.") == want
+    assert parsed("data: {\"partial\":1}\ndata: ${json}\ndata: [DONE]\n") == want
+    assert parsed("{\"progress\":1}\n${json}\n") == want
+    assert parsed("I will ${json} now") == want
+}
+
+test "action parsing rejects unusable responses" {
+    for raw in ["", "not json", "{\"action\":\"fly\"}", "} {", "data: ${abort_json()}\ndata: {\"broken\""] {
+        assert parsed(raw) == Option.None
+    }
+}
+
+priv fn abort_json() -> str {
+    r#"{"action":"abort","reason":"stop"}"#
+}
+
+test "models listing parses ids and tolerates bad bodies" {
+    let ids = parse_openai_models_json(r#"{"object":"list","data":[{"id":"a","object":"model"},{"id":"b"}]}"#)
+    assert ids == ["a", "b"]
+    assert parse_openai_models_json("<html>").is_empty()
+}
+
+test "probe reports health on 200 and unavailable otherwise" {
+    let spec = builtin_local_providers()[0].clone()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: "http://127.0.0.1:11434/v1/models" }, 200, r#"{"data":[{"id":"qwen"}]}"#)
+        let up = probe_local_provider(spec)
+        assert up.available
+        assert up.model == Option.Some("qwen")
+        assert up.local == Option.Some(build_local_health(spec.default_endpoint, .Some("qwen"), .None, false))
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: "http://127.0.0.1:11434/v1/models" }, 503, "")
+        assert !probe_local_provider(spec).available
+
+        http.ClientStubCtrl.clear_routes()
+        let down = probe_local_provider(spec)
+        assert !down.available
+        assert down.local.is_none()
+    }
+}
+
+test "scripted planner replays steps then completes" {
+    let view = packet()
+    provide { ScriptedPlanner([abort_action()]) } {
+        assert Planner.status().len() == 1
+        let first = Planner.plan_step("goal", view, [])?
+        assert first == abort_action()
+        for _ in 0..2 {
+            let rest = Planner.plan_step("goal", view, [])?
+            assert rest == protocol.ActionCommand.Done { summary: "scripted complete" }
+        }
+    }
+}

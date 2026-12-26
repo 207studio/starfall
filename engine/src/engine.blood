@@ -1,5 +1,37 @@
 namespace engine
 
-pub fn placeholder_ok() -> bool {
-    true
+@derive(std.Eq, std.Show)
+pub enum EngineError {
+    Unavailable { message: str },
+    InvalidResponse { detail: str },
+    Cancelled,
+    Network { message: str },
+}
+
+pub shareable service Planner {
+    fn status() -> Vec<protocol.EngineStatus>
+    fn plan_step(goal: str, packet: protocol.PerceptionPacket, history: Vec<str>) -> protocol.ActionCommand fails { EngineError }
+}
+
+pub layer ScriptedPlanner(steps: Vec<protocol.ActionCommand>): Planner {
+    let cursor: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn status() -> Vec<protocol.EngineStatus> {
+        [protocol.EngineStatus {
+            id: "scripted",
+            name: "Scripted Planner",
+            transport: .OpenAiCompat,
+            available: true,
+            detail: "deterministic offline planner",
+        }]
+    }
+
+    fn plan_step(goal: str, packet: protocol.PerceptionPacket, history: Vec<str>) -> protocol.ActionCommand fails { EngineError } {
+        let index = cursor.with { mut next =>
+            let current: u64 = next
+            next = current + 1
+            current
+        }
+        steps.get_cloned(index) ?? protocol.ActionCommand.Done { summary: "scripted complete" }
+    }
 }

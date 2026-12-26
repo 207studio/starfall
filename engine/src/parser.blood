@@ -1,0 +1,78 @@
+namespace engine
+
+priv fn decode_action(candidate: str) -> Option<protocol.ActionCommand> {
+    try {
+        Option.Some(std.json.decode<protocol.ActionCommand>(candidate)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+}
+
+priv fn last_fenced_block(raw: str) -> Option<str> {
+    let last: Option<str> = .None
+    let block = ""
+    let open = false
+    for line in raw.lines() {
+        let marker = line.trim()
+        if open && marker == "```" {
+            last = .Some(block.clone())
+            open = false
+        } else if open {
+            block.push(line)
+            block.push("\n")
+        } else if marker == "```json" || marker == "```" {
+            block = ""
+            open = true
+        }
+    }
+    last
+}
+
+priv fn last_data_line(raw: str) -> Option<str> {
+    let last: Option<str> = .None
+    for line in raw.lines() {
+        let text = line.trim()
+        if text.starts_with("data:") {
+            let payload = text[5..text.len()].trim()
+            if payload != "[DONE]" { last = .Some(payload.clone()) }
+        }
+    }
+    last
+}
+
+priv fn last_nonempty_line(raw: str) -> str {
+    let last = ""
+    for line in raw.lines() {
+        if !line.trim().is_empty() { last = line.trim().clone() }
+    }
+    last
+}
+
+priv fn brace_span(raw: str) -> Option<str> {
+    let start = try { raw.find("{")? } catch { std.NotFound => raw.len() }
+    let end = raw.len()
+    while end > start && raw.byte(end - 1) != 125 {
+        end = end - 1
+    }
+    if end <= start { return .None }
+    .Some(raw[start..end].clone())
+}
+
+priv fn find_action(raw: str) -> Option<protocol.ActionCommand> {
+    let text = raw.trim().clone()
+    if decode_action(text) is .Some(action) { return .Some(action.clone()) }
+    if last_fenced_block(text) is .Some(block) {
+        if decode_action(block) is .Some(action) { return .Some(action.clone()) }
+    }
+    if last_data_line(text) is .Some(payload) { return decode_action(payload) }
+    if decode_action(last_nonempty_line(text)) is .Some(action) { return .Some(action.clone()) }
+    if brace_span(text) is .Some(span) { return decode_action(span) }
+    .None
+}
+
+pub fn parse_action_response(raw: str) -> protocol.ActionCommand fails { EngineError } {
+    match find_action(raw) {
+        .Some(action) => action.clone(),
+        .None => fail EngineError.InvalidResponse { detail: "no action command found in response" },
+    }
+}

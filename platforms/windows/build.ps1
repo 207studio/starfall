@@ -31,7 +31,7 @@ Invoke-Tool cmake @('--build', $build, '--config', 'Release')
 Invoke-Tool ctest @('--test-dir', $build, '-C', 'Release', '--output-on-failure')
 
 New-Item -ItemType Directory -Force $dist | Out-Null
-foreach ($name in 'starfall-overlay.exe', 'starfall-hud.exe') {
+foreach ($name in 'starfall-overlay.exe', 'starfall-hud.exe', 'starfall-os-windows.exe') {
     $binary = Join-Path $build "Release\$name"
     if (-not (Test-Path $binary)) { $binary = Join-Path $build $name }
     Copy-Item $binary $dist

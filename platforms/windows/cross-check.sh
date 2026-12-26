@@ -4,8 +4,21 @@ here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-clang++ -std=c++17 -Wall -Wextra -Werror "$here/overlay_core_test.cpp" -o "$work/overlay_core_test"
+pids=""
+run() { "$@" & pids="$pids $!"; }
+join() {
+    failed=0
+    for pid in $pids; do wait "$pid" || failed=1; done
+    pids=""
+    [ "$failed" -eq 0 ] || exit 1
+}
+
+for name in overlay_core_test os_bridge_core_test; do
+    run clang++ -std=c++17 -Wall -Wextra -Werror "$here/$name.cpp" -o "$work/$name"
+done
+join
 "$work/overlay_core_test"
+"$work/os_bridge_core_test"
 
 mingw="${MINGW_CXX:-x86_64-w64-mingw32-g++}"
 command -v "$mingw" >/dev/null || { echo "cross-check: $mingw not found (brew install mingw-w64)" >&2; exit 1; }
@@ -26,8 +39,10 @@ if [ -z "$sdk" ]; then
 fi
 
 flags="-std=c++17 -Wall -Wextra -Werror -static -DUNICODE -D_UNICODE -DNOMINMAX -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000007"
-"$mingw" $flags "$here/overlay_core_test.cpp" -o "$work/overlay_core_test.exe"
-"$mingw" $flags "$here/starfall_overlay.cpp" -o "$work/starfall-overlay.exe" -lgdiplus -lgdi32 -luser32 -lshcore
-"$mingw" $flags -isystem "$sdk/build/native/include" "$here/starfall_hud.cpp" -o "$work/starfall-hud.exe" \
-    -mwindows -municode -luser32 -lgdi32 -lole32 -loleaut32 -luuid -ldwmapi
+run "$mingw" $flags "$here/overlay_core_test.cpp" -o "$work/overlay_core_test.exe"
+run "$mingw" $flags "$here/os_bridge_core_test.cpp" -o "$work/os_bridge_core_test.exe"
+run "$mingw" $flags "$here/starfall_os_win.cpp" -o "$work/starfall-os-windows.exe" -lgdiplus -luser32 -lgdi32 -lshell32 -lole32 -luuid -ladvapi32
+run "$mingw" $flags "$here/starfall_overlay.cpp" -o "$work/starfall-overlay.exe" -lgdiplus -lgdi32 -luser32 -lshcore
+run "$mingw" $flags -isystem "$sdk/build/native/include" "$here/starfall_hud.cpp" -o "$work/starfall-hud.exe" -mwindows -municode -luser32 -lgdi32 -lole32 -loleaut32 -luuid -ldwmapi
+join
 echo "cross-check: core tests passed; Windows binaries compiled and linked with mingw (not run)"

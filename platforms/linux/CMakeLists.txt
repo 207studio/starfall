@@ -7,7 +7,12 @@ add_compile_options(-Wall -Wextra)
 
 enable_testing()
 add_executable(starfall_linux_core_test core_test.cpp)
+target_compile_options(starfall_linux_core_test PRIVATE -Werror)
 add_test(NAME core COMMAND starfall_linux_core_test)
+
+add_executable(starfall-os-linux starfall_os_linux.cpp)
+target_compile_options(starfall-os-linux PRIVATE -Werror)
+add_test(NAME os_bridge_self_test COMMAND starfall-os-linux --self-test)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(PkgConfig)

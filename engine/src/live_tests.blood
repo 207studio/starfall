@@ -1,0 +1,175 @@
+namespace engine
+
+priv const OLLAMA_MODELS: str = "http://127.0.0.1:11434/v1/models"
+priv const OLLAMA_CHAT: str = "http://127.0.0.1:11434/v1/chat/completions"
+priv const ABORT_COMPLETION: str = r#"{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"{\"action\":\"abort\",\"reason\":\"stop\"}"},"finish_reason":"stop"}]}"#
+
+priv layer FakeProcess(stdout: str, code: u8): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        std.sys.Output { status: std.sys.Exit.Code { code: code }, stdout: stdout.clone(), stderr: "" }
+    }
+    fn self_path() -> str { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+priv fn view() -> protocol.PerceptionPacket {
+    protocol.PerceptionPacket { app_name: "Notes", window_title: "Draft", compact_tree: "btn#save Save", som_labels: ["1", "2"] }
+}
+
+priv fn stop() -> protocol.ActionCommand {
+    protocol.ActionCommand.Abort { reason: "stop" }
+}
+
+priv fn plan_error() -> str needs { Planner } {
+    try {
+        let _ = Planner.plan_step("goal", view(), [])?
+        "planned"
+    } catch {
+        EngineError.Unavailable { message } => "unavailable: ${message}",
+        EngineError.InvalidResponse { .. } => "invalid",
+        EngineError.Network { message } => "network: ${message}",
+        EngineError.Cancelled => "cancelled",
+    }
+}
+
+priv fn content_of(body: str) -> Option<str> {
+    try {
+        Option.Some(extract_chat_completion_content(body)?)
+    } catch {
+        EngineError.InvalidResponse { .. } => Option.None,
+        EngineError.Unavailable { .. } | EngineError.Cancelled | EngineError.Network { .. } => {
+            assert false
+            Option.None
+        },
+    }
+}
+
+test "planner prompt is deterministic, carries context and keeps recent history" {
+    let history: Vec<str> = []
+    for i in 0..12 {
+        history.push("step-${i};")
+    }
+    let prompt = build_planner_prompt("save the note", view(), history)
+    assert prompt == build_planner_prompt("save the note", view(), history)
+    for part in ["Goal: save the note", "App: Notes", "Window: Draft", "btn#save Save", "Marks: 1, 2", "step-2;", "step-11;"] {
+        assert prompt.contains(part)
+    }
+    assert !prompt.contains("step-1;")
+}
+
+test "every action shape offered in the prompt parses" {
+    let names: Vec<str> = []
+    for line in build_planner_prompt("goal", view(), []).lines() {
+        if line.starts_with("{") {
+            let _ = parse_action_response(line)?
+            names.push(line.clone())
+        }
+    }
+    assert names.len() == 11
+}
+
+test "planner prompt truncates an oversized tree" {
+    let tree = ""
+    while tree.len() < 60_000 {
+        tree.push("é node\n")
+    }
+    let packet = protocol.PerceptionPacket { compact_tree: tree.clone() }
+    assert build_planner_prompt("goal", packet, []).len() < 50_000
+}
+
+test "chat request body is escaped OpenAI JSON" {
+    let body = build_chat_request_body("qwen", "sys", "line\n\"quoted\"")
+    assert body == r#"{"model":"qwen","messages":[{"role":"system","content":"sys"},{"role":"user","content":"line\n\"quoted\""}],"temperature":0,"stream":false}"#
+}
+
+test "chat completion content extraction rejects unusable bodies" {
+    assert content_of(ABORT_COMPLETION) == Option.Some(r#"{"action":"abort","reason":"stop"}"#)
+    for body in [r#"{"choices":[]}"#, r#"{"object":"error"}"#, r#"{"choices":[{"message":{"content":null}}]}"#, "{\"choices\":", "<html>"] {
+        assert content_of(body) == Option.None
+    }
+}
+
+test "active provider is the first available local one" {
+    let spec = builtin_local_providers()
+    let down = protocol.EngineStatus { id: "ollama", name: "Ollama", transport: .OpenAiCompat }
+    let up = protocol.EngineStatus {
+        id: "lmstudio",
+        name: "LM Studio",
+        transport: .OpenAiCompat,
+        available: true,
+        model: .Some("m"),
+        local: .Some(build_local_health(spec[1].default_endpoint, .Some("m"), .None, false)),
+    }
+    assert pick_active_local_provider([down.clone(), up]) == Option.Some(("http://127.0.0.1:1234/v1", "m"))
+    assert pick_active_local_provider([down]) == Option.None
+    assert pick_active_local_provider([]) == Option.None
+}
+
+test "live planner plans through a discovered local provider without leaking the api key" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeProcess("", 1) } {
+        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: OLLAMA_MODELS }, 200, r#"{"data":[{"id":"qwen"}]}"#)
+        http.ClientStubCtrl.on(.Post, http.StubMatch.Url { url: OLLAMA_CHAT }, 200, ABORT_COMPLETION)
+        provide { LivePlanner(LivePlannerConfig { api_key: "secret" }) } {
+            let statuses = Planner.status()
+            assert statuses.len() == 5
+            assert statuses[0].available
+            http.ClientStubCtrl.clear_requests()
+            let action = Planner.plan_step("goal", view(), [])?
+            assert action == stop()
+        }
+        let requests = http.ClientStubCtrl.requests()
+        let sent = requests[requests.len() - 1].clone()
+        assert sent.url == OLLAMA_CHAT
+        let want = http.ClientBody.Json { data: build_chat_request_body("qwen", PLANNER_SYSTEM_PROMPT, build_planner_prompt("goal", view(), [])) }
+        assert sent.body == want
+        for request in requests {
+            assert !request.headers.contains("authorization")
+        }
+    }
+}
+
+test "live planner uses the configured endpoint with its key" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeProcess("", 1) } {
+        http.ClientStubCtrl.on(.Post, http.StubMatch.Url { url: "http://gpu.lan/v1/chat/completions" }, 200, ABORT_COMPLETION)
+        provide { LivePlanner(LivePlannerConfig { endpoint: "http://gpu.lan/v1/", model: "big", api_key: "secret" }) } {
+            let action = Planner.plan_step("goal", view(), [])?
+            assert action == stop()
+            assert http.ClientStubCtrl.requests()[0].headers.contains("authorization")
+            assert Planner.status().len() == 6
+
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Post, http.StubMatch.Url { url: "http://gpu.lan/v1/chat/completions" }, 500, "")
+            assert plan_error() == "network: HTTP 500 from http://gpu.lan/v1/chat/completions"
+        }
+    }
+}
+
+test "live planner falls back to the CLI planner when no provider answers" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeProcess(r#"{"action":"abort","reason":"stop"}"#, 0) } {
+        provide { LivePlanner(LivePlannerConfig { cli_bin: "claude" }) } {
+            let action = Planner.plan_step("goal", view(), [])?
+            assert action == stop()
+        }
+    }
+}
+
+test "live planner fails cleanly without any usable planner" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeProcess(r#"{"action":"abort","reason":"stop"}"#, 2) } {
+        provide { LivePlanner(LivePlannerConfig {}) } {
+            assert plan_error() == "unavailable: no local LLM provider or CLI planner available"
+        }
+        provide { LivePlanner(LivePlannerConfig { cli_bin: "codex" }) } {
+            assert plan_error() == "unavailable: CLI planner codex did not exit successfully"
+        }
+    }
+}
+
+test "CLI planners run without write access" {
+    assert cli_command("/opt/bin/claude", "p").args == ["-p", "p", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+    assert cli_command("codex", "p").args == ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "p"]
+    assert cli_command("aether", "p").args == ["run", "--sandbox", "strict", "--sandbox-policy", "read-only", "--max-turns", "1", "p"]
+    assert cli_command("my-planner", "p").args == ["p"]
+}

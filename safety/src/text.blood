@@ -1,0 +1,61 @@
+namespace safety
+
+fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 0x200Bu32 || c == 0xFEFFu32 {
+            continue
+        }
+        if c == 9u32 || c == 0xA0u32 || c == 0x3000u32 {
+            out.push(" ")
+        } else if c >= 65u32 && c <= 90u32 {
+            std.text.push_char(mut out, std.text.Char(c + 32u32))
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+fn words(text: str) -> Vec<str> {
+    let spaced = ""
+    for c in lower(text).chars() {
+        let digit = c >= 48u32 && c <= 57u32
+        let letter = c >= 97u32 && c <= 122u32
+        if digit || letter || c >= 128u32 {
+            std.text.push_char(mut spaced, c)
+        } else {
+            spaced.push(" ")
+        }
+    }
+    fields(spaced)
+}
+
+fn fields(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(" ") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+pub fn is_irreversible_label(text: str) -> bool {
+    let tokens = words(text)
+    let spaced = " ${std.text.join(tokens, " ")} "
+    for term in ["delete", "permanently delete", "remove account", "purge", "transfer", "wire", "pay", "purchase", "checkout", "buy now", "place order", "send money", "format disk", "factory reset"] {
+        for suffix in ["", "s", "d", "ed", "ing", "ment", "ments"] {
+            if spaced.contains(" ${term}${suffix} ") {
+                return true
+            }
+        }
+    }
+    let joined = std.text.join(tokens, "")
+    for term in ["삭제", "영구삭제", "계정삭제", "송금", "결제", "구매", "주문확정", "초기화", "포맷"] {
+        if joined.contains(term) {
+            return true
+        }
+    }
+    false
+}

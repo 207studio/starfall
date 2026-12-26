@@ -1,0 +1,162 @@
+namespace safety
+
+@derive(Copy)
+enum Dialect {
+    Posix,
+    Cmd,
+}
+
+pub fn is_destructive_shell(command: str) -> bool {
+    let text = lower(command)
+    let compact = text.replace(" ", "")
+    if compact.contains(":(){") {
+        return true
+    }
+    let flat = std.text.join(fields(text.replace("\n", " ")), " ")
+    for phrase in ["drop table", "drop database", "truncate table"] {
+        if flat.contains(phrase) {
+            return true
+        }
+    }
+    dialect_denies(text, .Posix) || dialect_denies(text, .Cmd)
+}
+
+fn dialect_denies(text: str, dialect: Dialect) -> bool {
+    let normalized = match dialect {
+        .Posix => text.replace("\\\n", "").replace("\\", "").replace("\"", "").replace("'", ""),
+        .Cmd => text.replace("^\r\n", "").replace("^", "").replace("\"", "").replace("/", " /"),
+    }
+    let lines = normalized.replace(">&", ">").replace("|&", "|").replace(";", "\n").replace("&", "\n").replace("\r", "\n").replace("(", "\n").replace(")", "\n").replace("`", "\n")
+    for line in lines.split("\n") {
+        if line_denies(line, dialect) {
+            return true
+        }
+    }
+    false
+}
+
+fn line_denies(line: str, dialect: Dialect) -> bool {
+    let downloads = false
+    for stage in line.split("|") {
+        let args = fields(stage)
+        let command_position = true
+        let fetches = false
+        for at in 0u64..args.len() {
+            let program = program_name(args[at], dialect)
+            if denies_anywhere(program, args, at + 1u64) {
+                return true
+            }
+            if command_position {
+                if is_command_only(program) || downloads && is_interpreter(program) {
+                    return true
+                }
+            }
+            if program == "curl" || program == "wget" {
+                fetches = true
+            }
+            command_position = command_position && keeps_command_position(program, args[at])
+        }
+        downloads = downloads || fetches
+    }
+    false
+}
+
+fn program_name(raw: str, dialect: Dialect) -> str {
+    let path = match dialect {
+        .Posix => raw.clone(),
+        .Cmd => raw.replace("\\", "/"),
+    }
+    let base = ""
+    for part in path.split("/") {
+        base = part.clone()
+    }
+    if raw.starts_with("/") && dialect is .Cmd {
+        return raw.clone()
+    }
+    let stem = base.replace("@", "").replace(".exe", "").replace(".com", "")
+    if stem.starts_with("mkfs.") { "mkfs" } else { stem }
+}
+
+fn is_command_only(program: str) -> bool {
+    program == "sudo" || program == "shutdown" || program == "reboot" || program == "halt" || program == "poweroff"
+}
+
+fn is_interpreter(program: str) -> bool {
+    for name in ["sh", "bash", "zsh", "dash", "ksh", "fish", "powershell", "pwsh", "iex"] {
+        if program == name {
+            return true
+        }
+    }
+    false
+}
+
+fn keeps_command_position(program: str, raw: str) -> bool {
+    for name in ["doas", "eval", "env", "nohup", "exec", "time", "nice", "timeout", "xargs", "systemctl", "busybox", "command", "then", "do", "else", "if", "while", "!", "{", "start", "call", "cmd", "sh", "bash", "zsh", "powershell", "pwsh"] {
+        if program == name {
+            return true
+        }
+    }
+    if raw.starts_with("-") || raw.starts_with("/") && raw.len() == 2u64 || raw.contains("=") {
+        return true
+    }
+    for digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+        if raw.starts_with(digit) {
+            return true
+        }
+    }
+    false
+}
+
+fn denies_anywhere(program: str, args: Vec<str>, start: u64) -> bool {
+    if program == "mkfs" {
+        return true
+    }
+    let options_ended = false
+    let pushes = false
+    let resets = false
+    for at in start..args.len() {
+        let arg: view str = args[at]
+        if program == "rm" {
+            if arg == "--" {
+                options_ended = true
+            }
+            let short = arg.starts_with("-") && !arg.starts_with("--") && arg.contains("r")
+            if !options_ended && (short || arg == "--recursive") {
+                return true
+            }
+        } else if program == "git" {
+            let short = arg.starts_with("-") && !arg.starts_with("--") && arg.contains("f")
+            if pushes && (short || arg.starts_with("--force") || arg.starts_with("+")) {
+                return true
+            }
+            if resets && arg == "--hard" {
+                return true
+            }
+            pushes = pushes || arg == "push"
+            resets = resets || arg == "reset"
+        } else if program == "dd" {
+            if arg.starts_with("if=") {
+                return true
+            }
+        } else if program == "chmod" {
+            if arg == "777" || arg == "0777" {
+                return true
+            }
+        } else if program == "rd" || program == "rmdir" || program == "del" || program == "erase" {
+            if arg == "/s" {
+                return true
+            }
+        } else if program == "format" {
+            if arg.len() == 2u64 && arg.ends_with(":") {
+                return true
+            }
+        } else if program == "diskutil" {
+            return arg.starts_with("erase")
+        } else if program == "csrutil" {
+            return arg == "disable"
+        } else if program == "reg" {
+            return arg == "delete"
+        }
+    }
+    false
+}

@@ -19,6 +19,57 @@ case "$request" in
 esac
 "#
 
+priv const DAEMON_BRIDGE: str = r#"#!/bin/sh
+if [ "$1" = "--rpc" ]; then cat >> "$0.rpc"; echo '{"ok":true,"rung":"shell","detail":"one-shot"}'; exit 0; fi
+[ "$1" = "--daemon" ] || exit 64
+echo $$ >> "$0.spawns"
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$0.log"
+  case "$request" in
+    *'"op":"permissions"'*) echo "{\"accessibility\":true,\"note\":\"$$\"}" ;;
+    *'"op":"observe"'*) echo "{\"seq\":1,\"app_name\":\"$$\",\"nodes\":[]}" ;;
+    *'"op":"click"'*|*'"op":"open_app"'*) echo "{\"ok\":true,\"rung\":\"hid_coordinate\",\"detail\":\"$$\"}" ;;
+    *'"op":"ax_action"'*) echo '{"ok":false,"rung":"ax_action","detail":"node not found: n9"}' ;;
+    *'"op":"drag"'*) echo '{"ok":true,"rung":"hid_coordinate","detail":"bye"}'; exit 0 ;;
+    *'"op":"key_combo"'*) exit 0 ;;
+    *) echo '{"ok":false,"error":"unknown_op","detail":"nope"}' ;;
+  esac
+done
+"#
+
+priv const USAGE_BRIDGE: str = r#"#!/bin/sh
+if [ "$1" != "--rpc" ]; then echo "$1" >> "$0.spawns"; echo '{"ok":false,"error":"invalid_request","detail":"usage: --rpc"}'; exit 1; fi
+cat >> "$0.rpc"
+echo '{"ok":true,"rung":"hid_coordinate","detail":"one-shot"}'
+"#
+
+priv const CURSOR_BRIDGE: str = r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+  *'"op":"cursor_pos"'*) echo '{"x":-12,"y":34}' ;;
+  *'"op":"element_at","args":{"x":-12,"y":34}'*)
+    if [ -e "$0.plain" ]; then secure=false; else secure=true; fi
+    echo "{\"app_name\":\"Safari\",\"window_title\":\"Login\",\"role\":\"text_field\",\"title\":\"Password\",\"value\":\"hunter2\",\"bounds\":{\"x\":1,\"y\":2,\"w\":3,\"h\":4},\"secure\":$secure,\"app_pid\":42}" ;;
+  *) echo '{"ok":false,"error":"unknown_op","detail":"nope"}'; exit 1 ;;
+esac
+"#
+
+priv fn install_script(name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "/tmp/starfall-${name}-${std.sys.Process.pid()}-${std.sync.next_unique_id()}"
+    std.sys.Fs.make_dir_all(dir)?
+    let bin = std.path.join(dir, "bridge.sh")
+    std.sys.write_text(bin, body)?
+    let chmod = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", bin.clone()]))?
+    assert chmod.status == std.sys.Exit.Code { code: 0 }
+    bin
+}
+
+priv fn remove_script(bin: str) needs { std.sys.Process } fails { std.sys.IoError, std.NotFound } {
+    let dir = std.path.parent(bin)?
+    let removed = std.sys.Process.run_status(std.sys.argv_command(["/bin/rm", "-rf", dir.clone()]))?
+    assert removed.status == std.sys.Exit.Code { code: 0 }
+}
+
 priv fn error_of(result: Result<ExecOutcome, OsError>) -> OsError {
     match result {
         .Ok(outcome) => OsError.Failed { message: "unexpected success: ${outcome.detail}" },
@@ -92,6 +143,65 @@ test "native os backend reports a missing bridge" {
             }
             assert failed
         }
+    }
+}
+
+test "daemon bridge serves sequential calls from one process and recovers" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("daemon", DAEMON_BRIDGE)?
+        provide { NativeOsBackend(bin, .Linux) } {
+            let first = OsBackend.observe_tree()?.app_name.clone()
+            assert OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1)?.detail == first
+            assert OsBackend.open_app("Notes")?.detail == first
+            assert OsBackend.permissions().note == first
+            assert std.sys.Fs.read_text("${bin}.spawns")? == "${first}\n"
+            assert error_of(try OsBackend.ax_action("n9", "AXPress")) == OsError.Failed { message: "OS bridge: node not found: n9" }
+
+            assert OsBackend.drag(protocol.Point { x: 1, y: 1 }, protocol.Point { x: 2, y: 2 })?.ok
+            let second = OsBackend.observe_tree()?.app_name.clone()
+            assert second != first
+
+            assert error_of(try OsBackend.key_combo(["cmd", "a"])) == OsError.Failed { message: "OS bridge exited or timed out before replying to key_combo" }
+            let third = OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1)?.detail.clone()
+            assert third != second
+            assert std.sys.Fs.read_text("${bin}.spawns")? == "${first}\n${second}\n${third}\n"
+        }
+        let log = std.sys.Fs.read_text("${bin}.log")?
+        assert log.split(r#""op":"key_combo""#).len() == 2
+        assert !std.sys.Fs.exists("${bin}.rpc")?
+        remove_script(bin)?
+    }
+}
+
+test "bridge without daemon mode falls back to one-shot rpc and probes once" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("usage", USAGE_BRIDGE)?
+        provide { NativeOsBackend(bin, .Macos) } {
+            assert OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1)?.detail == "one-shot"
+            assert OsBackend.open_app("Notes")?.detail == "one-shot"
+        }
+        assert std.sys.Fs.read_text("${bin}.spawns")? == "--daemon\n"
+        remove_script(bin)?
+    }
+}
+
+test "cursor queries parse the element and redact secure values" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("cursor", CURSOR_BRIDGE)?
+        let hidden = query_cursor_element(bin)?
+        assert hidden == CursorElement {
+            app_name: "Safari",
+            window_title: "Login",
+            role: "text_field",
+            title: "Password",
+            value: "",
+            bounds: protocol.Rect { x: 1, y: 2, w: 3, h: 4 },
+            secure: true,
+        }
+        assert query_cursor_pos(bin)? == protocol.Point { x: -12, y: 34 }
+        std.sys.write_text("${bin}.plain", "")?
+        assert query_cursor_element(bin)?.value == "hunter2"
+        remove_script(bin)?
     }
 }
 

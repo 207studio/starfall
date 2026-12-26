@@ -33,6 +33,7 @@ async function hud({ chat = false, ask, observe } = {}) {
   const postMessage = message => {
     messages.push(message);
     if (message.path === "/api/state") window.__starfallBridgeReply(message.id, chat, chat ? 200 : 503, "{}");
+    if (message.op === "captureUpload") window.__starfallBridgeReply(message.id, true, 200, JSON.stringify({ id: `att-${message.id}` }));
   };
   window.webkit = { messageHandlers: { starfallHud: { postMessage } } };
   runInNewContext(script, {
@@ -132,21 +133,21 @@ test("failed recheck prevents resubmission", async () => {
   assert.equal(h.messages.at(-1).running, false);
 });
 
-test("Constellation sends structured targets and a slow canceled chat never falls through to ask", async () => {
+test("Constellation sends clean text with cropped PNG attachments and structured starfallAnswer", async () => {
   const h = await hud({ chat: true });
   h.window.__starfallTargets([element, region], false);
   await h.submit();
+  await flush();
   const chat = h.messages.at(-1);
   assert.equal(chat.path, "/api/chat");
   const body = JSON.parse(chat.body);
   assert.equal(body.computerId, "local");
-  const [header, first, second, text] = body.text.split("\n");
-  assert.equal(header, "[선택 대상 2건]");
-  assert.equal(JSON.parse(first).app_name, "Safari");
-  assert.equal(JSON.parse(first).title, element.title);
-  assert.deepEqual(JSON.parse(second).bounds, region.bounds);
-  assert.equal(JSON.parse(second).observed_at_ms, 456);
-  assert.equal(text, "compare");
+  assert.equal(body.text, "compare");
+  assert.equal(body.attachments.length, 2);
+  const sf = JSON.parse(body.starfallAnswer);
+  assert.equal(sf.context.app_name, "Safari");
+  assert.equal(sf.context.title, element.title);
+  assert.ok(sf.answer.includes("420x260"));
   h.fire(15000);
   assert.equal(h.nodes["run-actions"].hidden, false);
   h.nodes["wait-cancel"].click();

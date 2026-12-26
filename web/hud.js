@@ -99,20 +99,63 @@
     return `[선택 대상 ${rows.length}건]\n${rows.join("\n")}\n${text}`;
   }
 
+  function captureRegionAttachment(target, index) {
+    const b = target && target.bounds;
+    const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.starfallHud;
+    if (!bridge || !b || !(b.w > 1 && b.h > 1)) return Promise.resolve(null);
+    const id = ++bridgeSeq;
+    const label = target.title || `선택한 영역 ${b.w}x${b.h}`;
+    const name = `${label}-${index + 1}.png`;
+    return new Promise((resolve) => {
+      bridgePending.set(id, {
+        resolve: (data) => resolve(data && data.id ? data.id : null),
+        reject: () => resolve(null),
+      });
+      bridge.postMessage({ op: "captureUpload", id, x: b.x, y: b.y, w: b.w, h: b.h, name });
+      setTimeout(() => {
+        if (!bridgePending.has(id)) return;
+        bridgePending.delete(id);
+        resolve(null);
+      }, 15000);
+    });
+  }
+
   async function askConstellation(text, current, before) {
     const prevBot = (before.chatMessages || []).filter((m) => m.kind === "bot" && !m.projectId).map((m) => m.id);
     const seenIds = new Set(prevBot);
-    const payload = { text: groundedText(text), computerId: "local" };
-    if (lastCursorContext && !selectedTargets.length) {
+    const attachments = [];
+    for (let idx = 0; idx < selectedTargets.length; idx += 1) {
+      const attId = await captureRegionAttachment(selectedTargets[idx], idx);
+      if (attId) attachments.push(attId);
+    }
+    const payload = { text, computerId: "local" };
+    if (attachments.length) payload.attachments = attachments;
+    if (selectedTargets.length) {
+      const first = selectedTargets[0];
+      const summary = selectedTargets.map((t, i) => `${i + 1}. ${targetLabel(t)} (${t.bounds.x},${t.bounds.y} ${t.bounds.w}x${t.bounds.h})`).join("\n");
+      payload.starfallAnswer = JSON.stringify({
+        kind: "answer",
+        answer: summary,
+        context: {
+          secure: false,
+          app_name: first.app_name || "",
+          window_title: first.window_title || "",
+          role: first.role || first.kind || "region",
+          title: first.title || targetLabel(first),
+          value: summary,
+          bounds: first.bounds,
+        },
+      });
+    } else if (lastCursorContext) {
       payload.starfallAnswer = JSON.stringify({ kind: "answer", answer: "", context: lastCursorContext });
     }
     await cstlApi("POST", "/api/chat", payload);
     if (current !== turn) return;
     if (runActions.hidden) showWhisper("별채가 처리하고 있어요...");
     setFace("working");
-    for (let i = 0; i < 120; i += 1) {
+    for (let i = 0; i < 360; i += 1) {
       if (current !== turn) return null;
-      await new Promise((r) => setTimeout(r, 700));
+      await new Promise((r) => setTimeout(r, 250));
       if (current !== turn) return;
       const next = await cstlApi("GET", "/api/state").catch(() => null);
       if (current !== turn) return;
@@ -121,6 +164,12 @@
       if (bots.length) {
         const reply = bots[bots.length - 1];
         return { answer: reply.text || "완료했어요." };
+      }
+      const active = (next.liveWorkers || []).find((w) => w.phase !== "done" && w.phase !== "error" && !w.stopped);
+      if (active && runActions.hidden) {
+        const lastStep = Array.isArray(active.steps) && active.steps.length ? active.steps[active.steps.length - 1].text : "";
+        const liveText = lastStep || active.title || "";
+        if (liveText && bannerText.textContent !== liveText) showWhisper(liveText);
       }
     }
     return { summary: "별채 대화창에서 이어서 진행 중이에요." };

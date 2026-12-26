@@ -348,6 +348,7 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             if agentRunning { clearOverlays() }
             else if panel.isVisible { displayOverlays(interactive: false) }
         case "constellation": handleConstellation(body)
+        case "captureUpload": handleCaptureUpload(body)
         case "cancelBridge":
             if let id = body["id"] as? Int { bridgeTasks.removeValue(forKey: id)?.cancel() }
         default: break
@@ -368,6 +369,47 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             req.httpBody = Data(payload.utf8)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
+        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let ok = error == nil && status >= 200 && status < 300
+            let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            let encoded = (try? JSONSerialization.data(withJSONObject: [text])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"{}\"]"
+            DispatchQueue.main.async {
+                guard self?.bridgeTasks.removeValue(forKey: id) != nil else { return }
+                self?.web.evaluateJavaScript("window.__starfallBridgeReply && window.__starfallBridgeReply(\(id), \(ok ? "true" : "false"), \(status), (\(encoded))[0])", completionHandler: nil)
+            }
+        }
+        bridgeTasks[id] = task
+        task.resume()
+    }
+
+    private func handleCaptureUpload(_ body: [String: Any]) {
+        guard let id = body["id"] as? Int,
+              let x = body["x"] as? Double,
+              let y = body["y"] as? Double,
+              let w = body["w"] as? Double,
+              let h = body["h"] as? Double,
+              w > 1, h > 1 else { return }
+        let name = (body["name"] as? String) ?? "region.png"
+        let rect = CGRect(x: x, y: y, width: w, height: h)
+        clearOverlays()
+        let below = CGWindowID(panel.windowNumber)
+        let image = CGWindowListCreateImage(rect, [.optionOnScreenBelowWindow], below, [.bestResolution, .boundsIgnoreFraming])
+            ?? CGWindowListCreateImage(rect, [.optionOnScreenOnly], kCGNullWindowID, [.bestResolution, .boundsIgnoreFraming])
+        guard let cgImage = image,
+              let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else {
+            DispatchQueue.main.async { [weak self] in
+                self?.web.evaluateJavaScript("window.__starfallBridgeReply && window.__starfallBridgeReply(\(id), false, 0, \"{}\")", completionHandler: nil)
+            }
+            return
+        }
+        let port = ProcessInfo.processInfo.environment["CONSTELLATION_PORT"] ?? "4207"
+        let encodedName = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "region.png"
+        guard let target = URL(string: "http://127.0.0.1:\(port)/api/attachments?name=\(encodedName)") else { return }
+        var req = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.httpBody = png
+        req.setValue("image/png", forHTTPHeaderField: "Content-Type")
         let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             let ok = error == nil && status >= 200 && status < 300

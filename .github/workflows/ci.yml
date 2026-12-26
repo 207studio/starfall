@@ -23,12 +23,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.blood/bin"
+          mkdir -p "$HOME/.blood/toolchains/v0.0.22"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz" -o /tmp/blood.tar.gz
-          tar -xzf /tmp/blood.tar.gz -C /tmp
-          find /tmp -maxdepth 3 -name blood -type f -perm +111 -exec cp {} "$HOME/.blood/bin/blood" \;
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.22"
+          BLOOD_DIR="$(dirname "$(find "$HOME/.blood/toolchains/v0.0.22" -maxdepth 3 -name blood -type f | head -n 1)")"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_DIR/blood" --version
       - name: Check, test, and build Starfall (Blood 0.0.22)
         shell: bash
         run: |
@@ -69,12 +69,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.blood/bin"
+          mkdir -p "$HOME/.blood/toolchains/v0.0.22"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
-          tar -xzf /tmp/blood.tar.gz -C /tmp
-          find /tmp -maxdepth 3 -name blood -type f -executable -exec cp {} "$HOME/.blood/bin/blood" \;
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.22"
+          BLOOD_DIR="$(dirname "$(find "$HOME/.blood/toolchains/v0.0.22" -maxdepth 3 -name blood -type f | head -n 1)")"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_DIR/blood" --version
       - name: Check and test Starfall (Blood 0.0.22)
         shell: bash
         run: |

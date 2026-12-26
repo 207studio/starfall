@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Starfall</title>
+  <link rel="stylesheet" href="hud.css" />
+</head>
+<body>
+  <main class="hud-shell" id="hud-shell">
+    <header class="hud-bar">
+      <div class="star-mark" id="star-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18">
+          <path d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" fill="currentColor" />
+        </svg>
+      </div>
+      <input
+        id="goal-input"
+        class="goal-input"
+        type="text"
+        placeholder="Ask Starfall to act or guide..."
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <select id="mode-select" class="mode-select" aria-label="Input mode">
+        <option value="drive">Drive</option>
+        <option value="background">Background</option>
+        <option value="guide">Guide</option>
+        <option value="dry_run">Dry Run</option>
+      </select>
+      <button id="run-btn" class="action-btn primary" type="button">Run</button>
+      <button id="stop-btn" class="action-btn danger hidden" type="button">Stop</button>
+    </header>
+    <section class="status-row" id="status-row">
+      <span class="phase-pill" id="phase-pill">Idle</span>
+      <span class="status-text" id="status-text">Ready</span>
+      <span class="voice-dot hidden" id="voice-dot" title="Voice active"></span>
+    </section>
+    <ul class="event-feed" id="event-feed"></ul>
+  </main>
+  <script src="hud.js"></script>
+</body>
+</html>

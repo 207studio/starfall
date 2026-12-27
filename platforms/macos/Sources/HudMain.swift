@@ -134,6 +134,10 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         )
     }
 
+    static let overlayCollectionBehavior: NSWindow.CollectionBehavior = [.transient, .fullScreenAuxiliary]
+
+    static func shouldClearOnHotkeySummon(panelVisible: Bool) -> Bool { !panelVisible }
+
     func show() {
         let point = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) } ?? NSScreen.main
@@ -197,7 +201,7 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     private func flagsChanged(_ event: NSEvent) {
         guard chord.update(keyCode: Int(event.keyCode), flags: event.modifierFlags.rawValue) else { return }
         if picker.savedSelection != nil { finishPick(commit: false) }
-        else { beginPick() }
+        else { beginPick(fresh: Self.shouldClearOnHotkeySummon(panelVisible: panel.isVisible)) }
     }
 
     private func installEditMenu() {
@@ -262,6 +266,13 @@ enum HudSelfTest {
         check(panel.frame.size == NSSize(width: 560, height: 220) && !panel.styleMask.contains(.titled), "frameless pill size")
         check(!panel.isOpaque && panel.backgroundColor == .clear && !panel.hasShadow && panel.level == .floating, "transparent floating")
         check(panel.collectionBehavior == [.canJoinAllSpaces, .fullScreenAuxiliary] && panel.canBecomeKey, "spaces and typing")
+        check(!HudController.overlayCollectionBehavior.contains(.canJoinAllSpaces), "picker overlay stays on origin space")
+        check(HudController.shouldClearOnHotkeySummon(panelVisible: false), "fresh hotkey summon clears stale selection")
+        check(!HudController.shouldClearOnHotkeySummon(panelVisible: true), "visible panel hotkey keeps selection for multi-select")
+        var cleared = SelectionStack()
+        cleared.push(PickedTarget(kind: "region", bounds: WireRect(x: 1, y: 2, w: 30, h: 40)))
+        cleared.clear()
+        check(cleared.targets.isEmpty, "selection stack clear")
         let origin = HudController.origin(for: panel.frame.size, in: NSRect(x: -1000, y: 50, width: 1000, height: 800))
         check(origin == NSPoint(x: -780, y: 74), "bottom center")
         let near = HudController.origin(for: panel.frame.size, near: NSPoint(x: 400, y: 500), in: NSRect(x: 0, y: 0, width: 1440, height: 900))

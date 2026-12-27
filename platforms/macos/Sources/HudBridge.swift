@@ -22,6 +22,9 @@ extension HudController: WKScriptMessageHandler {
                 picker.selection.remove(at: index)
                 updateOutlines()
             }
+        case "clearTargets":
+            picker.selection.clear()
+            updateOutlines()
         case "setRunning":
             agentRunning = body["running"] as? Bool ?? false
             if agentRunning {
@@ -143,6 +146,7 @@ extension HudController: WKScriptMessageHandler {
                           let seq = (obj["seq"] as? NSNumber)?.uint64Value,
                           seq > self.bridge.lastSummonSeq else { return }
                     self.bridge.lastSummonSeq = seq
+                    self.picker.selection.clear()
                     self.beginPick()
                 }
             }.resume()

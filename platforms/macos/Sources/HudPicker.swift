@@ -107,6 +107,8 @@ struct SelectionStack {
         if index == targets.count - 1 { pop() } else { targets.remove(at: index) }
     }
 
+    mutating func clear() { targets.removeAll() }
+
     var json: String {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
@@ -304,8 +306,9 @@ extension HudController {
         web.evaluateJavaScript("window.__starfallTargets && window.__starfallTargets(\(picker.selection.json), \(preview))", completionHandler: nil)
     }
 
-    func beginPick() {
+    func beginPick(fresh: Bool = false) {
         guard picker.savedSelection == nil, !agentRunning, !NSScreen.screens.isEmpty else { return }
+        if fresh { picker.selection.clear() }
         rememberFocus()
         picker.savedSelection = picker.selection
         sendTargets(preview: true)
@@ -327,7 +330,7 @@ extension HudController {
             overlay.hasShadow = false
             overlay.hidesOnDeactivate = false
             overlay.level = interactive ? .screenSaver : .floating
-            overlay.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            overlay.collectionBehavior = Self.overlayCollectionBehavior
             overlay.ignoresMouseEvents = !interactive
             overlay.isReleasedWhenClosed = false
             let view = InteractiveTargetPicker(frame: NSRect(origin: .zero, size: screen.frame.size))

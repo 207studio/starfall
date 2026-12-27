@@ -156,6 +156,7 @@
     }
     await cstlApi("POST", "/api/chat", payload);
     if (current !== turn) return;
+    clearTargets();
     progress("처리 중");
     if (runActions.hidden) showWhisper("별채가 처리하고 있어요...");
     setFace("working");
@@ -281,6 +282,7 @@
       return;
     }
     if (data.answer) {
+      clearTargets();
       showWhisper(data.answer);
       setFace("happy", 1200);
       return;
@@ -299,6 +301,7 @@
       setFace("working");
       return follow(data.run_id, current);
     }
+    clearTargets();
     const text = data.summary || "다 끝났어요.";
     showWhisper(text, readingTime(text));
     setFace("happy", 1200);
@@ -416,6 +419,7 @@
         if (current !== turn) return;
         clearTimeout(slowTimer);
         if (data) await present(data, current);
+        else clearTargets();
       }
     } catch (err) {
       if (current !== turn) return;
@@ -569,6 +573,13 @@
     if (index === selectedTargets.length - 1) selectedTargets.pop();
     else selectedTargets.splice(index, 1);
     bridge?.postMessage({ op: "removeTarget", index });
+    renderChips();
+  }
+
+  function clearTargets() {
+    if (!selectedTargets.length) return;
+    selectedTargets = [];
+    bridge?.postMessage({ op: "clearTargets" });
     renderChips();
   }
 

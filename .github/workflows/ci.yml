@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   blood:
-    name: Blood 0.0.22 (${{ matrix.os }})
+    name: Blood 0.0.22 & Native (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -63,14 +63,8 @@ jobs:
           vein blood build cli -o .blood/bin/starfall
           .blood/bin/starfall version
           .blood/bin/starfall overlay-test >/dev/null
-
-  macos:
-    name: macOS Native
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","macOS","mac-mini"]') || 'macos-latest' }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
       - name: Build and test macOS native shell & overlay
+        if: runner.os == 'macOS'
         working-directory: platforms/macos
         run: ./test.sh
 

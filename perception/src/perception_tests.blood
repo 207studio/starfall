@@ -211,10 +211,10 @@ test "reflex navigation scroll and media" {
     assert scroll_dy("스크롤 올려") > 0
     assert scroll_dy("맨 위로") > scroll_dy("scroll up")
     assert scroll_dy("scroll bottom") < scroll_dy("scroll down")
-    assert keys("일시정지") == "media_play_pause"
-    assert keys("mute") == "media_mute"
-    assert keys("volume up") == "media_volume_up"
-    assert keys("볼륨 내려") == "media_volume_down"
+    assert keys("일시정지") == "play_pause"
+    assert keys("mute") == "mute"
+    assert keys("volume up") == "volume_up"
+    assert keys("볼륨 내려") == "volume_down"
 }
 
 test "reflex opens apps" {

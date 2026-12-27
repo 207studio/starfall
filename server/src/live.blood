@@ -4,6 +4,7 @@ struct Session {
     summons: std.sync.Atomic<u64>,
     state: std.sync.Mutex<RouteState>,
     modes: std.sync.Mutex<Map<str, protocol.InputMode>>,
+    suspended: std.sync.Mutex<Map<str, runtime.RunContinuation>>,
     approvals: runtime.ApprovalQueue,
     broker: runtime.HumanInputBroker,
 }
@@ -18,6 +19,7 @@ fn Session.new() -> Session {
             runs: 0,
         }),
         modes: std.sync.Mutex.new(Map.new()),
+        suspended: std.sync.Mutex.new(Map.new()),
         approvals: runtime.ApprovalQueue.new(),
         broker: runtime.HumanInputBroker.new(),
     }
@@ -59,6 +61,7 @@ struct RespondBody {
 struct RespondReply {
     ok: bool,
     run_id: str,
+    @std.Json(omit_empty: true) status: Option<protocol.TaskRunStatus> = Option.None,
 }
 
 @derive(std.Json)
@@ -116,10 +119,11 @@ fn overlay_command(req: http.Request) -> Option<protocol.OverlayCommand> {
 }
 
 fn Session.close(move session: Session) {
-    let Session { summons, state, modes, approvals, broker } = move session
+    let Session { summons, state, modes, suspended, approvals, broker } = move session
     let _ = std.sync.Atomic.into_inner(move summons)
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move modes)
+    let _ = std.sync.Mutex.into_inner(move suspended)
     runtime.ApprovalQueue.close(move approvals)
     runtime.HumanInputBroker.close(move broker)
 }
@@ -135,18 +139,32 @@ fn take_mode(session: Session, run_id: str) -> protocol.InputMode {
     stored ?? protocol.InputMode.Drive
 }
 
+fn save_suspended(session: Session, run_id: str, cont: runtime.RunContinuation) {
+    session.suspended.with { mut g => g.insert(run_id.clone(), cont.clone()) }
+}
+
+fn take_suspended(session: Session, run_id: str) -> Option<runtime.RunContinuation> {
+    session.suspended.with { mut g => g.remove(run_id) }
+}
+
 fn approve_answer(
     session: Session,
     body: ApproveBody,
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, runtime.EventSink, std.sys.Clock } {
-    let .Some(pending) = session.approvals.take(body.run_id) else { return refusal(404, "no pending approval for run") }
+    driver: std.sync.Shared<OverlayDriver>,
+    muted: bool,
+) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if session.approvals.get(body.run_id).is_none() { return refusal_coded(404, "not_found", "no pending approval for run") }
+    if body.approve {
+        if permission_refusal(true, false) is .Some(denied) { return denied }
+    }
+    let .Some(pending) = session.approvals.take(body.run_id) else { return refusal_coded(404, "not_found", "no pending approval for run") }
     drop_prompt(session.broker, body.run_id)
     let original = take_mode(session, body.run_id)
+    let saved = take_suspended(session, body.run_id)
     let mode = body.mode ?? original
-    if body.approve {
-        if permission_refusal(true) is .Some(denied) { return denied }
-    }
     let status = if body.approve {
         runtime.execute_approved(pending, mode, kill_switch, runtime.DispatchShield.new())
     } else {
@@ -154,6 +172,32 @@ fn approve_answer(
     }
     status.mode = mode
     if status.summary == runtime.STALE_APPROVAL { return Answer { status: 409, body: std.json.encode(status) } }
+    if body.approve && status.state == .Completed && mode != .DryRun {
+        if saved is .Some(cont) {
+            let next_step = pending.step_index + 1
+            if next_step < cont.req.max_steps {
+                cont.req.mode = mode
+                cont.next_step = next_step
+                cont.receipts = status.receipts.clone()
+                cont.history.push("#${pending.step_index} approved ${verify.action_name(pending.action)}: verified")
+                let cache = session.state.with { mut g => std.mem.replace(mut g.cache, runtime.SkillCache.new(SKILL_CACHE_ENTRIES)) }
+                let resumed = provide { OverlayForwarder(driver, muted) } {
+                    runtime.resume_task_with_approvals(cont, body.run_id, locks, kill_switch, runtime.DispatchShield.new(), mut cache, session.approvals, session.broker)
+                }
+                if resumed.state == protocol.RunState.WaitingConfirmation {
+                    session.modes.with { mut g => g.insert(body.run_id.clone(), resumed.mode) }
+                    save_suspended(session, body.run_id, runtime.RunContinuation { req: cont.req.clone(), next_step: resumed.steps_taken, history: cont.history.clone(), receipts: resumed.receipts.clone() })
+                } else if resumed.state == protocol.RunState.WaitingHumanInput {
+                    save_suspended(session, body.run_id, runtime.RunContinuation { req: cont.req.clone(), next_step: resumed.steps_taken, history: cont.history.clone(), receipts: resumed.receipts.clone() })
+                }
+                if cont.req.allow_skill_cache && resumed.state == .Completed && mode != .Guide && mode != .DryRun {
+                    save_cache(cache, config.skill_cache_path)
+                }
+                session.state.with { mut g => g.cache = cache }
+                return answer(std.json.encode(localized_status(resumed)))
+            }
+        }
+    }
     answer(std.json.encode(status))
 }
 
@@ -162,20 +206,55 @@ fn cancel_pending(session: Session) needs { execution.ReceiptSink, runtime.Event
         if session.approvals.take(waiting.run_id) is .Some(pending) {
             drop_prompt(session.broker, waiting.run_id)
             let _ = take_mode(session, waiting.run_id)
+            let _ = take_suspended(session, waiting.run_id)
             let _ = runtime.reject_approval(pending)
         }
     }
+    session.suspended.with { mut g => g = Map.new() }
 }
 
-fn respond_answer(session: Session, body: RespondBody) -> Answer {
-    if session.approvals.get(body.run_id).is_some() { return refusal(409, "run is waiting for approval") }
-    if !session.broker.respond(body.run_id, body.answer) { return refusal(404, "no pending question for run") }
-    answer(std.json.encode(RespondReply { ok: true, run_id: body.run_id.clone() }))
+fn respond_answer(
+    session: Session,
+    body: RespondBody,
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    driver: std.sync.Shared<OverlayDriver>,
+    muted: bool,
+) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if session.approvals.get(body.run_id).is_some() { return refusal_coded(409, "waiting_approval", "run is waiting for approval") }
+    if !session.broker.respond(body.run_id, body.answer) { return refusal_coded(404, "not_found", "no pending question for run") }
+    let answer_text = session.broker.take_response(body.run_id) ?? body.answer.clone()
+    let resumed_status: Option<protocol.TaskRunStatus> = .None
+    if take_suspended(session, body.run_id) is .Some(cont) {
+        let next_step = cont.next_step + 1
+        if next_step < cont.req.max_steps {
+            cont.next_step = next_step
+            cont.history.push("User answered: ${answer_text}")
+            let cache = session.state.with { mut g => std.mem.replace(mut g.cache, runtime.SkillCache.new(SKILL_CACHE_ENTRIES)) }
+            let resumed = provide { OverlayForwarder(driver, muted) } {
+                runtime.resume_task_with_approvals(cont, body.run_id, locks, kill_switch, runtime.DispatchShield.new(), mut cache, session.approvals, session.broker)
+            }
+            if resumed.state == protocol.RunState.WaitingConfirmation {
+                session.modes.with { mut g => g.insert(body.run_id.clone(), resumed.mode) }
+                save_suspended(session, body.run_id, runtime.RunContinuation { req: cont.req.clone(), next_step: resumed.steps_taken, history: cont.history.clone(), receipts: resumed.receipts.clone() })
+            } else if resumed.state == protocol.RunState.WaitingHumanInput {
+                save_suspended(session, body.run_id, runtime.RunContinuation { req: cont.req.clone(), next_step: resumed.steps_taken, history: cont.history.clone(), receipts: resumed.receipts.clone() })
+            }
+            if cont.req.allow_skill_cache && resumed.state == .Completed && cont.req.mode != .Guide && cont.req.mode != .DryRun {
+                save_cache(cache, config.skill_cache_path)
+            }
+            session.state.with { mut g => g.cache = cache }
+            resumed_status = .Some(localized_status(resumed))
+        }
+    }
+    answer(std.json.encode(RespondReply { ok: true, run_id: body.run_id.clone(), status: resumed_status }))
 }
 
-fn overlay_answer(driver: std.sync.Shared<OverlayDriver>, command: protocol.OverlayCommand) -> Answer needs { runtime.EventSink, std.sys.Env, std.sys.Process } {
+fn overlay_answer(driver: std.sync.Shared<OverlayDriver>, command: protocol.OverlayCommand, muted: bool) -> Answer needs { runtime.EventSink, std.sys.Process } {
     runtime.EventSink.emit(protocol.SessionEvent.Overlay { command: command.clone() })
-    answer(std.json.encode(OverlayReply { ok: true, sent: driver.with { owned => owned.send_command(command) } }))
+    let sent = if muted { false } else { driver.with { owned => deliver(owned, command) } }
+    answer(std.json.encode(OverlayReply { ok: true, sent: sent }))
 }
 
 fn audio_answer() -> Answer needs { execution.AudioBridge } {
@@ -669,20 +748,22 @@ fn guide_summary(status: protocol.TaskRunStatus, steps: Vec<protocol.GuideStep>)
 
 @derive(std.Json)
 struct PermissionRefusal {
+    code: str = "permission_missing",
     missing_permission: str,
     reason: str,
     fallback: str,
 }
 
-fn permission_refusal(acting: bool) -> Option<Answer> needs { execution.OsBackend } {
+fn permission_refusal(acting: bool, needs_screen: bool) -> Option<Answer> needs { execution.OsBackend } {
     let permissions = execution.OsBackend.permissions()
     let missing = if !permissions.accessibility { "accessibility" }
-        else if !permissions.screen_recording { "screen_recording" }
+        else if needs_screen && !permissions.screen_recording { "screen_recording" }
         else if acting && !permissions.automation { "automation" }
         else { return .None }
     let fallback = if permissions.accessibility { "read_only" } else { "manual" }
     let label = if missing == "accessibility" { "손쉬운 사용" } else if missing == "automation" { "자동화" } else { "화면 기록" }
     let detail = PermissionRefusal {
+        code: "permission_missing",
         missing_permission: missing.clone(),
         reason: "시스템 설정에서 ${label} 권한을 허용해 주세요.",
         fallback: fallback.clone(),

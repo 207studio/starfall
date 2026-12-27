@@ -517,6 +517,7 @@ test "confirmed actions queue until approved, rejected or stopped" {
         execution.NoopPeerAgentBus(),
         engine.ScriptedPlanner([
             protocol.ActionCommand.RunShell { command: "one" },
+            protocol.ActionCommand.Done { summary: "one done" },
             protocol.ActionCommand.RunShell { command: "two" },
             protocol.ActionCommand.RunShell { command: "three" },
             protocol.ActionCommand.RunShell { command: "four" },
@@ -592,7 +593,9 @@ test "a pending question accepts one answer" {
         let body = "{\"run_id\":\"${asked.run_id}\",\"answer\":\"notes.txt\"}"
         let reply = posted("/v1/starfall/respond", body)
         assert reply.status == 200
-        assert body_of(reply) == "{\"ok\":true,\"run_id\":\"${asked.run_id}\"}"
+        assert body_of(reply).contains("\"ok\":true")
+        assert body_of(reply).contains("\"run_id\":\"${asked.run_id}\"")
+        assert body_of(reply).contains("\"state\":\"completed\"")
         assert posted("/v1/starfall/respond", body).status == 404
         assert posted("/v1/starfall/respond", "{}").status == 400
     }
@@ -1038,10 +1041,10 @@ test "stale actions, approval invalidation, frozen submit and missing permission
         assert result.receipts[0].pre_hash == result.receipts[0].post_hash
         assert decide(delayed.run_id, true).status == 404
         assert clicks(state).len() == 1
-        for missing in ["accessibility", "screen_recording", "automation"] {
+        for missing in ["accessibility", "automation"] {
             state.with_mutex { mut g =>
                 g.permissions.accessibility = missing != "accessibility"
-                g.permissions.screen_recording = missing != "screen_recording"
+                g.permissions.screen_recording = true
                 g.permissions.automation = missing != "automation"
             }
             let reply = posted("/v1/starfall/ask", r#"{"text":"click Save"}"#)
@@ -1051,6 +1054,13 @@ test "stale actions, approval invalidation, frozen submit and missing permission
             assert body_of(reply).contains("fallback")
             assert clicks(state).len() == 1
         }
+        state.with_mutex { mut g =>
+            g.permissions.accessibility = true
+            g.permissions.screen_recording = false
+            g.permissions.automation = true
+        }
+        let ax_only = posted("/v1/starfall/ask", r#"{"text":"이게 뭐야?"}"#)
+        assert ax_only.status == 200
     }
     provide { std.sys.SystemProcess } { release_driver(move driver) }
 }

@@ -48,33 +48,39 @@ priv fn uncertain(mut receipt: protocol.StepReceipt, reason: str) -> execution.E
     refused(reason)
 }
 
-priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str, wait_ms: u64, until_text: Option<str>, kill_switch: safety.KillSwitch) -> bool needs { execution.OsBackend, std.sys.Clock } {
+priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str, wait_ms: u64, until_text: Option<str>, strict_text: bool, kill_switch: safety.KillSwitch) -> bool needs { execution.OsBackend, std.sys.Clock } {
     let previous = ""
     let start = std.sys.Clock.now()
     let elapsed: u64 = 0
     let interval: u64 = 20
-    while elapsed < wait_ms && !kill_switch.is_tripped() {
-        let remaining = wait_ms - elapsed
+    let samples: u64 = 0
+    while wait_ms > 0 && (samples == 0 || elapsed < wait_ms) && !kill_switch.is_tripped() {
+        let remaining = if elapsed < wait_ms { wait_ms - elapsed } else { 0 }
         let delay = if remaining < interval { remaining } else { interval }
-        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
-        if kill_switch.is_tripped() || (std.sys.Clock.now() - start) / 1000000 > wait_ms { return false }
+        if delay > 0 { std.sys.Clock.sleep(std.time.millis(delay.to_i64())) }
+        if kill_switch.is_tripped() { return false }
         let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
         let .Ok(tree) = observed else { return false }
+        samples = samples + 1
         if kill_switch.is_tripped() { return false }
         let digest = engine.tree_digest(tree)
         let image = if pre_frame.is_empty() { "" } else { frame() }
         receipt.post_hash = "${digest}:${image}"
-        if kill_switch.is_tripped() || (std.sys.Clock.now() - start) / 1000000 > wait_ms { return false }
+        if kill_switch.is_tripped() { return false }
         let changed = digest != pre_tree || (!image.is_empty() && image != pre_frame)
+        let wall = (std.sys.Clock.now() - start) / 1000000
         if until_text is .Some(wanted) {
             for node in tree.nodes {
                 if !node.secure && (node.title.contains(wanted) || (node.value ?? "").contains(wanted)) { return true }
             }
-        } else if changed && receipt.post_hash == previous { return true }
+            if !strict_text && changed && (receipt.post_hash == previous || wall >= 400) { return true }
+        } else if changed && (receipt.post_hash == previous || wall >= 400) {
+            return true
+        }
+        if wall > wait_ms { return false }
         previous = receipt.post_hash.clone()
         if interval < 50 { interval = interval + 15 }
         elapsed = elapsed + delay
-        let wall = (std.sys.Clock.now() - start) / 1000000
         if wall > elapsed { elapsed = wall }
     }
     false
@@ -142,7 +148,7 @@ priv fn verify_step(
         refused("kill switch tripped")
     } else if action is .Wait { ms, until_text } {
         let limit: u64 = if ms > 10000 { 10000 } else { ms }
-        let changed = settle(mut receipt, digest, pre_frame, limit, until_text, kill_switch)
+        let changed = settle(mut receipt, digest, pre_frame, limit, until_text, until_text.is_some(), kill_switch)
         if !changed && until_text.is_some() { return uncertain(mut receipt, "화면에서 기다리던 내용을 확인하지 못했어요.") }
         done_outcome(if changed { "settled" } else { "wait expired" })
     } else {
@@ -174,7 +180,12 @@ priv fn verify_step(
     if !outcome.ok && (outcome.detail.contains(STALE_TARGET) || outcome.detail.contains("stale_target")) {
         outcome = uncertain(mut receipt, STALE_TARGET)
     } else if outcome.ok {
-        if mutates && !settle(mut receipt, digest, pre_frame, 900, .None, kill_switch) {
+        let expected: Option<str> = match action {
+            .TypeText { text, .. } => if !text.is_empty() { .Some(text.clone()) } else { .None },
+            .Paste { text, .. } => if !text.is_empty() { .Some(text.clone()) } else { .None },
+            _ => .None,
+        }
+        if mutates && !settle(mut receipt, digest, pre_frame, 2000, expected, false, kill_switch) {
             let reason = if safety.high_impact(action, node) {
                 "결과를 확인하지 못했어요. 중복 실행을 막기 위해 다시 시도하지 않아요."
             } else { "화면 변화를 확인하지 못했어요. 화면을 다시 확인해 주세요." }

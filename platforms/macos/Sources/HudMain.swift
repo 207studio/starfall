@@ -40,6 +40,7 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     var panel: HudPanel!
     var web: WKWebView!
     private var previousApp: NSRunningApplication?
+    var agentBusy = false
     var agentRunning = false
     private var generation: UInt64 = 0
     var motion = MotionTracker()
@@ -92,8 +93,8 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         previousApp?.activate(options: [])
     }
 
-    static func shouldPause(running: Bool, ownWindow: Bool, source: Int64?) -> Bool {
-        running && !ownWindow && source != OsBridge.inputMarker
+    static func shouldPause(running: Bool, ownWindow: Bool, source: Int64?, isConstellation: Bool = false) -> Bool {
+        running && !ownWindow && !isConstellation && source != OsBridge.inputMarker
     }
 
     static func makePanel() -> HudPanel {
@@ -173,8 +174,11 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
 
     private func intervene(_ event: NSEvent) {
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        let isCstl = frontBundle.hasPrefix("dev.207studio.constellation")
         guard Self.shouldPause(running: agentRunning, ownWindow: event.window === panel,
-                               source: event.cgEvent?.getIntegerValueField(.eventSourceUserData)) else { return }
+                               source: event.cgEvent?.getIntegerValueField(.eventSourceUserData),
+                               isConstellation: isCstl) else { return }
         switch event.type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             guard motion.moved(x: event.deltaX, y: event.deltaY, at: event.timestamp) else { return }
@@ -338,6 +342,7 @@ enum HudSelfTest {
         check(!HudController.shouldPause(running: false, ownWindow: false, source: 0), "idle input")
         check(!HudController.shouldPause(running: true, ownWindow: true, source: 0), "HUD input")
         check(!HudController.shouldPause(running: true, ownWindow: false, source: OsBridge.inputMarker), "agent input")
+        check(!HudController.shouldPause(running: true, ownWindow: false, source: 0, isConstellation: true), "constellation input")
         if failures.isEmpty {
             print("hud self-test: ok")
             return 0

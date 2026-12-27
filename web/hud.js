@@ -32,6 +32,7 @@
   let turn = 0;
   let generation = 0;
   let busy = false;
+  let driving = false;
   let confirmId = null;
   let replyId = null;
   let fadeTimer = 0;
@@ -304,9 +305,9 @@
   function fail(err) {
     setFace("idle");
     if (err.permission) return showWhisper(err.message);
-    if (err.capture) return showWhisper("화면을 첨부하지 못했어요. 화면 기록 권한과 연결 상태를 확인해 주세요.");
+    if (err.capture) return showWhisper("선택 영역 이미지를 준비하지 못했어요. 다시 시도해 주세요.");
     const messages = {
-      403: "권한이 없어요. 시스템 설정에서 접근 권한을 확인해 주세요.",
+      403: "보안 정책 또는 인증 확인 때문에 요청을 처리할 수 없어요.",
       409: "요청이 만료됐어요. 화면을 다시 확인해 주세요.",
       429: "요청이 많아요. 잠시 후 다시 시도해 주세요.",
     };
@@ -349,6 +350,7 @@
       return;
     }
     if (data.state === "running" || data.state === "guiding") {
+      if (data.state === "running") setDriving(true);
       progress("진행 중");
       showWhisper(data.summary || "진행하고 있어요...");
       setFace("working");
@@ -397,12 +399,19 @@
     }
   }
 
+  function setDriving(on) {
+    if (driving === on) return;
+    driving = on;
+    bridge?.postMessage({ op: "setRunning", running: on });
+  }
+
   function setRunning(running) {
     busy = running;
     progress(running ? "확인 중" : "");
     request = running ? new AbortController() : null;
     pickBtn.disabled = regionBtn.disabled = running;
-    bridge?.postMessage({ op: "setRunning", running });
+    bridge?.postMessage({ op: "setBusy", busy: running });
+    if (!running) setDriving(false);
     clearTimeout(slowTimer);
   }
 
@@ -442,7 +451,7 @@
     clearPrompts();
     showWhisper(resume ? "화면을 다시 확인하고 있어요..." : "확인하고 있어요...");
     slowTimer = setTimeout(() => {
-      if (current === turn && busy) showRunAction("응답이나 권한 확인을 기다리고 있어요. 팝업이 떠 있다면 확인해 주세요.", false);
+      if (current === turn && busy) showRunAction("응답을 기다리고 있어요. 잠시만 기다리거나 취소할 수 있어요.", false);
     }, 15000);
     setFace("thinking");
     try {
@@ -488,6 +497,7 @@
     const current = ++turn;
     const runId = confirmId;
     setRunning(true);
+    if (yes) setDriving(true);
     yesBtn.disabled = true;
     noBtn.disabled = true;
     setFace(yes ? "working" : "thinking");
@@ -582,7 +592,7 @@
   window.__starfallUserIntervened = (id = generation + 1) => {
     if (!Number.isSafeInteger(id) || id <= generation) return;
     generation = id;
-    if (busy) stop(true);
+    if (driving) stop(true);
   };
 
   function targetLabel(target) {

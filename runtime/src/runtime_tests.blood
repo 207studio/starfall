@@ -456,7 +456,7 @@ test "delayed tree change settles and a later failure retains verified evidence"
     changed.nodes[0].title = "Saved"
     setup.os.replace_at = 6
     setup.os.replacement = .Some(changed.clone())
-    setup.steps = [click_save(), protocol.ActionCommand.Scroll { dy: -2 }]
+    setup.steps = [click_save(), protocol.ActionCommand.Click { target_ref: .Some("n1"), point: .Some(protocol.Point { x: 100, y: 100 }) }]
     let cache = SkillCache.new(4)
     let trace = run_scene(setup, request("file the weekly report now", .Drive), mut cache)
     assert trace.status.receipts.len() == 2

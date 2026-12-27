@@ -99,7 +99,8 @@ test("slow ask cancellation aborts fetch and ignores a late answer", async () =>
   await h.submit();
   const pending = h.calls.at(-1);
   h.fire(15000);
-  assert.match(h.nodes["whisper-text"].textContent, /권한 확인/);
+  assert.doesNotMatch(h.nodes["whisper-text"].textContent, /권한 확인/);
+  assert.match(h.nodes["whisper-text"].textContent, /응답을 기다리고/);
   assert.equal(h.nodes["wait-cancel"].hidden, false);
   h.nodes["wait-cancel"].click();
   assert.ok(pending.signal.aborted);
@@ -109,8 +110,8 @@ test("slow ask cancellation aborts fetch and ignores a late answer", async () =>
   assert.equal(h.calls.at(-1).path, "stop");
 });
 
-test("intervention pauses once and rechecks the screen before retrying the goal", async () => {
-  const h = await hud({ ask: () => new Promise(() => {}) });
+test("intervention ignores non-driving wait and pauses once during active driving", async () => {
+  const h = await hud({ ask: () => ({ state: "running", run_id: "r1" }) });
   await h.submit();
   h.window.__starfallUserIntervened();
   h.window.__starfallUserIntervened();
@@ -123,15 +124,28 @@ test("intervention pauses once and rechecks the screen before retrying the goal"
   assert.equal(JSON.parse(h.calls.at(-1).body).text, "compare");
 });
 
+test("intervention does not pause while waiting for LLM/chat reply", async () => {
+  let finish;
+  const h = await hud({ ask: () => new Promise(resolve => { finish = resolve; }) });
+  await h.submit();
+  assert.ok(!h.messages.some(m => m.op === "setRunning" && m.running === true));
+  h.window.__starfallUserIntervened();
+  await flush();
+  assert.equal(h.calls.filter(c => c.path === "stop").length, 0);
+  finish({ answer: "still ok" });
+  await flush();
+  assert.equal(h.nodes["whisper-text"].textContent, "still ok");
+});
+
 test("failed recheck prevents resubmission", async () => {
-  const h = await hud({ ask: () => new Promise(() => {}), observe: () => ({ ok: false }) });
+  const h = await hud({ ask: () => ({ state: "running", run_id: "r2" }), observe: () => ({ ok: false }) });
   await h.submit();
   h.window.__starfallUserIntervened();
   await flush();
   h.nodes["pause-resume"].click();
   await flush();
   assert.equal(h.calls.at(-1).path, "observe");
-  assert.equal(h.messages.at(-1).running, false);
+  assert.equal(h.messages.at(-1).busy, false);
 });
 
 test("Constellation sends clean text with cropped PNG attachments and structured starfallAnswer", async () => {
@@ -160,7 +174,7 @@ test("Constellation sends clean text with cropped PNG attachments and structured
 
 test("resume refuses to act on a replaced element at the old coordinates", async () => {
   const h = await hud({
-    ask: () => new Promise(() => {}),
+    ask: () => ({ state: "running", run_id: "r3" }),
     observe: () => ({ app_name: "Safari", nodes: [{ bounds: element.bounds, title: "changed" }] }),
   });
   h.window.__starfallTargets([element], false);
@@ -176,7 +190,8 @@ test("resume refuses to act on a replaced element at the old coordinates", async
 
 test("late answers and duplicate takeover IDs cannot interrupt a resumed generation", async () => {
   const replies = [];
-  const h = await hud({ ask: () => new Promise(resolve => replies.push(resolve)) });
+  let count = 0;
+  const h = await hud({ ask: () => (++count === 1 ? { state: "running", run_id: "r4" } : new Promise(resolve => replies.push(resolve))) });
   await h.submit();
   h.window.__starfallUserIntervened(12);
   await flush();
@@ -184,16 +199,14 @@ test("late answers and duplicate takeover IDs cannot interrupt a resumed generat
   await flush();
   h.window.__starfallUserIntervened(12);
   h.window.__starfallUserIntervened(9);
-  replies[0]({ state: "waiting_confirmation", run_id: "old" });
-  await flush();
   assert.equal(h.nodes["ask-actions"].hidden, true);
   assert.equal(h.calls.filter(c => c.path === "stop").length, 1);
-  replies[1]({ answer: "fresh" });
+  replies[0]({ answer: "fresh" });
   await flush();
   assert.equal(h.nodes["whisper-text"].textContent, "fresh");
 });
 
-test("permission refusals show alternatives without retry", async () => {
+test("permission refusals show alternatives without retry and generic 403 avoids macOS permission advice", async () => {
   for (const [missing_permission, fallback] of [["accessibility", "manual"], ["screen_recording", "read_only"], ["automation", "read_only"]]) {
     const h = await hud({ ask: () => ({ httpStatus: 403, missing_permission, reason: "denied", fallback }) });
     await h.submit();
@@ -203,8 +216,11 @@ test("permission refusals show alternatives without retry", async () => {
     assert.doesNotMatch(text, /[a-zA-Z{}]/);
     assert.ok(text.includes(fallback === "manual" ? "직접" : "읽기 전용"));
     assert.deepEqual(h.calls.filter(c => ["ask", "run"].includes(c.path)).map(c => c.path), ["ask"]);
-    assert.equal(h.messages.at(-1).running, false);
+    assert.equal(h.messages.at(-1).busy, false);
   }
+  const authDenied = await hud({ ask: () => ({ httpStatus: 403, code: "auth_required", error: "denied" }) });
+  await authDenied.submit();
+  assert.doesNotMatch(authDenied.nodes["whisper-text"].textContent, /시스템 설정/);
 });
 
 test("stale approval and uncertain submit are terminal", async () => {

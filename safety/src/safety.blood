@@ -248,11 +248,14 @@ fn combo_kind(keys: Vec<str>) -> Combo {
     if key == "enter" || key == "return" || key == "space" {
         return .Activate
     }
-    if command && !alt && (key == "c" || key == "a" || key == "f" || key == "z") {
+    if command && !alt && (key == "c" || key == "a" || key == "f" || key == "z" || key == "s" || key == "t" || key == "r" || key == "m" || key == "[" || key == "]") {
+        return .Benign
+    }
+    if !command && !alt && !shift && (key == "mute" || key == "volume_up" || key == "volume_down" || key == "play_pause" || key == "media_next" || key == "media_previous") {
         return .Benign
     }
     let moves = key == "tab" || key == "escape" || key == "esc" || key == "up" || key == "down" || key == "left" || key == "right" || key == "home" || key == "end" || key == "pageup" || key == "pagedown"
-    if moves && !command && !alt { .Navigation } else { .Other }
+    if moves && !alt && (!command || key == "tab") { .Navigation } else { .Other }
 }
 
 fn combo_effect(keys: Vec<str>, target: Option<protocol.UiNode>) -> protocol.EffectClass {

@@ -3,6 +3,7 @@ namespace server
 @derive(std.Json)
 struct ErrorBody {
     error: str,
+    @std.Json(omit_empty: true) code: Option<str> = Option.None,
 }
 
 @derive(std.Json)
@@ -24,6 +25,10 @@ priv fn answer(body: str) -> Answer {
 
 priv fn refusal(status: u16, message: str) -> Answer {
     Answer { status: status, body: std.json.encode(ErrorBody { error: message.clone() }) }
+}
+
+priv fn refusal_coded(status: u16, code: str, message: str) -> Answer {
+    Answer { status: status, body: std.json.encode(ErrorBody { error: message.clone(), code: .Some(code.clone()) }) }
 }
 
 priv fn observe_answer() -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {

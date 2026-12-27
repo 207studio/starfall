@@ -208,31 +208,29 @@ priv fn serve_job(
     config: server.ServerConfig,
     hud_bin: str,
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
-) -> u8 needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+) -> u8 needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let locks = execution.DisplayLockTable.new()
     let ks = safety.KillSwitch.new()
-    provide { server.StarfallRoutes(config, locks, ks, events) } {
-        let hud = start_hud(hud_bin, config)
-        let code = try {
-            server.serve_http(config)?
-            0u8
-        } catch {
-            server.ServeError.NotLoopback { host } => {
-                write_stderr("error: refusing non-loopback host ${host}\n")
-                2u8
-            }
-            std.sys.IoError { .. } => {
-                write_stderr("error: io failure starting server\n")
-                1u8
-            }
-            _ => {
-                write_stderr("error: route conflict\n")
-                1u8
-            }
+    let hud = start_hud(hud_bin, config)
+    let code = try {
+        server.serve_starfall(config, move locks, move ks, events)?
+        0u8
+    } catch {
+        server.ServeError.NotLoopback { host } => {
+            write_stderr("error: refusing non-loopback host ${host}\n")
+            2u8
         }
-        stop_hud(move hud)
-        code
+        std.sys.IoError { .. } => {
+            write_stderr("error: io failure starting server\n")
+            1u8
+        }
+        _ => {
+            write_stderr("error: route conflict\n")
+            1u8
+        }
     }
+    stop_hud(move hud)
+    code
 }
 
 pub fn hud_url(host: str, port: u16) -> str {
@@ -270,7 +268,7 @@ priv fn run_job(
     cmd: CliCommand,
     bins: Binaries,
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
-) -> u8 needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+) -> u8 needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     match cmd {
         .Doctor { .. } => run_doctor_job(bins),
         .Observe { .. } => run_observe_job(),
@@ -287,7 +285,10 @@ priv fn run_job(
             }
             let status = runtime.run_task(req, "cli-run-1", locks, ks, shield, mut cache)
             write_stdout("${std.json.encode(status)}\n")
-            0u8
+            match status.state {
+                .Completed | .WaitingConfirmation | .WaitingHumanInput => 0u8,
+                _ => 1u8,
+            }
         }
         .Serve { host, port, web_dir, .. } => {
             let secret = std.sys.Env.var("STARFALL_SECRET") ?? ""
@@ -318,7 +319,7 @@ priv fn run_job(
     }
 }
 
-priv fn run_mock(cmd: CliCommand, bins: Binaries) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+priv fn run_mock(cmd: CliCommand, bins: Binaries) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(bins.plat)))
     defer { std.sync.Shared.release_mutex(move state) }
     let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
@@ -345,7 +346,7 @@ priv fn run_mock(cmd: CliCommand, bins: Binaries) -> u8 needs { std.sys.Clock, s
     }
 }
 
-priv fn run_live(cmd: CliCommand, bins: Binaries, stack: StackOptions) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+priv fn run_live(cmd: CliCommand, bins: Binaries, stack: StackOptions) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     let audio = std.sync.Shared.new(std.sync.Mutex.new(execution.AudioRingState { mic_enabled: false, loopback_enabled: false, segments: [] }))
     defer { std.sync.Shared.release_mutex(move audio) }
     let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
@@ -377,7 +378,7 @@ priv fn run_live(cmd: CliCommand, bins: Binaries, stack: StackOptions) -> u8 nee
     }
 }
 
-priv fn run_stack(cmd: CliCommand) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+priv fn run_stack(cmd: CliCommand) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     let stack = stack_options(cmd)
     let missing = missing_explicit(stack)
     if !missing.is_empty() {

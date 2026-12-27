@@ -25,13 +25,20 @@ extension HudController: WKScriptMessageHandler {
         case "clearTargets":
             picker.selection.clear()
             updateOutlines()
+        case "setBusy":
+            agentBusy = body["busy"] as? Bool ?? false
+            if agentBusy {
+                clearOverlays()
+            } else if !agentRunning && panel.isVisible {
+                displayOverlays(interactive: false)
+            }
         case "setRunning":
             agentRunning = body["running"] as? Bool ?? false
             if agentRunning {
                 motion = MotionTracker()
                 InputGeneration.publish(stopped: false)
                 clearOverlays()
-            } else if panel.isVisible { displayOverlays(interactive: false) }
+            } else if !agentBusy && panel.isVisible { displayOverlays(interactive: false) }
         case "constellation": handleConstellation(body)
         case "captureUpload": handleCaptureUpload(body)
         case "cancelBridge":
@@ -84,7 +91,7 @@ extension HudController: WKScriptMessageHandler {
               w > 1, h > 1 else { return }
         let name = (body["name"] as? String) ?? "region.png"
         let rect = CGRect(x: x, y: y, width: w, height: h)
-        guard agentRunning, panel.isVisible, picker.selection.targets.contains(where: { $0.bounds.quartzRect == rect }) else {
+        guard (agentBusy || agentRunning), panel.isVisible, picker.selection.targets.contains(where: { $0.bounds.quartzRect == rect }) else {
             captureFailed(id)
             return
         }

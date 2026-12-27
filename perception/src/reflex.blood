@@ -80,10 +80,10 @@ priv fn fixed_command(g: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.
         "scroll up" | "스크롤 올려" | "스크롤 올려줘" => scroll(snap, 600),
         "scroll top" | "scroll to top" | "맨 위로" => scroll(snap, 100000),
         "scroll bottom" | "scroll to bottom" | "맨 아래로" => scroll(snap, -100000),
-        "pause" | "play" | "일시정지" | "재생" => combo(["media_play_pause"]),
-        "mute" | "음소거" => combo(["media_mute"]),
-        "volume up" | "볼륨 올려" | "볼륨 올려줘" => combo(["media_volume_up"]),
-        "volume down" | "볼륨 내려" | "볼륨 내려줘" => combo(["media_volume_down"]),
+        "pause" | "play" | "일시정지" | "재생" => combo(["play_pause"]),
+        "mute" | "음소거" => combo(["mute"]),
+        "volume up" | "볼륨 올려" | "볼륨 올려줘" => combo(["volume_up"]),
+        "volume down" | "볼륨 내려" | "볼륨 내려줘" => combo(["volume_down"]),
         _ => Option.None,
     }
 }

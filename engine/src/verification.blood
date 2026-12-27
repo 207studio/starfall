@@ -25,9 +25,29 @@ pub fn tree_digest(tree: protocol.UiTreeSnapshot) -> str {
     "$hash"
 }
 
+priv fn non_visual_combo(keys: Vec<str>) -> bool {
+    let command = false
+    let main = ""
+    let count: u64 = 0
+    for raw in keys {
+        let key = std.text.lower(raw.trim())
+        if key == "cmd" || key == "command" || key == "meta" || key == "super" || key == "win" || key == "ctrl" || key == "control" {
+            command = true
+        } else if key != "alt" && key != "option" && key != "shift" {
+            main = key
+            count = count + 1
+        }
+    }
+    if count != 1 { return false }
+    if command && (main == "c" || main == "a" || main == "s") { return true }
+    main == "escape" || main == "esc" || main == "mute" || main == "volume_up" || main == "volume_down" || main == "play_pause" || main == "media_next" || main == "media_previous"
+}
+
 pub fn expects_change(action: protocol.ActionCommand) -> bool {
     match action {
-        .Click { .. } | .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .Drag { .. } | .Scroll { .. } | .OpenApp { .. } | .OpenUrl { .. } | .FillSecret { .. } => true,
+        .KeyCombo { keys } => !non_visual_combo(keys),
+        .Scroll { .. } => false,
+        .Click { .. } | .TypeText { .. } | .Paste { .. } | .Drag { .. } | .OpenApp { .. } | .OpenUrl { .. } | .FillSecret { .. } => true,
         _ => false,
     }
 }

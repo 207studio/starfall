@@ -144,7 +144,7 @@ priv fn check_settle(os: execution.MockOsState, baseline: str, until: Option<str
     if stopped { switch.trip() }
     provide { execution.MockOsBackend(state), std.sys.Clock.Test } {
         let start = std.sys.Clock.now()
-        assert settle(mut receipt, baseline, "", limit, until, switch) == expected
+        assert settle(mut receipt, baseline, "", limit, until, until.is_some(), switch) == expected
         assert std.sys.Clock.now() - start == elapsed_ms * 1000000
     }
     assert state.with_mutex { mut g => g.observations } == polls

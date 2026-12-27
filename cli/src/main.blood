@@ -63,21 +63,27 @@ priv fn self_dir() -> str needs { std.sys.Process } {
     }
 }
 
+pub fn windows_repo_candidates(file: str) -> Vec<str> {
+    ["platforms/windows/dist/${file}", "platforms/windows/build/${file}"]
+}
+
 priv fn binary_candidates(name: str, plat: protocol.Platform) -> Vec<str> needs { std.sys.Process } {
     let file = match plat {
         .Macos => if name == "os" { "starfall-os-macos" } else { "starfall-${name}" },
         .Windows => if name == "os" { "starfall-os-windows.exe" } else { "starfall-${name}.exe" },
         .Linux => return [],
     }
-    let repo = match plat {
-        .Windows => "platforms/windows/build/${file}",
-        .Macos | .Linux => "platforms/macos/build/${file}",
+    let repos: Vec<str> = match plat {
+        .Windows => windows_repo_candidates(file),
+        .Macos | .Linux => ["platforms/macos/build/${file}"],
     }
     let out: Vec<str> = []
     let dir = self_dir()
     if !dir.is_empty() { out.push("${dir}/${file}") }
-    out.push(repo.clone())
-    if !dir.is_empty() { out.push("${dir}/../../${repo}") }
+    for repo in repos {
+        out.push(repo.clone())
+        if !dir.is_empty() { out.push("${dir}/../../${repo}") }
+    }
     out
 }
 

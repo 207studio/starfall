@@ -55,10 +55,11 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $stage = "dist/starfall-$tag-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          if (Test-Path platforms/windows/build/starfall-os-windows.exe) { Copy-Item platforms/windows/build/starfall-os-windows.exe $stage/ }
-          if (Test-Path platforms/windows/build/WebView2Loader.dll) { Copy-Item platforms/windows/build/WebView2Loader.dll $stage/ }
-          Copy-Item platforms/windows/build/starfall-overlay.exe $stage/
-          Copy-Item platforms/windows/build/starfall-hud.exe $stage/
+          Copy-Item platforms/windows/dist/starfall-os-windows.exe $stage/
+          Copy-Item platforms/windows/dist/starfall-overlay.exe $stage/
+          Copy-Item platforms/windows/dist/starfall-hud.exe $stage/
+          Copy-Item platforms/windows/dist/WebView2Loader.dll $stage/
+          if (Test-Path platforms/windows/dist/WebView2Loader.LICENSE.txt) { Copy-Item platforms/windows/dist/WebView2Loader.LICENSE.txt $stage/ }
           Copy-Item -Recurse web "$stage/web"
           Copy-Item LICENSE, README.md $stage/
           Compress-Archive -Force -Path $stage -DestinationPath "dist/starfall-$tag-x86_64-pc-windows-msvc.zip"

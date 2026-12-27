@@ -64,6 +64,11 @@ test "discover_binary prefers explicit then first existing candidate" {
     }
 }
 
+test "windows_repo_candidates prefers dist over build so WebView2Loader.dll sits beside starfall-hud.exe" {
+    let candidates = windows_repo_candidates("starfall-hud.exe")
+    assert candidates == ["platforms/windows/dist/starfall-hud.exe", "platforms/windows/build/starfall-hud.exe"]
+}
+
 test "hud_url brackets the IPv6 loopback" {
     assert hud_url("127.0.0.1", 4317) == "http://127.0.0.1:4317/"
     assert hud_url("::1", 80) == "http://[::1]:80/"

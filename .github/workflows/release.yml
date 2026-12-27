@@ -12,14 +12,16 @@ permissions:
 jobs:
   build-macos:
     name: Build (aarch64-apple-darwin)
-    runs-on: [self-hosted, macOS, mac-mini]
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","macOS","mac-mini"]') || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/workflows/setup-blood
+        if: runner.environment == 'github-hosted'
       - name: Build Starfall Blood CLI & macOS native shell
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          export PATH="$PATH:$HOME/.local/bin:$HOME/.blood/bin"
           vein blood pkg fetch
           mkdir -p .blood/bin
           vein blood build cli -o .blood/bin/starfall
@@ -43,10 +45,12 @@ jobs:
 
   build-windows:
     name: Build (x86_64-pc-windows-msvc)
-    runs-on: [self-hosted, Windows, workstation]
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","Windows","workstation"]') || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v7
       - name: Build Windows native shell & overlay
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: '3'
         shell: pwsh
         run: |
           Set-Location platforms/windows
@@ -73,7 +77,7 @@ jobs:
     name: Publish GitHub Release
     needs: [build-macos, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","macOS","mac-mini"]') || 'ubuntu-latest' }}
     permissions:
       contents: write
     steps:
@@ -88,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           cd artifacts
-          sha256sum *.tar.gz *.zip | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          shasum -a 256 *.tar.gz *.zip | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$TAG" *.tar.gz *.zip SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber

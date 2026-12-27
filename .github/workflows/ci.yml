@@ -3,6 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -13,78 +16,77 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  blood:
+    name: Blood 0.0.22 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event.repository.private && github.event_name != 'workflow_dispatch' && '["mac-mini"]' || '["macos-latest","ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os == 'mac-mini' && fromJSON('["self-hosted","macOS","mac-mini"]') || matrix.os }}
+    timeout-minutes: 20
+    env:
+      VEIN_LOG: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test Linux native core
+        if: runner.os == 'Linux' || runner.environment == 'self-hosted'
+        run: platforms/linux/cross-check.sh
+      - uses: ./.github/workflows/setup-blood
+        if: runner.environment == 'github-hosted'
+      - name: Select persistent Blood toolchain
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v6
+        if: runner.environment == 'github-hosted'
+        with:
+          path: |
+            ~/.cache/vein
+            .blood/pkgs
+            .blood/store-main
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/setup-blood/action.yml', 'package.lock') }}-${{ hashFiles('**/*.blood') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/setup-blood/action.yml', 'package.lock') }}-
+      - name: Verify locked dependencies
+        run: vein blood pkg fetch
+      - name: Check workspace
+        run: vein blood check
+      - name: Run Blood tests
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: vein blood test
+      - name: Build and smoke-test CLI
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p .blood/bin
+          vein blood build cli -o .blood/bin/starfall
+          .blood/bin/starfall version
+          .blood/bin/starfall overlay-test >/dev/null
+
   macos:
-    name: Blood 0.0.22 & macOS Native
-    runs-on: macos-latest
+    name: macOS Native
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","macOS","mac-mini"]') || 'macos-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: Install Blood 0.0.22
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.blood/toolchains/v0.0.22"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz" -o /tmp/blood.tar.gz
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.22"
-          BLOOD_DIR="$(dirname "$(find "$HOME/.blood/toolchains/v0.0.22" -maxdepth 3 -name blood -type f | head -n 1)")"
-          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
-          "$BLOOD_DIR/blood" --version
-      - name: Check, test, and build Starfall (Blood 0.0.22)
-        shell: bash
-        run: |
-          set -euo pipefail
-          blood pkg fetch
-          blood check
-          blood test
-          mkdir -p .blood/bin
-          blood build cli -o .blood/bin/starfall
-          .blood/bin/starfall version
-          .blood/bin/starfall overlay-test >/dev/null
       - name: Build and test macOS native shell & overlay
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd platforms/macos
-          ./test.sh
+        working-directory: platforms/macos
+        run: ./test.sh
 
   windows:
     name: Windows Native (Win32/GDI+/WebView2)
-    runs-on: windows-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","Windows","workstation"]') || 'windows-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: platforms/windows/deps/*.zip
+          key: webview2-${{ hashFiles('platforms/windows/build.ps1') }}
       - name: Build and test Windows native shell & overlay
+        working-directory: platforms/windows
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: '3'
         shell: pwsh
-        run: |
-          Set-Location platforms/windows
-          .\build.ps1
-
-  linux:
-    name: Blood 0.0.22 & Linux Native
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Blood 0.0.22
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.blood/toolchains/v0.0.22"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.22"
-          BLOOD_DIR="$(dirname "$(find "$HOME/.blood/toolchains/v0.0.22" -maxdepth 3 -name blood -type f | head -n 1)")"
-          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
-          "$BLOOD_DIR/blood" --version
-      - name: Check and test Starfall (Blood 0.0.22)
-        shell: bash
-        run: |
-          set -euo pipefail
-          blood pkg fetch
-          blood check
-          blood test
-      - name: Test Linux native core
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd platforms/linux
-          ./cross-check.sh
+        run: .\build.ps1

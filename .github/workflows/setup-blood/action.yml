@@ -1,0 +1,49 @@
+name: Set up Blood and Vein
+description: Install Blood 0.0.22 and Vein 0.2.1
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v6
+      id: tools
+      with:
+        path: ~/.local/starfall-tools
+        key: starfall-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/setup-blood/action.yml') }}
+    - name: Install Blood and bootstrap Vein
+      if: steps.tools.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          macOS-ARM64)
+            platform=macos-arm64
+            digest=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+            ;;
+          Linux-X64)
+            platform=linux-x86_64
+            digest=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+            ;;
+          *) exit 1 ;;
+        esac
+        tools="$HOME/.local/starfall-tools"
+        mkdir -p "$tools"
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-$platform.tar.gz" -o blood.tar.gz
+        echo "$digest  blood.tar.gz" | shasum -a 256 -c -
+        tar -xzf blood.tar.gz -C "$tools"
+        compiler="$(find "$tools" -name blood -type f -print -quit)"
+        revision=743a829471b620ba3c5ffbf3684fc952100aa3b6
+        curl -fsSL --retry 3 "https://codeload.github.com/207studio-oss/vein/tar.gz/$revision" -o vein.tar.gz
+        tar -xzf vein.tar.gz
+        cd "vein-$revision"
+        "$compiler" pkg fetch
+        "$compiler" build vein_cli.main -o "$tools/vein"
+    - name: Select toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        tools="$HOME/.local/starfall-tools"
+        compiler="$(find "$tools" -name blood -type f -print -quit)"
+        echo "${compiler%/*}" >> "$GITHUB_PATH"
+        echo "$tools" >> "$GITHUB_PATH"
+        "$compiler" --version
+        "$tools/vein" --version

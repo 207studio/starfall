@@ -120,9 +120,35 @@
     }).then(data => data.id);
   }
 
+  function resolveTargetComputer(text, computers) {
+    const list = Array.isArray(computers) ? computers : [];
+    const lower = text.toLowerCase();
+    for (const c of list) {
+      if (!c || !c.id || c.id === "local" || !c.online) continue;
+      if (c.name && lower.includes(String(c.name).toLowerCase())) return c;
+    }
+    if (lower.includes("리눅스") || lower.includes("linux")) {
+      const found = list.find((c) => c && c.online && String(c.platform || "").toLowerCase() === "linux");
+      if (found) return found;
+    }
+    if (lower.includes("윈도우") || lower.includes("windows")) {
+      const found = list.find((c) => c && c.online && String(c.platform || "").toLowerCase() === "windows");
+      if (found) return found;
+    }
+    return { id: "local", name: "local", platform: "" };
+  }
+
+  function wantsAntigravityTransfer(text) {
+    const lower = text.toLowerCase();
+    const mentionsAg = lower.includes("안티그라비티") || lower.includes("antigravity");
+    const mentionsMove = ["세션", "대화", "옮", "이관", "이동", "넘겨", "migrate", "transfer", "session"].some((k) => lower.includes(k));
+    return mentionsAg && mentionsMove;
+  }
+
   async function askConstellation(text, current, before) {
     const prevBot = (before.chatMessages || []).filter((m) => m.kind === "bot" && !m.projectId).map((m) => m.id);
     const seenIds = new Set(prevBot);
+    const targetComputer = resolveTargetComputer(text, before.computersState);
     const attachments = [];
     for (const [index, target] of selectedTargets.entries()) {
       progress(`화면 첨부 중 ${index + 1}/${selectedTargets.length}`);
@@ -131,10 +157,25 @@
       if (!id) throw Object.assign(new Error(), { capture: true });
       attachments.push(id);
     }
+    let peerSessions = [];
+    if (wantsAntigravityTransfer(text)) {
+      progress("안티그라비티 세션 수집 중");
+      const peers = await api("peers").catch(() => []);
+      if (current !== turn) return;
+      if (Array.isArray(peers)) peerSessions = peers;
+    }
     progress("전송 중");
-    const payload = { text, computerId: "local" };
+    const payload = { text, computerId: targetComputer.id || "local" };
     if (attachments.length) payload.attachments = attachments;
-    if (selectedTargets.length) {
+    if (peerSessions.length) {
+      const lines = peerSessions.map((s, i) => `${i + 1}. [${s.session_id}] ${s.title || s.session_id}`).join("\n");
+      payload.starfallAnswer = JSON.stringify({
+        kind: "answer",
+        answer: `Antigravity sessions (${peerSessions.length}) -> ${targetComputer.name || targetComputer.id}:\n${lines}`,
+        sessions: peerSessions,
+        target_computer: targetComputer,
+      });
+    } else if (selectedTargets.length) {
       const first = selectedTargets[0];
       const summary = selectedTargets.map((t, i) => `${i + 1}. ${targetLabel(t)} (${t.bounds.x},${t.bounds.y} ${t.bounds.w}x${t.bounds.h})`).join("\n");
       payload.starfallAnswer = JSON.stringify({

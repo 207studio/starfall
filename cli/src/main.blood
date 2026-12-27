@@ -352,6 +352,12 @@ priv fn run_live(cmd: CliCommand, bins: Binaries, stack: StackOptions) -> u8 nee
     defer { std.sync.Shared.release_mutex(move events) }
     let capabilities = protocol.AudioCapabilities { note: .Some("no audio capture source connected") }
     let planner = engine.LivePlannerConfig { endpoint: stack.endpoint.clone(), model: stack.model.clone(), cli_bin: stack.cli_bin.clone() }
+    let peer_endpoints: Vec<str> = []
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            peer_endpoints.push("antigravity:${home}/.gemini/antigravity/brain")
+        }
+    }
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         provide {
             execution.NativeOsBackend(bins.bridge, bins.plat),
@@ -362,7 +368,7 @@ priv fn run_live(cmd: CliCommand, bins: Binaries, stack: StackOptions) -> u8 nee
             execution.NoopBrowserExecutor(),
             execution.LocalShellExecutor(),
             execution.LocalAudioBridge(audio, capabilities),
-            execution.LocalPeerAgentBus([]),
+            execution.LocalPeerAgentBus(peer_endpoints),
             engine.LivePlanner(planner),
             runtime.MemoryEventSink(events),
         } {

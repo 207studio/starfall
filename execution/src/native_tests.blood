@@ -295,17 +295,39 @@ test "local audio bridge refuses unavailable sources" {
 }
 
 test "local peer agent bus falls back cleanly" {
-    provide { LocalPeerAgentBus(["http://127.0.0.1:1"]) } {
-        assert PeerAgentBus.list(.None)?.is_empty()
-        assert PeerAgentBus.read("codex", "s1", 10)?.is_empty()
-        let unsupported = try {
-            let _ = PeerAgentBus.send("codex", .None, "hi", false)?
-            false
-        } catch {
-            OsError.Unsupported { .. } => true,
-            OsError.PermissionDenied { .. } | OsError.Failed { .. } | OsError.TargetNotFound { .. } => false,
+    provide { std.sys.MemFs } {
+        provide { LocalPeerAgentBus(["http://127.0.0.1:1"]) } {
+            assert PeerAgentBus.list(.None)?.is_empty()
+            assert PeerAgentBus.read("codex", "s1", 10)?.is_empty()
+            let unsupported = try {
+                let _ = PeerAgentBus.send("codex", .None, "hi", false)?
+                false
+            } catch {
+                OsError.Unsupported { .. } => true,
+                OsError.PermissionDenied { .. } | OsError.Failed { .. } | OsError.TargetNotFound { .. } => false,
+            }
+            assert unsupported
         }
-        assert unsupported
+    }
+}
+
+test "local peer agent bus lists and reads antigravity transcripts" {
+    provide { std.sys.MemFs } {
+        let dir = "/brain/conv-1/.system_generated/logs"
+        std.sys.Fs.make_dir_all(dir)?
+        let line1 = r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nMove sessions to Linux\n</USER_REQUEST>"}"#
+        let line2 = r#"{"source":"MODEL","type":"PLANNER_RESPONSE","content":"Ready to transfer"}"#
+        std.sys.Fs.write("${dir}/transcript.jsonl", std.bytes.of_str("${line1}\n${line2}\n"))?
+        provide { LocalPeerAgentBus(["antigravity:/brain"]) } {
+            let list = PeerAgentBus.list(.Some("antigravity"))?
+            assert list.len() == 1
+            assert list[0].session_id == "conv-1"
+            assert list[0].title == "Move sessions to Linux"
+            let msgs = PeerAgentBus.read("antigravity", "conv-1", 5)?
+            assert msgs.len() == 2
+            assert msgs[0].role == "user" && msgs[1].role == "agent"
+            assert PeerAgentBus.read("antigravity", "../escape", 5)?.is_empty()
+        }
     }
 }
 

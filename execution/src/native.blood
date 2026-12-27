@@ -650,12 +650,26 @@ pub layer LocalAudioBridge(state: std.sync.Shared<std.sync.Mutex<AudioRingState>
     }
 }
 
-pub layer LocalPeerAgentBus(endpoints: Vec<str>): PeerAgentBus {
-    fn list(_app: Option<str>) -> Vec<protocol.PeerSessionSummary> fails { OsError } {
+pub layer LocalPeerAgentBus(endpoints: Vec<str>): PeerAgentBus needs { std.sys.Fs } {
+    fn list(app: Option<str>) -> Vec<protocol.PeerSessionSummary> fails { OsError } {
+        let wants_ag = match app {
+            .None => true,
+            .Some(name) => name == "antigravity",
+        }
+        if wants_ag {
+            if antigravity_brain_dir(endpoints) is .Some(dir) {
+                return antigravity_list_sessions(dir)
+            }
+        }
         []
     }
 
-    fn read(_app: str, _session_id: str, _limit: u64) -> Vec<protocol.PeerMessage> fails { OsError } {
+    fn read(app: str, session_id: str, limit: u64) -> Vec<protocol.PeerMessage> fails { OsError } {
+        if app == "antigravity" {
+            if antigravity_brain_dir(endpoints) is .Some(dir) {
+                return antigravity_read_messages(dir, session_id, limit)
+            }
+        }
         []
     }
 

@@ -1,0 +1,108 @@
+namespace execution
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct TranscriptLine {
+    pub source: str = "",
+    @std.Json(rename: "type") pub kind: str = "",
+    pub status: str = "",
+    pub content: str = "",
+}
+
+priv fn safe_session_id(id: str) -> bool {
+    if id.is_empty() || id.contains("/") || id.contains("\\") || id.contains("..") {
+        return false
+    }
+    true
+}
+
+priv fn clean_snippet(raw: str, max_bytes: u64) -> str {
+    let text = raw.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").replace("\r", " ").replace("\n", " ").trim().clone()
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() <= max_bytes { return text }
+    let cut = max_bytes
+    while cut > 0 && (bytes[cut] & 192u8) == 128u8 {
+        cut = cut - 1
+    }
+    try { std.bytes.to_str(bytes[0..cut])? } catch { std.Malformed { .. } => text }
+}
+
+priv fn extract_messages(raw: str) -> Vec<protocol.PeerMessage> {
+    let out: Vec<protocol.PeerMessage> = []
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parsed: Option<TranscriptLine> = try { Option.Some(std.json.decode<TranscriptLine>(trimmed)?) } catch { _ => Option.None }
+        if parsed is .Some(item) {
+            if item.content.trim().is_empty() { continue }
+            if item.kind == "USER_INPUT" {
+                let text = clean_snippet(item.content, 240)
+                if !text.is_empty() {
+                    out.push(protocol.PeerMessage { role: "user", text: text, sender: .Some("owner") })
+                }
+            } else if item.kind == "PLANNER_RESPONSE" || item.source == "MODEL" {
+                let text = clean_snippet(item.content, 240)
+                if !text.is_empty() {
+                    out.push(protocol.PeerMessage { role: "agent", text: text, sender: .Some("antigravity") })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn antigravity_brain_dir(endpoints: Vec<str>) -> Option<str> {
+    let prefix = "antigravity:"
+    for ep in endpoints {
+        if ep.starts_with(prefix) && ep.len() > prefix.len() {
+            return .Some(ep[prefix.len()..ep.len()].clone())
+        }
+    }
+    .None
+}
+
+pub fn antigravity_list_sessions(brain_dir: str) -> Vec<protocol.PeerSessionSummary> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(brain_dir)? } catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<protocol.PeerSessionSummary> = []
+    for entry in entries {
+        if out.len() >= 25 { break }
+        if !safe_session_id(entry.name) { continue }
+        let log_path = "${brain_dir}/${entry.name}/.system_generated/logs/transcript.jsonl"
+        let has_log = try { std.sys.Fs.exists(log_path)? } catch { std.sys.IoError { .. } => false }
+        if !has_log { continue }
+        let text = try { std.sys.Fs.read_text(log_path)? } catch { _ => continue }
+        let msgs = extract_messages(text)
+        let title = entry.name.clone()
+        let i: u64 = msgs.len()
+        while i > 0 {
+            i = i - 1
+            if msgs[i].role == "user" && !msgs[i].text.is_empty() {
+                title = clean_snippet(msgs[i].text, 120)
+                break
+            }
+        }
+        out.push(protocol.PeerSessionSummary {
+            app: "antigravity",
+            session_id: entry.name.clone(),
+            title: title,
+            state: .Idle,
+            updated_at_ms: 0,
+        })
+    }
+    out
+}
+
+pub fn antigravity_read_messages(brain_dir: str, session_id: str, limit: u64) -> Vec<protocol.PeerMessage> needs { std.sys.Fs } {
+    if !safe_session_id(session_id) || limit == 0 { return [] }
+    let log_path = "${brain_dir}/${session_id}/.system_generated/logs/transcript.jsonl"
+    let text = try { std.sys.Fs.read_text(log_path)? } catch { _ => return [] }
+    let msgs = extract_messages(text)
+    let n = msgs.len()
+    let start = if n > limit { n - limit } else { 0 }
+    let out: Vec<protocol.PeerMessage> = []
+    let i = start
+    while i < n {
+        out.push(msgs[i].clone())
+        i = i + 1
+    }
+    out
+}

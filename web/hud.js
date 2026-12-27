@@ -168,12 +168,24 @@
     const payload = { text, computerId: targetComputer.id || "local" };
     if (attachments.length) payload.attachments = attachments;
     if (peerSessions.length) {
-      const lines = peerSessions.map((s, i) => `${i + 1}. [${s.session_id}] ${s.title || s.session_id}`).join("\n");
+      const targetName = targetComputer.name || targetComputer.id || "local";
+      const header = `Antigravity sessions (${peerSessions.length}) -> ${targetName}:`;
+      const lines = [header];
+      let used = header.length;
+      for (const [i, s] of peerSessions.entries()) {
+        const title = String(s.title || s.session_id || "").slice(0, 60);
+        const line = `${i + 1}. [${String(s.session_id || "").slice(0, 8)}] ${title}`;
+        if (used + line.length + 1 > 1600) {
+          lines.push(`... +${peerSessions.length - i} more`);
+          break;
+        }
+        lines.push(line);
+        used += line.length + 1;
+      }
       payload.starfallAnswer = JSON.stringify({
         kind: "answer",
-        answer: `Antigravity sessions (${peerSessions.length}) -> ${targetComputer.name || targetComputer.id}:\n${lines}`,
-        sessions: peerSessions,
-        target_computer: targetComputer,
+        answer: lines.join("\n"),
+        target_computer: { id: targetComputer.id || "local", name: targetName, platform: targetComputer.platform || "" },
       });
     } else if (selectedTargets.length) {
       const first = selectedTargets[0];

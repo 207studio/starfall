@@ -62,6 +62,9 @@ pub fn perform(
             execution.OsError.Unsupported { .. } => execution.OsBackend.open_url(url)?,
             e => fail e,
         },
+        .BrowserClick { selector } => execution.BrowserExecutor.execute(.ClickSelector { selector: selector.clone() })?,
+        .BrowserType { selector, text } => execution.BrowserExecutor.execute(.TypeSelector { selector: selector.clone(), text: text.clone() })?,
+        .BrowserRead { selector } => execution.BrowserExecutor.execute(.ReadText { selector: selector.clone() })?,
         .RunShell { command, cwd } => execution.ShellExecutor.run(command, cwd)?,
         .FillSecret { request } => {
             let receipt = execution.SecretFiller.fill(request)
@@ -101,6 +104,9 @@ pub fn action_name(action: protocol.ActionCommand) -> str {
         .Assert { .. } => "assert",
         .OpenApp { .. } => "open_app",
         .OpenUrl { .. } => "open_url",
+        .BrowserClick { .. } => "browser_click",
+        .BrowserType { .. } => "browser_type",
+        .BrowserRead { .. } => "browser_read",
         .Wait { .. } => "wait",
         .RunShell { .. } => "run_shell",
         .FillSecret { .. } => "fill_secret",
@@ -114,7 +120,7 @@ pub fn action_name(action: protocol.ActionCommand) -> str {
 
 pub fn is_replayable(action: protocol.ActionCommand) -> bool {
     match action {
-        .Click { .. } | .Move { .. } | .Drag { .. } | .Scroll { .. } | .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .KeyHold { .. } | .OpenApp { .. } | .OpenUrl { .. } | .Wait { .. } => true,
-        .Assert { .. } | .RunShell { .. } | .FillSecret { .. } | .AskUser { .. } | .AgentStatus { .. } | .AgentMessage { .. } | .Done { .. } | .Abort { .. } => false,
+        .Click { .. } | .Move { .. } | .Drag { .. } | .Scroll { .. } | .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .KeyHold { .. } | .OpenApp { .. } | .OpenUrl { .. } | .BrowserClick { .. } | .BrowserType { .. } | .Wait { .. } => true,
+        .Assert { .. } | .BrowserRead { .. } | .RunShell { .. } | .FillSecret { .. } | .AskUser { .. } | .AgentStatus { .. } | .AgentMessage { .. } | .Done { .. } | .Abort { .. } => false,
     }
 }

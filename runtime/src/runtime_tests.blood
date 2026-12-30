@@ -38,6 +38,13 @@ priv layer SceneClock(state: std.sync.Shared<std.sync.Mutex<execution.MockOsStat
     }
 }
 
+priv layer SceneBrowser(text: Option<str>): execution.BrowserExecutor {
+    fn execute(_action: execution.BrowserAction) -> execution.ExecOutcome fails { execution.OsError } {
+        let .Some(found) = text else { fail execution.OsError.Unsupported { detail: "browser executor not attached" } }
+        execution.ExecOutcome { ok: true, rung: .Browser, detail: found.clone() }
+    }
+}
+
 struct Trace {
     status: protocol.TaskRunStatus,
     log: Vec<str>,
@@ -50,6 +57,8 @@ struct Trace {
     pending: Option<PendingApproval>,
     prompt: Option<str>,
     suspended: Option<RunContinuation>,
+    shots: Vec<Vec<u8>>,
+    shot_dir_made: bool,
 }
 
 struct Scene {
@@ -64,6 +73,8 @@ struct Scene {
     front_on_sleep: Option<str> = Option.None,
     trip_on_sleep: bool = false,
     unmanaged: bool = false,
+    browser_text: Option<str> = Option.None,
+    blocked_dir: str = "",
 }
 
 priv fn scene() -> Scene {
@@ -102,19 +113,23 @@ priv fn run_scene(setup: Scene, req: protocol.TaskRunRequest, mut cache: SkillCa
     if setup.held_by is .Some(other) { hold_display(locks, other) }
     if setup.tripped { kill.with { ks => ks.trip() } }
     let receipts: Vec<execution.AuditReceipt> = []
+    let shots: Vec<Vec<u8>> = []
+    let shot_dir_made = false
     let status = provide {
         execution.MockOsBackend(state),
         SceneSurfaces(setup.deny_surface),
         execution.MemoryLatchStore(),
         execution.MemoryReceiptSink(),
         execution.DenyAllSecretFiller(),
-        execution.NoopBrowserExecutor(),
+        SceneBrowser(setup.browser_text.clone()),
         execution.NoopShellExecutor(),
         execution.NoopPeerAgentBus(),
         ProbePlanner(setup.steps.clone(), asks, events),
         MemoryEventSink(events),
         SceneClock(state, kill, setup.front_on_sleep.clone(), setup.trip_on_sleep),
+        std.sys.MemFs,
     } {
+        if !setup.blocked_dir.is_empty() { let _ = try std.sys.Fs.write(setup.blocked_dir, b"file") }
         for key in setup.latched { let _ = execution.LatchStore.admit(key, 0, "earlier") }
         let result = kill.with { ks =>
             if setup.resume is .Some(cont) {
@@ -130,6 +145,10 @@ priv fn run_scene(setup: Scene, req: protocol.TaskRunRequest, mut cache: SkillCa
             }
         }
         receipts = execution.ReceiptSink.recent(20)
+        for receipt in result.receipts {
+            if receipt.screenshot_path is .Some(path) { shots.push(try { std.sys.Fs.read(path)? } catch { _ => [] }) }
+        }
+        if !req.screenshot_dir.is_empty() { shot_dir_made = try { std.sys.Fs.exists(req.screenshot_dir)? } catch { _ => false } }
         result
     }
     let holder: Option<str> = .None
@@ -147,6 +166,8 @@ priv fn run_scene(setup: Scene, req: protocol.TaskRunRequest, mut cache: SkillCa
         pending: approvals.take("run-1"),
         prompt: broker.pending_prompt("run-1"),
         suspended: suspensions.take("run-1"),
+        shots: shots,
+        shot_dir_made: shot_dir_made,
     }
 }
 
@@ -893,4 +914,86 @@ test "scripts keep the safety gates and resume past their last step" {
     let trace = run_fresh(answered, req)
     assert trace.status.state == .Completed && trace.status.summary == "script completed"
     assert trace.log.is_empty() && trace.asks.is_empty()
+}
+
+test "browser reads reach the planner history without announcing a mouse takeover" {
+    let setup = scene()
+    setup.browser_text = .Some("Order 4821\nshipped")
+    setup.steps = [
+        protocol.ActionCommand.BrowserRead { selector: "main h1" },
+        protocol.ActionCommand.Done { summary: "read" },
+    ]
+    let trace = run_fresh(setup, request("report the order status", .Drive))
+    assert trace.status.state == .Completed
+    assert trace.asks.len() == 2
+    assert trace.asks[1].history.len() == 1
+    assert trace.asks[1].history[0].starts_with("#0 Finder planner browser_read [main h1]: ok; Order 4821 shipped")
+    assert drive_flags(trace.events).is_empty()
+}
+
+test "browser dom actions never count as desktop input" {
+    assert !performs_input(protocol.ActionCommand.BrowserRead { selector: "main" })
+    assert !performs_input(protocol.ActionCommand.BrowserClick { selector: "#save" })
+    assert !performs_input(protocol.ActionCommand.BrowserType { selector: "#search", text: "hello" })
+    assert performs_input(click_save())
+}
+
+priv fn failing_check(dir: str) -> protocol.TaskRunRequest {
+    let req = request("check the page", .Drive)
+    req.scripted_actions = [protocol.ActionCommand.Assert { contains_text: .Some("Missing") }]
+    req.screenshot_dir = dir.clone()
+    req
+}
+
+priv fn framed(encoded: str) -> Scene {
+    let setup = scene()
+    setup.os.frame.bytes_b64 = encoded.clone()
+    setup
+}
+
+test "a failed assertion saves the decoded screenshot and links it on the receipt" {
+    let trace = run_fresh(framed("/9j/QUJD"), failing_check("/qa/shots"))
+    assert trace.status.state == .Failed && trace.status.summary == "assertion failed"
+    assert trace.status.receipts.len() == 1
+    assert trace.status.receipts[0].screenshot_path == .Some("/qa/shots/run-1-step-0.jpg")
+    assert trace.shots == [[0xffu8, 0xd8u8, 0xffu8, 0x41u8, 0x42u8, 0x43u8]]
+    let off = run_fresh(framed("/9j/QUJD"), failing_check("  "))
+    assert off.status.receipts[0].screenshot_path.is_none()
+}
+
+test "screenshots are never saved while a secure field is visible" {
+    let masked = framed("/9j/QUJD")
+    masked.os.tree.nodes[1].secure = true
+    let trace = run_fresh(masked, failing_check("/qa/shots"))
+    assert trace.status.summary == "assertion failed"
+    assert trace.status.receipts[0].screenshot_path.is_none()
+    assert !trace.shot_dir_made
+    let appearing = framed("/9j/QUJD")
+    let later = appearing.os.tree.clone()
+    later.nodes[1].secure = true
+    appearing.os.replacement = .Some(later)
+    appearing.os.replace_at = 4
+    let raced = run_fresh(appearing, failing_check("/qa/shots"))
+    assert raced.status.receipts[0].screenshot_path.is_none()
+    assert !raced.shot_dir_made
+}
+
+test "screenshot problems never hide the step failure" {
+    for encoded in ["", "%%%"] {
+        let trace = run_fresh(framed(encoded), failing_check("/qa/shots"))
+        assert trace.status.summary == "assertion failed"
+        assert trace.status.receipts[0].screenshot_path.is_none()
+        assert !trace.shot_dir_made
+    }
+    let blocked = framed("/9j/QUJD")
+    blocked.blocked_dir = "/shots"
+    let trace = run_fresh(blocked, failing_check("/shots"))
+    assert trace.status.summary == "assertion failed"
+    assert trace.status.receipts[0].screenshot_path.is_none()
+}
+
+test "screenshot names keep only safe run id characters" {
+    assert safe_file_stem("run-1_A") == "run-1_A"
+    assert safe_file_stem("../a b/c") == "___a_b_c"
+    assert safe_file_stem("") == "run"
 }

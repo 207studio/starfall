@@ -1,0 +1,79 @@
+namespace execution
+
+priv const STT_TIMEOUT_NS: u64 = 15_000_000_000
+
+priv fn stt_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn discover_stt_bin(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let configured = std.sys.Env.var("STARFALL_STT_CMD") ?? ""
+    for candidate in [explicit.clone(), configured, "/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli", "/usr/bin/whisper-cli"] {
+        if stt_path_exists(candidate) { return candidate.clone() }
+    }
+    ""
+}
+
+priv fn bridge_audio_capabilities(bridge_bin: str) -> protocol.AudioCapabilities needs { std.sys.Process } {
+    try {
+        let reply = call_bridge(bridge_bin, "audio_caps", bridge_request("audio_caps", "{}"))?
+        let caps: protocol.AudioCapabilities = std.json.decode(reply)?
+        caps
+    } catch {
+        std.json.Bad { .. } => protocol.AudioCapabilities {},
+        OsError.PermissionDenied { .. } | OsError.Unsupported { .. } | OsError.TargetNotFound { .. } | OsError.Failed { .. } => protocol.AudioCapabilities {},
+    }
+}
+
+priv fn stt_ready_note(note: Option<str>) -> str {
+    let parts: Vec<str> = []
+    if note is .Some(text) {
+        for part in text.split("; ") {
+            if !part.is_empty() && !part.contains("speech-to-text") { parts.push(part.clone()) }
+        }
+    }
+    parts.push("local speech-to-text ready")
+    std.text.join(parts, "; ")
+}
+
+pub fn probe_audio_capabilities(bridge_bin: str, stt_bin: str) -> protocol.AudioCapabilities needs { std.sys.Fs, std.sys.Process } {
+    let caps = if stt_path_exists(bridge_bin) { bridge_audio_capabilities(bridge_bin) } else { protocol.AudioCapabilities {} }
+    if stt_path_exists(stt_bin) {
+        caps.local_stt_ready = true
+        caps.note = Option.Some(stt_ready_note(caps.note))
+    }
+    caps
+}
+
+priv fn stt_args(stt_bin: str, wav_path: str) -> Vec<str> {
+    let path = "/${stt_bin.replace("\\", "/")}"
+    if path.ends_with("/whisper-cli") || path.ends_with("/whisper-cli.exe") {
+        return ["-f", wav_path.clone(), "--no-timestamps", "-nt"]
+    }
+    [wav_path.clone()]
+}
+
+pub fn transcribe_wav(stt_bin: str, wav_path: str, source: protocol.AudioSourceKind, now_ms: i64) -> Option<protocol.AudioTranscriptSegment> needs { std.sys.Process } {
+    if stt_bin.is_empty() || wav_path.is_empty() { return Option.None }
+    let command = std.sys.Command {
+        program: stt_bin.clone(),
+        args: stt_args(stt_bin, wav_path),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: STT_TIMEOUT_NS,
+    }
+    try {
+        let output = std.sys.Process.run_status(command)?
+        let text = output.stdout.trim()
+        if !exited_cleanly(output.status) || text.is_empty() { return Option.None }
+        Option.Some(protocol.AudioTranscriptSegment { source: source, started_at_ms: now_ms, ended_at_ms: now_ms, text: text.clone() })
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}

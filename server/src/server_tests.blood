@@ -410,6 +410,9 @@ test "http refuses foreign hosts, origins and non-loopback configs without actin
         assert http.call_exchange(http.TestReq.get("/health").host("LOCALHOST:4317").header("Origin", "HTTP://localhost:4317")).status == 200
         assert http.call_exchange(http.TestReq.get("/observe")).status == 403
         assert http.call_exchange(http.TestReq.get("/v1/starfall/capture")).status == 403
+        let repro = http.call_exchange(http.TestReq.get("/v1/starfall/repro"))
+        assert repro.status == 403 && body_of(repro).contains("surface_denied")
+        assert body_of(http.call_exchange(http.TestReq.get("/v1/starfall/repro").host("evil.test"))).contains("origin_denied")
         assert clicks(state).is_empty()
     }
     let other_events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
@@ -1209,7 +1212,7 @@ test "a configured secret guards every mutating route and leaves reads open" {
             assert body_of(bare).contains("auth_required")
             assert http.call_exchange(http.TestReq.post(path).body_json("{}").header("X-Starfall-Secret", "wrong")).status == 403
         }
-        for path in ["/health", "/doctor", "/observe", "/events", "/v1/starfall/peers", "/v1/starfall/audio", "/v1/starfall/approvals", "/v1/starfall/cursor-context", "/v1/starfall/summon", "/v1/starfall/capture"] {
+        for path in ["/health", "/doctor", "/observe", "/events", "/v1/starfall/peers", "/v1/starfall/audio", "/v1/starfall/approvals", "/v1/starfall/cursor-context", "/v1/starfall/summon", "/v1/starfall/capture", "/v1/starfall/repro"] {
             assert http.call_exchange(http.TestReq.get(path)).status == 200
         }
         assert clicks(state).is_empty()
@@ -1495,4 +1498,167 @@ test "mcp approve requires control_secret when configured while reject stays ope
         let rejected = handle_mcp_line(call(6, "{\"action\":\"approve\",\"run_id\":\"${second}\",\"approve\":false}"), session, cfg, locks, kill) ?? ""
         assert rejected.contains("cancelled") && clicks(state) == ["shell:one"]
     }
+}
+
+priv layer WallClock(wall_ms: std.sync.Shared<std.sync.Mutex<i64>>): std.sys.Clock {
+    fn now() -> u64 { 0 }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: wall_ms.with_mutex { mut g => g } * 1_000_000 }
+    }
+
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn repro_packet() -> protocol.ReproPacket needs { http.Exchange } {
+    let response = http.call_exchange(http.TestReq.get("/v1/starfall/repro"))
+    if response.status != 200 { return protocol.ReproPacket { captured_at_ms: 0, secure: true } }
+    try {
+        std.json.decode<protocol.ReproPacket>(body_of(response))?
+    } catch {
+        std.json.Bad { .. } => protocol.ReproPacket { captured_at_ms: 0, secure: true },
+    }
+}
+
+priv fn acceptable(packet: protocol.ReproPacket) -> bool {
+    if packet.captured_at_ms <= 0 || packet.secure || packet.events.is_empty() || packet.events.len() > 512 { return false }
+    let last: i64 = 1
+    for event in packet.events {
+        if event.secure || event.at_ms < last || event.at_ms < packet.captured_at_ms - 30_000 || event.at_ms > packet.captured_at_ms { return false }
+        last = event.at_ms
+    }
+    true
+}
+
+test "repro reports a redacted observation, then the actions of a run" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        EchoPeerBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        let idle = repro_packet()
+        assert acceptable(idle) && idle.events.len() == 1
+        assert idle.events[0].action == "observe" && idle.events[0].observable == "observed 2 nodes"
+        assert idle.events[0].app_name == "Finder" && idle.events[0].target == "Desktop"
+
+        state.with_mutex { mut g =>
+            g.tree.nodes[1].secure = true
+            g.tree.nodes[1].title = "Vault entry"
+            g.tree.nodes[1].value = .Some("hunter2")
+        }
+        for title in ["Vault entry", "note hunter2", "key sk-abc123", "ghp_abc123", "Authorization: Bearer abc", "password=abc"] {
+            state.with_mutex { mut g => g.tree.window_title = title.clone() }
+            let hidden = repro_packet()
+            assert acceptable(hidden) && hidden.events[0].target == "[redacted]"
+        }
+        state.with_mutex { mut g =>
+            g.tree.window_title = "Desktop"
+            g.tree.nodes[1].secure = false
+        }
+
+        assert status_of(posted("/v1/starfall/run", r#"{"goal":"click Save"}"#)).state == protocol.RunState.Completed
+        let acted = repro_packet()
+        assert acceptable(acted) && acted.events.len() == 1
+        assert acted.events[0].action == "click" && acted.events[0].app_name == "Finder"
+        assert acted.events[0].observable == "verified"
+        state.with_mutex { mut g => g.permissions.accessibility = false }
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/repro")).status == 403
+    }
+}
+
+test "repro stamps each step once across resumes and forgets it after thirty seconds" {
+    let wall: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new(std.sync.Mutex.new(1_000_000))
+    defer { std.sync.Shared.release_mutex(move wall) }
+    let asks: std.sync.Shared<std.sync.Mutex<Vec<Vec<str>>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move asks) }
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        EchoPeerBus(),
+        HistoryPlanner([
+            protocol.ActionCommand.Click { target_ref: .Some("n1") },
+            protocol.ActionCommand.AskUser { prompt: "which file?" },
+            protocol.ActionCommand.RunShell { command: "echo sk-private" },
+        ], asks),
+        runtime.MemoryEventSink(events),
+        WallClock(wall),
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        let asked = run_goal("drive")
+        assert asked.state == protocol.RunState.WaitingHumanInput
+        wall.with_mutex { mut g => g = 1_010_000 }
+        assert posted("/v1/starfall/respond", "{\"run_id\":\"${asked.run_id}\",\"answer\":\"notes\"}").status == 200
+        assert repro_packet().events.len() == 1
+        assert status_of(decide(asked.run_id, true)).state == protocol.RunState.Completed
+        let packet = repro_packet()
+        assert acceptable(packet) && packet.events.len() == 3
+        assert packet.events[0].action == "click" && packet.events[0].at_ms == 1_000_000
+        assert packet.events[1].action == "run_shell" && packet.events[1].at_ms == 1_010_000
+        assert packet.events[2].action == "done" && packet.events[2].at_ms == 1_010_000
+        assert !std.json.encode(packet).contains("sk-private")
+
+        wall.with_mutex { mut g => g = 1_030_000 }
+        assert repro_packet().events.len() == 3
+        wall.with_mutex { mut g => g = 1_030_001 }
+        assert repro_packet().events.len() == 2
+        wall.with_mutex { mut g => g = 1_040_001 }
+        let expired = repro_packet()
+        assert acceptable(expired) && expired.events.len() == 1 && expired.events[0].action == "observe"
+    }
+}
+
+test "repro keeps the newest entries and never records secret fills" {
+    let session = Session.new()
+    defer { Session.close(move session) }
+    let receipts: Vec<protocol.StepReceipt> = []
+    for i in 0..600u32 {
+        receipts.push(protocol.StepReceipt {
+            step_index: i, action: if i == 599 { "fill_secret" } else { "click" }, target_app: "Finder", target_window_id: i.to_u64() + 1,
+            pre_hash: "", post_hash: "", outcome: .Verified, reason: "Bearer abc",
+        })
+    }
+    provide { std.sys.Clock.Fixed } {
+        record_repro_status(session, protocol.TaskRunStatus { run_id: "r", state: .Completed, mode: .Drive, receipts: receipts })
+    }
+    let kept = session.repro.with { mut g => g.clone() }
+    assert kept.len() == 512
+    assert kept[511].target == "window 599" && kept[511].at_ms == 1
+    let wire = std.json.encode(kept)
+    assert !wire.contains("fill_secret") && !wire.contains("Bearer")
 }

@@ -116,6 +116,87 @@ pub fn planner_api_key(stack: StackOptions) -> str needs { std.sys.Env } {
     if key.is_empty() { env_text("OPENAI_API_KEY") } else { key }
 }
 
+pub fn constellation_url(stack: StackOptions) -> str needs { std.sys.Env } {
+    if !stack.constellation_url.is_empty() { return stack.constellation_url.clone() }
+    if env_text("STARFALL_NO_CONSTELLATION") == "1" { return "" }
+    let configured = env_text("STARFALL_CONSTELLATION_URL")
+    if !configured.is_empty() { return configured }
+    let port = parse_u16(env_text("CONSTELLATION_PORT")) ?? 0
+    if port == 0 { port = 4207 }
+    "http://127.0.0.1:${port}"
+}
+
+priv fn xml_escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 38u32 {
+            out.push("&amp;")
+        } else if c == 60u32 {
+            out.push("&lt;")
+        } else if c == 62u32 {
+            out.push("&gt;")
+        } else if c == 34u32 {
+            out.push("&quot;")
+        } else if c == 39u32 {
+            out.push("&apos;")
+        } else if (c < 32u32 && c != 9u32 && c != 10u32 && c != 13u32) || c == 0xFFFEu32 || c == 0xFFFFu32 {
+            out.push(" ")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn junit_seconds(elapsed_ms: u64) -> str {
+    let millis = elapsed_ms % 1000
+    let pad = if millis < 10 { "00" } else if millis < 100 { "0" } else { "" }
+    "${elapsed_ms / 1000}.${pad}${millis}"
+}
+
+priv fn junit_case(name: str, failure: Option<str>) -> str {
+    let head = "  <testcase classname=\"starfall\" name=\"${xml_escape(name)}\""
+    match failure {
+        .Some(reason) => {
+            let text = xml_escape(reason)
+            "${head}>\n    <failure message=\"${text}\">${text}</failure>\n  </testcase>\n"
+        }
+        .None => "${head}/>\n",
+    }
+}
+
+pub fn format_junit_xml(name: str, status: protocol.TaskRunStatus) -> str {
+    let cases = ""
+    let total: u64 = 0
+    let failures: u64 = 0
+    for receipt in status.receipts {
+        let failure: Option<str> = .None
+        if receipt.outcome != .Verified {
+            failures = failures + 1
+            failure = .Some(if receipt.reason.is_empty() { "step not verified" } else { receipt.reason.clone() })
+        }
+        total = total + 1
+        cases.push(junit_case("step-${receipt.step_index}-${receipt.action}", failure))
+    }
+    if failures == 0 && status.state != .Completed {
+        total = total + 1
+        failures = 1
+        cases.push(junit_case("run", .Some(if status.summary.is_empty() { "run did not complete" } else { status.summary.clone() })))
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"${xml_escape(name)}\" tests=\"${total}\" failures=\"${failures}\" time=\"${junit_seconds(status.elapsed_ms)}\">\n${cases}</testsuite>\n"
+}
+
+priv fn write_report(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let dir = parent_dir(path)
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 pub fn run_exit_code(state: protocol.RunState) -> u8 {
     if state == .Completed { 0u8 } else { 1u8 }
 }
@@ -313,12 +394,31 @@ priv fn load_spec(path: str) -> Result<protocol.TaskRunRequest, str> needs { std
     }
 }
 
-priv fn run_request(req: protocol.TaskRunRequest, run_id: str, mut cache: runtime.SkillCache) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Stdio } {
+priv fn run_request(req: protocol.TaskRunRequest, run_id: str, mut cache: runtime.SkillCache) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let locks = execution.DisplayLockTable.new()
     defer { execution.DisplayLockTable.close(move locks) }
     let status = runtime.run_task(req, run_id, locks, safety.KillSwitch.new(), runtime.DispatchShield.new(), mut cache)
     write_stdout("${std.json.encode(status)}\n")
     status
+}
+
+priv fn run_test_job(spec_path: str, junit_path: str, screenshot_dir: str) -> u8 needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match load_spec(spec_path) {
+        .Ok(spec) => {
+            let req = spec.clone()
+            if !screenshot_dir.is_empty() { req.screenshot_dir = screenshot_dir.clone() }
+            let status = run_request(req, "cli-test-1", mut runtime.SkillCache.new(server.SKILL_CACHE_ENTRIES))
+            if !junit_path.is_empty() && !write_report(junit_path, format_junit_xml(spec_path, status)) {
+                write_stderr("error: cannot write junit report ${junit_path}\n")
+                return 2u8
+            }
+            run_exit_code(status.state)
+        }
+        .Err(message) => {
+            write_stderr("error: ${message}\n")
+            2u8
+        }
+    }
 }
 
 priv fn save_skills(cache: runtime.SkillCache, path: str) needs { std.sys.Fs } {
@@ -428,13 +528,7 @@ priv fn run_job(
             run_exit_code(status.state)
         }
         .Capture { json, out_path, .. } => run_capture_job(json, out_path),
-        .Test { spec_path, .. } => match load_spec(spec_path) {
-            .Ok(req) => run_exit_code(run_request(req, "cli-test-1", mut runtime.SkillCache.new(server.SKILL_CACHE_ENTRIES)).state),
-            .Err(message) => {
-                write_stderr("error: ${message}\n")
-                2u8
-            }
-        },
+        .Test { spec_path, junit_path, screenshot_dir, .. } => run_test_job(spec_path, junit_path, screenshot_dir),
         .Serve { host, port, web_dir, stack, .. } => serve_job(server_config(host, port, web_dir, bins, stack), "", events),
         .Up { host, port, web_dir, stack, .. } => serve_job(server_config(host, port, web_dir, bins, stack), bins.hud, events),
         .Mcp { stack, .. } => {
@@ -483,18 +577,37 @@ priv fn run_mock(cmd: CliCommand, bins: Binaries) -> u8 needs { std.sys.Clock, s
     }
 }
 
+priv fn run_browser_job(
+    cmd: CliCommand,
+    bins: Binaries,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+    cdp: str,
+) -> u8 needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if cdp.is_empty() {
+        provide { execution.NoopBrowserExecutor() } { run_job(cmd, bins, events) }
+    } else {
+        provide { execution.LocalCdpBrowserExecutor("node", cdp) } { run_job(cmd, bins, events) }
+    }
+}
+
 priv fn run_live(cmd: CliCommand, bins: Binaries, stack: StackOptions) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     let cdp = if stack.cdp_endpoint.is_empty() { env_text("STARFALL_CDP_URL") } else { stack.cdp_endpoint.clone() }
     if !cdp.is_empty() && !execution.is_local_cdp_endpoint(cdp) {
         write_stderr("error: invalid CDP endpoint ${cdp}; expected http://127.0.0.1:<port>\n")
         return 2u8
     }
+    if !stack.constellation_url.is_empty() && !engine.is_loopback_endpoint(stack.constellation_url) {
+        write_stderr("error: invalid Constellation URL ${stack.constellation_url}; expected a loopback URL such as http://127.0.0.1:4207\n")
+        return 2u8
+    }
     let audio = std.sync.Shared.new(std.sync.Mutex.new(execution.AudioRingState { mic_enabled: false, loopback_enabled: false, segments: [] }))
     defer { std.sync.Shared.release_mutex(move audio) }
     let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
     defer { std.sync.Shared.release_mutex(move events) }
-    let capabilities = protocol.AudioCapabilities { note: .Some("no audio capture source connected") }
-    let planner = engine.LivePlannerConfig { endpoint: stack.endpoint.clone(), model: stack.model.clone(), api_key: planner_api_key(stack), cli_bin: stack.cli_bin.clone() }
+    let stt = execution.discover_stt_bin("")
+    let capabilities = execution.probe_audio_capabilities(bins.bridge, stt)
+    let vault = stack.vault || env_text("STARFALL_ENABLE_VAULT") == "1"
+    let planner = engine.LivePlannerConfig { endpoint: stack.endpoint.clone(), model: stack.model.clone(), api_key: planner_api_key(stack), cli_bin: stack.cli_bin.clone(), constellation_url: constellation_url(stack), preferred_engine: stack.engine.clone() }
     let peer_endpoints = execution.default_antigravity_endpoints(std.sys.Env.var("HOME"), std.sys.Env.var("USERPROFILE"))
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         provide {
@@ -502,17 +615,16 @@ priv fn run_live(cmd: CliCommand, bins: Binaries, stack: StackOptions) -> u8 nee
             execution.AllowAllSurfacePolicy(),
             execution.MemoryLatchStore(),
             execution.MemoryReceiptSink(),
-            execution.DenyAllSecretFiller(),
             execution.LocalShellExecutor(),
             execution.LocalAudioBridge(audio, capabilities),
             execution.LocalPeerAgentBus(peer_endpoints),
             engine.LivePlanner(planner),
             runtime.MemoryEventSink(events),
         } {
-            if cdp.is_empty() {
-                provide { execution.NoopBrowserExecutor() } { run_job(cmd, bins, events) }
+            if vault {
+                provide { execution.KeychainSecretFiller(bins.plat, env_text("STARFALL_VAULT_BIN")) } { run_browser_job(cmd, bins, events, cdp) }
             } else {
-                provide { execution.LocalCdpBrowserExecutor("node", cdp) } { run_job(cmd, bins, events) }
+                provide { execution.DenyAllSecretFiller() } { run_browser_job(cmd, bins, events, cdp) }
             }
         }
     }

@@ -567,3 +567,218 @@ test "cdp browser executor maps driver replies and stays on loopback" {
         remove_script(bin)?
     }
 }
+
+priv const VAULT_STUB: str = r#"#!/bin/sh
+printf '%s %s\n' "$1" "$2" >> "$0.log"
+case "$1" in
+  example.com:8443) printf ' S3cr3t-pa55 \r\n' ;;
+  empty.test) printf '\r\n' ;;
+  *) echo stray-output; exit 44 ;;
+esac
+"#
+
+priv const LEAKY_BRIDGE: str = r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+  *'"op":"observe"'*) echo '{"seq":1,"nodes":[{"id":"n1","role":"text_field","bounds":{"x":0,"y":0,"w":10,"h":10},"focused":true}]}' ;;
+  *'"op":"type_text"'*) echo typed >> "$0.log"; echo '{"ok":false,"error":"failed","detail":"could not type  S3cr3t-pa55 "}'; exit 1 ;;
+  *) echo '{"ok":false,"error":"invalid_request"}'; exit 1 ;;
+esac
+"#
+
+priv fn vault_request(domain: str, target_ref: str) -> protocol.FillRequest {
+    protocol.FillRequest { slot: .Password, domain: domain.clone(), target_ref: target_ref.clone() }
+}
+
+test "secret domains and slots are constrained" {
+    for good in ["example.com", "localhost:3000", "my_app-1", "A.b"] {
+        assert is_valid_secret_domain(good)
+    }
+    for bad in ["", "../etc", "a..b", "a b", "-x", "a/b", "a\\b", "a'b", "a\nb", "\u{AC00}.com"] {
+        assert !is_valid_secret_domain(bad)
+    }
+    let long = "a"
+    while long.len() < 253 { long.push("a") }
+    assert is_valid_secret_domain(long)
+    long.push("a")
+    assert !is_valid_secret_domain(long)
+    let names: Vec<str> = []
+    for slot in [protocol.SecretSlot.Password, protocol.SecretSlot.Otp, protocol.SecretSlot.ApiKey, protocol.SecretSlot.Token, protocol.SecretSlot.Custom] {
+        names.push(secret_slot_name(slot))
+    }
+    assert std.text.join(names, ",") == "password,otp,api_key,token,custom"
+}
+
+test "vault lookup commands match each platform" {
+    let mac = vault_lookup_command(.Macos, "", "example.com", "otp")
+    assert mac.program == "/usr/bin/security"
+    assert std.text.join(mac.args, " ") == "find-generic-password -s starfall.example.com -a otp -w"
+    let linux = vault_lookup_command(.Linux, "", "example.com", "otp")
+    assert linux.program == "secret-tool"
+    assert std.text.join(linux.args, " ") == "lookup service starfall.example.com slot otp"
+    let windows = vault_lookup_command(.Windows, "", "example.com", "otp")
+    assert windows.program == "powershell"
+    let script = windows.args[windows.args.len() - 1].clone()
+    assert script.contains(r#"Join-Path $env:LOCALAPPDATA 'Starfall\vault\example.com_otp.dpapi';"#)
+    assert script.contains("[System.Security.Cryptography.ProtectedData]::Unprotect(")
+    assert vault_lookup_command(.Windows, "", "a'b", "otp").args[3].contains("a''b_otp")
+    for platform in [protocol.Platform.Macos, protocol.Platform.Linux, protocol.Platform.Windows] {
+        let custom = vault_lookup_command(platform, "/opt/vault", "example.com", "otp")
+        assert custom.program == "/opt/vault"
+        assert std.text.join(custom.args, " ") == "example.com otp"
+        assert custom.timeout_ns == 5_000_000_000
+        assert custom.stdout == std.sys.Stream.Capture
+        assert custom.stderr == std.sys.Stream.Null
+    }
+}
+
+test "keychain secret filler types vault secrets without exposing them" {
+    let secret = " S3cr3t-pa55 "
+    let state = std.sync.Shared.new(std.sync.Mutex.new(MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    state.with_mutex { mut g =>
+        for node in mut g.tree.nodes {
+            if node.id == "n2" { node.som_mark = Option.Some("7") }
+        }
+    }
+    provide { std.sys.SystemFs(), std.sys.SystemProcess(), MockOsBackend(state) } {
+        let bin = install_script("vault", VAULT_STUB)?
+        provide { KeychainSecretFiller(.Macos, bin) } {
+            for domain in ["../etc", "a b", "-x"] {
+                let denied = SecretFiller.fill(vault_request(domain, "n2"))
+                assert !denied.filled
+                assert denied.refusal == .Some(.DeniedByPolicy)
+            }
+            assert SecretFiller.fill(vault_request("example.com:8443", "  ")).refusal == .Some(.DeniedByPolicy)
+            assert state.with_mutex { mut g => g.observations } == 0
+
+            let missing = SecretFiller.fill(vault_request("example.com:8443", "n404"))
+            assert !missing.filled
+            assert missing.refusal == .Some(.InsecureSurface)
+            assert !std.sys.Fs.exists("${bin}.log")?
+
+            for domain in ["unknown.test", "empty.test"] {
+                let absent = SecretFiller.fill(vault_request(domain, "n2"))
+                assert !absent.filled
+                assert absent.refusal == .Some(.NotFound)
+                assert absent.note == "secret not found in OS vault"
+            }
+            assert state.with_mutex { mut g => g.log.len() } == 0
+
+            let receipt = SecretFiller.fill(vault_request("example.com:8443", "n2"))
+            assert receipt.filled
+            assert receipt.refusal.is_none()
+            assert !receipt.note.contains(secret)
+            assert !std.json.encode(receipt).contains(secret.trim())
+            assert state.with_mutex { mut g => std.text.join(g.log, "|") } == "click:300,116:1|type:${secret}"
+
+            assert SecretFiller.fill(vault_request("example.com:8443", "7")).filled
+            assert state.with_mutex { mut g => std.text.join(g.log, "|") } == "click:300,116:1|type:${secret}|type:${secret}"
+        }
+        assert std.sys.Fs.read_text("${bin}.log")? == "unknown.test password\nempty.test password\nexample.com:8443 password\nexample.com:8443 password\n"
+        remove_script(bin)?
+    }
+}
+
+test "keychain secret filler hides bridge errors that echo the secret" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let vault = install_script("vault-leak", VAULT_STUB)?
+        let bridge = install_script("bridge-leak", LEAKY_BRIDGE)?
+        provide { NativeOsBackend(bridge, .Linux) } {
+            provide { KeychainSecretFiller(.Linux, vault) } {
+                let receipt = SecretFiller.fill(vault_request("example.com:8443", "n1"))
+                assert receipt == protocol.FillReceipt { filled: false, slot: .Password, refusal: .Some(.Unsupported), note: "failed to enter secret" }
+            }
+        }
+        assert std.sys.Fs.read_text("${bridge}.log")? == "typed\n"
+        remove_script(bridge)?
+        remove_script(vault)?
+    }
+}
+
+priv const AUDIO_BRIDGE: str = r#"#!/bin/sh
+[ "$1" = "--rpc" ] || exit 64
+[ "$(cat)" = '{"op":"audio_caps","args":{}}' ] || exit 1
+echo '{"mic_available":true,"loopback_available":false,"local_stt_ready":false,"note":"loopback needs permission; local speech-to-text not configured"}'
+"#
+
+priv const STT_STUB: str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.log"
+case "$*" in
+  *silent.wav*) echo '   ' ;;
+  *broken.wav*) echo partial; exit 1 ;;
+  *) printf '\n  hello from starfall \n' ;;
+esac
+"#
+
+priv fn stt_env(value: str) -> std.sys.EnvMap {
+    try {
+        std.sys.EnvMap.from([("STARFALL_STT_CMD", value.clone())])?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty(),
+    }
+}
+
+test "stt discovery prefers explicit then environment then known paths" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(stt_env("/env/stt")) } {
+        assert discover_stt_bin("/my/stt") == ""
+        for path in ["/usr/bin/whisper-cli", "/usr/local/bin/whisper-cli", "/opt/homebrew/bin/whisper-cli", "/env/stt", "/my/stt"] {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.Fs.write(path, std.bytes.of_str("x"))?
+            assert discover_stt_bin("/my/stt") == path
+        }
+        assert discover_stt_bin("") == "/env/stt"
+    }
+}
+
+test "audio capabilities combine the bridge probe with local stt" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bridge = install_script("audio-bridge", AUDIO_BRIDGE)?
+        let broken = install_script("audio-broken", "#!/bin/sh\necho nope\n")?
+        let stt = install_script("audio-stt", STT_STUB)?
+        assert probe_audio_capabilities("", "") == protocol.AudioCapabilities {}
+        assert probe_audio_capabilities("/nonexistent/bridge", "/nonexistent/stt") == protocol.AudioCapabilities {}
+        assert probe_audio_capabilities(broken, "") == protocol.AudioCapabilities {}
+        let plain = probe_audio_capabilities(bridge, "")
+        assert plain.mic_available
+        assert !plain.local_stt_ready
+        assert plain.note == .Some("loopback needs permission; local speech-to-text not configured")
+        let ready = probe_audio_capabilities(bridge, stt)
+        assert ready.mic_available
+        assert !ready.loopback_available
+        assert ready.local_stt_ready
+        assert ready.note == .Some("loopback needs permission; local speech-to-text ready")
+        assert probe_audio_capabilities("", stt).note == .Some("local speech-to-text ready")
+        for bin in [bridge, broken, stt] { remove_script(bin)? }
+    }
+}
+
+test "transcribed wav segments reach the local audio bridge" {
+    let state = empty_ring()
+    defer { std.sync.Shared.release_mutex(move state) }
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("stt", STT_STUB)?
+        assert transcribe_wav("", "a.wav", .Mic, 5_000).is_none()
+        assert transcribe_wav(bin, "", .Mic, 5_000).is_none()
+        assert transcribe_wav(bin, "silent.wav", .Mic, 5_000).is_none()
+        assert transcribe_wav(bin, "broken.wav", .Mic, 5_000).is_none()
+        assert transcribe_wav("/nonexistent/stt", "a.wav", .Mic, 5_000).is_none()
+        let heard = transcribe_wav(bin, "a b.wav", .Mic, 5_000) ?? segment(.Mic, 0, "missing")
+        assert heard == protocol.AudioTranscriptSegment { source: .Mic, started_at_ms: 5_000, ended_at_ms: 5_000, text: "hello from starfall" }
+        assert std.sys.Fs.read_text("${bin}.log")? == "silent.wav\nbroken.wav\na b.wav\n"
+
+        let whisper = std.path.join(std.path.parent(bin)?, "whisper-cli")
+        std.sys.write_text(whisper, STT_STUB)?
+        let chmod = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", whisper.clone()]))?
+        assert chmod.status == std.sys.Exit.Code { code: 0 }
+        assert transcribe_wav(whisper, "a.wav", .SystemLoopback, 6_000).is_some()
+        assert std.sys.Fs.read_text("${whisper}.log")? == "-f a.wav --no-timestamps -nt\n"
+
+        provide { LocalAudioBridge(state, protocol.AudioCapabilities { mic_available: true, local_stt_ready: true }), std.sys.Clock.Fixed } {
+            AudioBridge.set_enabled(.Mic, true)?
+            push_audio_segment(state, heard, 8)
+            assert texts(AudioBridge.recent_transcript(.Some(.Mic), 60)) == "hello from starfall"
+        }
+        remove_script(bin)?
+    }
+}

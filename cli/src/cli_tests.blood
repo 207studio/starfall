@@ -120,7 +120,7 @@ test "parse_args handles qa commands and flags" {
     assert parse_args(["capture"]) == .Capture { json: false, out_path: "", stack: StackOptions {} }
     assert parse_args(["capture", "--out", "f.png", "--json", "--mock"]) == .Capture { json: true, out_path: "f.png", stack: StackOptions { mock: true } }
     assert parse_args(["test", "spec.json", "--mock"]) == .Test { spec_path: "spec.json", stack: StackOptions { mock: true } }
-    for flag in ["capture", "test <spec.json>", "--vision", "--non-interactive", "--api-key", "--cdp"] {
+    for flag in ["capture", "test <spec.json>", "--vision", "--non-interactive", "--api-key", "--cdp", "--junit PATH", "--screenshot-dir DIR", "--engine", "--constellation-url URL", "--vault"] {
         assert usage_text().contains(flag)
     }
 }
@@ -274,5 +274,123 @@ test "write_image decodes the frame bytes" {
         assert write_image("QUJD", "/f.png") == ""
         assert std.sys.Fs.read_text("/f.png")? == "ABC"
         assert write_image("*", "/g.png") == "captured frame is not valid base64"
+    }
+}
+
+test "parse_args handles vault, constellation and report flags" {
+    let stack = StackOptions { vault: true, engine: "codex", constellation_url: "http://127.0.0.1:4300" }
+    assert parse_args(["doctor", "--vault", "--engine", "codex", "--constellation-url", "http://127.0.0.1:4300"]) == .Doctor { json: false, stack: stack }
+    assert !StackOptions {}.vault
+    assert parse_args(["test", "--junit", "out/r.xml", "spec.json", "--screenshot-dir", "shots", "--vault"]) == .Test {
+        spec_path: "spec.json",
+        junit_path: "out/r.xml",
+        screenshot_dir: "shots",
+        stack: StackOptions { vault: true },
+    }
+    for flag in ["--engine", "--constellation-url", "--junit", "--screenshot-dir"] {
+        assert parse_args(["test", "spec.json", flag.clone()]) == .Invalid { message: "missing value for ${flag}" }
+    }
+    assert parse_args(["run", "hello", "--engine"]) == .Invalid { message: "missing value for --engine" }
+    assert parse_args(["run", "hello", "--junit", "r.xml"]) == .Invalid { message: "unknown option: --junit" }
+}
+
+priv fn constellation_of(pairs: [(str, str)], flag: str) -> str {
+    provide { std.sys.Env.Fixed(env_of(pairs)) } { constellation_url(StackOptions { constellation_url: flag.clone() }) }
+}
+
+test "constellation_url resolves flag, opt-out, url and port in order" {
+    assert constellation_of([], "") == "http://127.0.0.1:4207"
+    assert constellation_of([("CONSTELLATION_PORT", "5100")], "") == "http://127.0.0.1:5100"
+    assert constellation_of([("CONSTELLATION_PORT", "65535")], "") == "http://127.0.0.1:65535"
+    for port in ["0", "65536", "abc", "-1", "80/x", ""] {
+        assert constellation_of([("CONSTELLATION_PORT", port.clone())], "") == "http://127.0.0.1:4207"
+    }
+    assert constellation_of([("STARFALL_CONSTELLATION_URL", "http://localhost:9"), ("CONSTELLATION_PORT", "5100")], "") == "http://localhost:9"
+    assert constellation_of([("STARFALL_NO_CONSTELLATION", "1"), ("STARFALL_CONSTELLATION_URL", "http://localhost:9")], "") == ""
+    assert constellation_of([("STARFALL_NO_CONSTELLATION", "0")], "") == "http://127.0.0.1:4207"
+    assert constellation_of([("STARFALL_NO_CONSTELLATION", "1")], "http://[::1]:8") == "http://[::1]:8"
+}
+
+priv fn receipt_of(step: u32, action: str, outcome: protocol.StepOutcome, reason: str) -> protocol.StepReceipt {
+    protocol.StepReceipt {
+        step_index: step,
+        action: action.clone(),
+        target_app: "App",
+        target_window_id: 1,
+        pre_hash: "a",
+        post_hash: "b",
+        outcome: outcome.clone(),
+        reason: reason.clone(),
+    }
+}
+
+test "format_junit_xml reports passing runs" {
+    let status = protocol.TaskRunStatus {
+        run_id: "r",
+        state: .Completed,
+        mode: .Drive,
+        receipts: [receipt_of(0, "click", .Verified, ""), receipt_of(1, "assert", .Verified, "")],
+        elapsed_ms: 1050,
+    }
+    assert format_junit_xml("qa.json", status) == "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"qa.json\" tests=\"2\" failures=\"0\" time=\"1.050\">\n  <testcase classname=\"starfall\" name=\"step-0-click\"/>\n  <testcase classname=\"starfall\" name=\"step-1-assert\"/>\n</testsuite>\n"
+}
+
+test "format_junit_xml escapes and reports failing runs" {
+    let status = protocol.TaskRunStatus {
+        run_id: "r",
+        state: .Failed,
+        mode: .Drive,
+        receipts: [receipt_of(0, "click", .Verified, ""), receipt_of(1, "assert", .Failed, "<a> & \"b\" 'c'\u{1}"), receipt_of(2, "wait", .Uncertain, "")],
+        summary: "stopped",
+        elapsed_ms: 7,
+    }
+    let xml = format_junit_xml("<q>&\"'", status)
+    let reason = "&lt;a&gt; &amp; &quot;b&quot; &apos;c&apos; "
+    assert xml.contains("<testsuite name=\"&lt;q&gt;&amp;&quot;&apos;\" tests=\"3\" failures=\"2\" time=\"0.007\">")
+    assert xml.contains("name=\"step-1-assert\">\n    <failure message=\"${reason}\">${reason}</failure>\n  </testcase>")
+    assert xml.contains("<failure message=\"step not verified\">")
+    assert !xml.contains("name=\"run\"")
+    status.receipts = []
+    let empty = format_junit_xml("q", status)
+    assert empty.contains("tests=\"1\" failures=\"1\"")
+    assert empty.contains("<failure message=\"stopped\">stopped</failure>")
+    status.receipts = [receipt_of(0, "click", .Verified, "")]
+    assert format_junit_xml("q", status).contains("tests=\"2\" failures=\"1\"")
+    status.receipts = []
+    status.state = .Completed
+    assert format_junit_xml("q", status).contains("tests=\"0\" failures=\"0\"")
+}
+
+test "dispatch_command writes the junit report" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let output: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new(std.sync.Mutex.new(""))
+        defer { std.sync.Shared.release_mutex(move output) }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(env_of([])), CaptureStdio(output) } {
+            put("/qa/pass.json", r#"{"scripted_actions":[{"action":"assert","contains_text":"Save"}]}"#)?
+            put("/qa/fail.json", r#"{"scripted_actions":[{"action":"assert","contains_text":"Missing"}]}"#)?
+            assert dispatch_command(parse_args(["test", "/qa/pass.json", "--mock", "--junit", "/out/deep/pass.xml"])) == 0
+            let passing = std.sys.Fs.read_text("/out/deep/pass.xml")?
+            assert passing.contains("<testsuite name=\"/qa/pass.json\" tests=\"1\" failures=\"0\"")
+            assert passing.contains("name=\"step-0-assert\"/>")
+            assert dispatch_command(parse_args(["test", "/qa/fail.json", "--mock", "--junit", "/out/fail.xml", "--screenshot-dir", "/shots"])) == 1
+            let failing = std.sys.Fs.read_text("/out/fail.xml")?
+            assert failing.contains("tests=\"1\" failures=\"1\"")
+            assert failing.contains("<failure message=")
+            put("/file", "x")?
+            assert dispatch_command(parse_args(["test", "/qa/pass.json", "--mock", "--junit", "/file/r.xml"])) == 2
+            assert output.with_mutex { mut g => g.contains("cannot write junit report /file/r.xml") }
+        }
+    }
+}
+
+test "live commands refuse a remote constellation url" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let output: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new(std.sync.Mutex.new(""))
+        defer { std.sync.Shared.release_mutex(move output) }
+        provide { std.sys.MemFs, std.sys.Env.Fixed(env_of([])), CaptureStdio(output) } {
+            put("/bin/bridge", "x")?
+            assert dispatch_command(parse_args(["observe", "--bridge-bin", "/bin/bridge", "--constellation-url", "http://example.com:4207"])) == 2
+            assert output.with_mutex { mut g => g.contains("invalid Constellation URL http://example.com:4207") }
+        }
     }
 }

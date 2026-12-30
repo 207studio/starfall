@@ -15,6 +15,7 @@ priv const SUMMON_ROUTE: u32 = 22
 priv const SHIELD_ROUTE: u32 = 23
 priv const CAPTURE_ROUTE: u32 = 24
 priv const TEST_ROUTE: u32 = 25
+priv const REPRO_ROUTE: u32 = 26
 
 priv const VERSIONED: u32 = 100
 
@@ -208,7 +209,7 @@ priv fn dispatch(
     if mutates(route) && !control_authorized(req, config) {
         return http.Outcome.Reply(reply_json(refusal_coded(403, "auth_required", "제어 권한이 없는 요청이에요.")))
     }
-    if route == OBSERVE_ROUTE || route == CURSOR_ROUTE {
+    if route == OBSERVE_ROUTE || route == CURSOR_ROUTE || route == REPRO_ROUTE {
         if permission_refusal(false, false) is .Some(denied) {
             return http.Outcome.Reply(reply_json(denied))
         }
@@ -260,6 +261,12 @@ priv fn dispatch(
             }
         },
         CAPTURE_ROUTE => reply_json(capture_answer()),
+        REPRO_ROUTE => {
+            match repro_snapshot(session) {
+                .Ok(packet) => reply_json(answer(std.json.encode(packet))),
+                .Err(refused) => reply_json(refused),
+            }
+        },
         SHIELD_ROUTE => {
             if shield_body(req) is .Some(body) {
                 reply_json(shield_answer(session, body))
@@ -390,6 +397,7 @@ priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/v1/starfall/ask", ASK_ROUTE)?
     b.add(.Post, "/v1/starfall/shield", SHIELD_ROUTE)?
     b.add(.Get, "/v1/starfall/capture", CAPTURE_ROUTE)?
+    b.add(.Get, "/v1/starfall/repro", REPRO_ROUTE)?
     b.add(.Post, "/v1/starfall/test", TEST_ROUTE)?
     b.add(.Get, "/v1/starfall/summon", SUMMON_ROUTE)?
 }
@@ -463,6 +471,7 @@ priv fn register_worker(mut b: http.RouterBuilder) fails { http.RouteConflict } 
     b.add_with_plan(.Post, "/v1/starfall/ask", ASK_ROUTE, worker)?
     b.add(.Post, "/v1/starfall/shield", SHIELD_ROUTE)?
     b.add_with_plan(.Get, "/v1/starfall/capture", CAPTURE_ROUTE, worker)?
+    b.add_with_plan(.Get, "/v1/starfall/repro", REPRO_ROUTE, worker)?
     b.add_with_plan(.Post, "/v1/starfall/test", TEST_ROUTE, worker)?
     b.add(.Get, "/v1/starfall/summon", SUMMON_ROUTE)?
 }

@@ -48,7 +48,7 @@ fn clear_takeover() needs { execution.OsBackend } {
 
 fn performs_input(action: protocol.ActionCommand) -> bool {
     match action {
-        .Done { .. } | .Abort { .. } | .AskUser { .. } | .Wait { .. } | .Assert { .. } | .AgentStatus { .. } => false,
+        .Done { .. } | .Abort { .. } | .AskUser { .. } | .Wait { .. } | .Assert { .. } | .AgentStatus { .. } | .BrowserClick { .. } | .BrowserType { .. } | .BrowserRead { .. } => false,
         _ => true,
     }
 }
@@ -184,6 +184,42 @@ priv fn brief(text: str) -> str {
     line[0..line.floor_char_boundary(120)].clone()
 }
 
+priv fn safe_file_stem(run_id: str) -> str {
+    let out = ""
+    for c in run_id.chars() {
+        let digit = c >= 48u32 && c <= 57u32
+        let letter = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+        if digit || letter || c == 45u32 {
+            std.text.push_char(mut out, c)
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "run" } else { out }
+}
+
+priv fn screen_is_shareable() -> bool needs { execution.OsBackend, execution.SurfacePolicy } {
+    let seen: Option<protocol.UiTreeSnapshot> = try { .Some(execution.OsBackend.observe_tree()?) } catch { _ => .None }
+    let .Some(tree) = seen else { return false }
+    if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny { return false }
+    safety.redact_snapshot(tree).1.is_empty()
+}
+
+priv fn save_failure_screenshot(dir: str, run_id: str, step: u32) -> Option<str> needs { execution.OsBackend, execution.SurfacePolicy, std.sys.Fs } {
+    let captured: Option<execution.RawFrame> = try { .Some(execution.OsBackend.capture_frame()?) } catch { _ => .None }
+    let .Some(frame) = captured else { return .None }
+    if frame.bytes_b64.is_empty() || !screen_is_shareable() { return .None }
+    let path = "$dir/${safe_file_stem(run_id)}-step-$step.jpg"
+    try {
+        let image = std.enc.base64_decode_vec(std.bytes.of_str(frame.bytes_b64), .Standard)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, image)?
+        .Some(path)
+    } catch {
+        _ => .None,
+    }
+}
+
 priv fn target_label(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> str {
     if node is .Some(item) {
         if item.secure { return "[secure]" }
@@ -275,7 +311,7 @@ priv fn drive_loop(
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
     mut receipts: Vec<protocol.StepReceipt>,
-) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let req = cont.req.clone()
     let start_step = cont.next_step
     let history = cont.history.clone()
@@ -592,6 +628,11 @@ priv fn drive_loop(
         if kill_switch.is_tripped() { return killed(step + 1) }
         if !outcome.ok {
             record(run_id, step, .Failed, "$name failed: ${outcome.detail}")
+            let shot_dir = req.screenshot_dir.trim()
+            let has_receipt = receipts.len() > 0 && receipts[receipts.len() - 1].step_index == step
+            if !shot_dir.is_empty() && has_receipt && redacted.1.is_empty() {
+                receipts[receipts.len() - 1].screenshot_path = save_failure_screenshot(shot_dir, run_id, step)
+            }
             return failed(outcome.detail, step + 1)
         }
         record(run_id, step, .Executed, "$name via $via")
@@ -621,13 +662,15 @@ priv fn drive_loop(
             }
             return ending(.Completed, .Completed, summary, step + 1)
         }
-        let label = target_label(action, node)
+        let label = if action is .BrowserRead { selector } { brief(selector) } else { target_label(action, node) }
         let key = if traversal { visit_key(redacted.0, action, node) } else { "" }
         let result = if traversal && !key.is_empty() {
             visited.push(key.clone())
             "visited; do not repeat"
         } else { "ok" }
-        let detail = if receipts.len() > 0 && receipts[receipts.len() - 1].step_index == step {
+        let detail = if action is .BrowserRead { .. } {
+            brief(outcome.detail)
+        } else if receipts.len() > 0 && receipts[receipts.len() - 1].step_index == step {
             let receipt = receipts[receipts.len() - 1].clone()
             if receipt.outcome == .Verified { "verified" } else { brief(receipt.reason) }
         } else { brief(outcome.detail) }
@@ -649,7 +692,7 @@ priv fn drive_leased(
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
     mut receipts: Vec<protocol.StepReceipt>,
-) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let start_step = cont.next_step
     if kill_switch.is_tripped() { return killed(start_step) }
     let observed: Result<u32, str> = try {
@@ -677,7 +720,7 @@ priv fn run_from(
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
-) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let started_ns = std.sys.Clock.now()
     let req = cont.req.clone()
     let receipts = cont.receipts.clone()
@@ -710,7 +753,7 @@ pub fn run_task(
     kill_switch: safety.KillSwitch,
     shield: DispatchShield,
     mut cache: SkillCache,
-) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let approvals = ApprovalQueue.new()
     defer { ApprovalQueue.close(move approvals) }
     let broker = HumanInputBroker.new()
@@ -727,7 +770,7 @@ pub fn run_task_with_approvals(
     mut cache: SkillCache,
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
-) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let suspensions = SuspensionStore.new()
     defer { SuspensionStore.close(move suspensions) }
     run_task_managed(req, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions)
@@ -743,7 +786,7 @@ pub fn run_task_managed(
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
-) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     EventSink.emit(protocol.SessionEvent.RunStarted { run_id: run_id.clone(), goal: req.goal.clone(), mode: req.mode })
     let cont = RunContinuation { req: req.clone(), next_step: 0, history: [], receipts: [] }
     run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions)
@@ -758,7 +801,7 @@ pub fn resume_task_with_approvals(
     mut cache: SkillCache,
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
-) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let suspensions = SuspensionStore.new()
     defer { SuspensionStore.close(move suspensions) }
     resume_task_managed(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions)
@@ -774,6 +817,6 @@ pub fn resume_task_managed(
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
-) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock } {
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions)
 }

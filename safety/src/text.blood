@@ -59,3 +59,46 @@ pub fn is_irreversible_label(text: str) -> bool {
     }
     false
 }
+
+pub fn normalize_selector_text(selector: str) -> str {
+    let split = ""
+    let prev_lower = false
+    for c in selector.chars() {
+        let upper = c >= 65u32 && c <= 90u32
+        if upper && prev_lower { split.push(" ") }
+        std.text.push_char(mut split, c)
+        prev_lower = c >= 97u32 && c <= 122u32
+    }
+    let out = lower(split)
+    for symbol in ["#", ".", "-", "_", "[", "]", "=", "\"", "'", ":", "(", ")", ",", ">", "+", "~", "/"] {
+        out = out.replace(symbol, " ")
+    }
+    out
+}
+
+pub fn is_irreversible_selector(selector: str) -> bool {
+    is_irreversible_label(normalize_selector_text(selector))
+}
+
+pub fn is_secure_selector(selector: str) -> bool {
+    let normalized = normalize_selector_text(selector)
+    for term in ["password", "passwd", "passcode"] {
+        if normalized.contains(term) {
+            return true
+        }
+    }
+    let tokens = words(normalized)
+    let joined = std.text.join(tokens, "")
+    for term in ["비밀번호", "암호", "카드번호", "보안코드"] {
+        if joined.contains(term) {
+            return true
+        }
+    }
+    let spaced = " ${std.text.join(tokens, " ")} "
+    for term in ["pin", "card", "credit", "token", "otp", "pwd", "cvv", "cvc", "ssn", "secret"] {
+        if spaced.contains(" ${term} ") {
+            return true
+        }
+    }
+    false
+}

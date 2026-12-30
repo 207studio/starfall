@@ -4,8 +4,9 @@ const PLANNER_SYSTEM_PROMPT: str = "You are a desktop automation planner. Reply 
 const PROMPT_HISTORY_LIMIT: u64 = 10
 const PROMPT_TREE_LIMIT: u64 = 12_000
 const CHAT_MAX_RESPONSE_BYTES: u64 = 4_194_304
+const CONSTELLATION_MAX_RESPONSE_BYTES: u64 = 8_388_608
 const CLI_TIMEOUT_NS: u64 = 60_000_000_000
-priv const ACTION_SHAPES: [str; 15] = [
+priv const ACTION_SHAPES: [str; 18] = [
     r#"{"action":"click","target_ref":"ID","point":{"x":100,"y":200},"button":"left","clicks":1,"modifiers":[]}"#,
     r#"{"action":"drag","from":{"x":100,"y":200},"to":{"x":300,"y":200},"button":"left","modifiers":[]}"#,
     r#"{"action":"move","point":{"x":100,"y":200}}"#,
@@ -16,6 +17,9 @@ priv const ACTION_SHAPES: [str; 15] = [
     r#"{"action":"key_hold","key":"z","down":true}"#,
     r#"{"action":"open_app","app_name":"NAME"}"#,
     r#"{"action":"open_url","url":"https://example.com"}"#,
+    r#"{"action":"browser_click","selector":"CSS"}"#,
+    r#"{"action":"browser_type","selector":"CSS","text":"TEXT"}"#,
+    r#"{"action":"browser_read","selector":"CSS"}"#,
     r#"{"action":"wait","ms":500,"until_text":"TEXT"}"#,
     r#"{"action":"assert","target_ref":"ID","contains_text":"TEXT","exists":true}"#,
     r#"{"action":"ask_user","prompt":"QUESTION","reason":"WHY"}"#,
@@ -29,6 +33,8 @@ pub struct LivePlannerConfig {
     pub model: str = "",
     pub api_key: str = "",
     pub cli_bin: str = "",
+    pub constellation_url: str = "",
+    pub preferred_engine: str = "",
 }
 
 @derive(std.Json)
@@ -339,6 +345,85 @@ priv fn resolve_provider(config: LivePlannerConfig) -> Option<(str, str)> needs 
     .None
 }
 
+pub fn constellation_state_url(base_url: str) -> str {
+    "${trim_slashes(base_url)}/api/state"
+}
+
+priv fn member_text(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(found) { return found.as_str() ?? "" }
+    ""
+}
+
+priv fn constellation_engine(entry: std.json.Value) -> Option<protocol.EngineStatus> {
+    let id = member_text(entry, "id")
+    if id != "claude" && id != "codex" && id != "gemini" { return .None }
+    let name = member_text(entry, "name")
+    let binary_path = member_text(entry, "binaryPath")
+    .Some(protocol.EngineStatus {
+        id: id.clone(),
+        name: if name.is_empty() { id.clone() } else { name.clone() },
+        transport: .CliSubprocess,
+        available: member_text(entry, "status") == "ready" && !binary_path.trim().is_empty(),
+        detail: binary_path.clone(),
+    })
+}
+
+pub fn parse_constellation_engines(body: str) -> Vec<protocol.EngineStatus> {
+    let statuses: Vec<protocol.EngineStatus> = []
+    try {
+        let state = std.json.Value.parse(body)?
+        if state.get_view("catalog") is .Some(catalog) {
+            if catalog.get_view("engines") is .Some(engines) {
+                for i in 0..engines.len() {
+                    if engines.at_view(i) is .Some(entry) {
+                        if constellation_engine(entry) is .Some(status) { statuses.push(status.clone()) }
+                    }
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    statuses
+}
+
+pub fn probe_constellation_agents(base_url: str) -> Vec<protocol.EngineStatus> needs { http.Client } {
+    if base_url.is_empty() || !is_loopback_endpoint(base_url) { return [] }
+    let limits = http.ClientTimeout { connect_ms: 250, headers_ms: 1_000, total_ms: 1_500, idle_ms: 1_000 }
+    try {
+        let request = http.ClientRequest.get(constellation_state_url(base_url)).with_timeout(limits).with_max_response_bytes(CONSTELLATION_MAX_RESPONSE_BYTES)
+        let response = http.Client.execute(request)?
+        if response.status == 200 { parse_constellation_engines(response.text()?) } else { [] }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => [],
+    }
+}
+
+priv fn ordered_constellation_agents(statuses: Vec<protocol.EngineStatus>, preferred: str, has_vision: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !preferred.is_empty() {
+        let wanted = cli_name(preferred)
+        for status in statuses {
+            if status.available && !status.detail.is_empty() && (status.id == preferred || status.id == wanted || cli_name(status.detail) == wanted) {
+                if !out.contains(status.detail) { out.push(status.detail.clone()) }
+            }
+        }
+    }
+    let order = if has_vision { ["codex", "claude", "gemini"] } else { ["claude", "codex", "gemini"] }
+    for id in order {
+        for status in statuses {
+            if status.id == id && status.available && !status.detail.is_empty() {
+                if !out.contains(status.detail) { out.push(status.detail.clone()) }
+            }
+        }
+    }
+    out
+}
+
+pub fn pick_constellation_agent(statuses: Vec<protocol.EngineStatus>, preferred: str, has_vision: bool) -> Option<str> {
+    ordered_constellation_agents(statuses, preferred, has_vision).get_cloned(0)
+}
+
 priv fn chat_completion_with_image(endpoint: str, model: str, api_key: str, prompt: str, image_b64: Option<str>) -> str needs { http.Client } fails { EngineError } {
     let url = "${endpoint}/chat/completions"
     let limits = http.ClientTimeout { connect_ms: 2_000, headers_ms: 45_000, total_ms: 60_000, idle_ms: 45_000 }
@@ -361,16 +446,71 @@ priv fn chat_completion_with_image(endpoint: str, model: str, api_key: str, prom
     }
 }
 
-fn cli_command(bin: str, prompt: str) -> std.sys.Command {
+priv fn cli_name(bin: str) -> str {
     let parts = bin.replace("\\", "/").split("/")
     let file = std.text.lower(parts.get_cloned(parts.len() - 1) ?? "")
-    let name = if file.ends_with(".exe") { file[0..file.len() - 4].clone() } else { file.clone() }
+    if file.ends_with(".exe") { file[0..file.len() - 4].clone() } else { file.clone() }
+}
+
+priv fn image_parent_dir(path: str) -> str {
+    let end = path.len()
+    while end > 0 {
+        let byte = path.byte(end - 1)
+        if byte == 47 || byte == 92 {
+            return if end == 1 { path[0..1].clone() } else { path[0..end - 1].clone() }
+        }
+        end = end - 1
+    }
+    "."
+}
+
+priv fn claude_args(prompt: str, image_path: Option<str>) -> Vec<str> {
+    if image_path is .Some(img) {
+        return ["-p", "${prompt}\n\nInspect the screenshot at ${img} using Read before replying with the JSON action.", "--tools", "Read", "--add-dir", image_parent_dir(img), "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+    }
+    ["-p", prompt.clone(), "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+}
+
+priv fn codex_args(prompt: str, image_path: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never"]
+    if image_path is .Some(img) {
+        for arg in ["-i", img.clone(), "--"] { args.push(arg.clone()) }
+    }
+    args.push(prompt.clone())
+    args
+}
+
+priv fn agy_args(prompt: str, image_path: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["--sandbox", "--disable-slash-commands", "--mode", "plan"]
+    if image_path is .Some(img) {
+        for arg in ["--add-dir", image_parent_dir(img), "--print", "${prompt}\n\nInspect the screenshot at ${img} before replying with the JSON action."] { args.push(arg.clone()) }
+        return args
+    }
+    args.push("--print")
+    args.push(prompt.clone())
+    args
+}
+
+priv fn aether_args(prompt: str, image_path: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["run", "--sandbox", "strict", "--sandbox-policy", "read-only", "--max-turns", "1"]
+    if image_path is .Some(img) {
+        args.push("--attach")
+        args.push(img.clone())
+    }
+    args.push(prompt.clone())
+    args
+}
+
+fn cli_command(bin: str, prompt: str, image_path: Option<str>) -> std.sys.Command {
+    let name = cli_name(bin)
     let args: Vec<str> = if name == "claude" {
-        ["-p", prompt.clone(), "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+        claude_args(prompt, image_path)
     } else if name == "codex" {
-        ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", prompt.clone()]
+        codex_args(prompt, image_path)
+    } else if name == "agy" || name == "gemini" {
+        agy_args(prompt, image_path)
     } else if name == "aether" {
-        ["run", "--sandbox", "strict", "--sandbox-policy", "read-only", "--max-turns", "1", prompt.clone()]
+        aether_args(prompt, image_path)
     } else {
         [prompt.clone()]
     }
@@ -384,9 +524,35 @@ fn cli_command(bin: str, prompt: str) -> std.sys.Command {
     }
 }
 
-priv fn run_cli_planner(bin: str, prompt: str) -> str needs { std.sys.Process } fails { EngineError } {
+priv fn stage_image(image_b64: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let encoded = image_b64 ?? ""
+    if encoded.is_empty() { return .None }
+    let dir = "/tmp/starfall-vision-${std.sys.Clock.now()}"
+    let path = "${dir}/frame.jpg"
     try {
-        let output = std.sys.Process.run_status(cli_command(bin, prompt))?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)?)?
+        Option.Some(path)
+    } catch {
+        std.Malformed { .. } => {
+            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+            Option.None
+        },
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+priv fn remove_staged(path: Option<str>) needs { std.sys.Fs } {
+    if path is .Some(staged) {
+        try { std.sys.Fs.remove_tree(image_parent_dir(staged))? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn run_cli_planner(bin: str, prompt: str, image_b64: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { EngineError } {
+    let image_path = stage_image(image_b64)
+    defer { remove_staged(image_path) }
+    try {
+        let output = std.sys.Process.run_status(cli_command(bin, prompt, image_path))?
         let succeeded = match output.status {
             .Code { code } => code == 0,
             .Signal { .. } | .Unknown => false,
@@ -402,24 +568,64 @@ priv fn run_cli_planner(bin: str, prompt: str) -> str needs { std.sys.Process } 
     }
 }
 
-pub layer LivePlanner(config: LivePlannerConfig): Planner needs { http.Client, std.sys.Process } {
+priv fn configured_cli(bin: str) -> protocol.EngineStatus {
+    let name = cli_name(bin)
+    protocol.EngineStatus {
+        id: if name == "agy" { "gemini" } else { name.clone() },
+        name: name.clone(),
+        transport: .CliSubprocess,
+        available: true,
+        detail: bin.clone(),
+    }
+}
+
+priv fn planner_clis(config: LivePlannerConfig, has_vision: bool) -> Vec<str> needs { http.Client } {
+    if !config.endpoint.is_empty() { return [] }
+    if !config.cli_bin.is_empty() { return [config.cli_bin.clone()] }
+    if config.constellation_url.is_empty() { return [] }
+    ordered_constellation_agents(probe_constellation_agents(config.constellation_url), config.preferred_engine, has_vision)
+}
+
+priv fn run_planner_clis(bins: Vec<str>, prompt: str, image_b64: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { EngineError } {
+    let last_error = "no CLI planner available"
+    for bin in bins {
+        let reply: Result<str, EngineError> = try run_cli_planner(bin, prompt, image_b64)
+        match reply {
+            .Ok(text) => return text.clone(),
+            .Err(EngineError.Unavailable { message }) => { last_error = message.clone() },
+            .Err(other) => fail other,
+        }
+    }
+    fail EngineError.Unavailable { message: last_error }
+}
+
+pub layer LivePlanner(config: LivePlannerConfig): Planner needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     fn status() -> Vec<protocol.EngineStatus> {
-        let statuses = probe_all_local_providers()
+        let statuses = probe_constellation_agents(config.constellation_url)
+        if !config.cli_bin.is_empty() {
+            let cli = configured_cli(config.cli_bin)
+            let listed = false
+            for status in statuses {
+                if status.available && (status.id == cli.id || status.detail == cli.detail) { listed = true }
+            }
+            if !listed { statuses.push(cli) }
+        }
         if !config.endpoint.is_empty() { statuses.push(probe_configured(config)) }
+        for status in probe_all_local_providers() { statuses.push(status.clone()) }
         statuses
     }
 
     fn plan_step(goal: str, packet: protocol.PerceptionPacket, history: Vec<str>) -> protocol.ActionCommand fails { EngineError } {
         let prompt = build_planner_prompt(goal, packet, history)
-        let provider = resolve_provider(config)?
-        let raw = match provider {
-            .Some(found) => chat_completion_with_image(found.0, found.1, if config.endpoint.is_empty() { "" } else { config.api_key }, prompt, packet.image_b64)?,
-            .None => {
-                if config.cli_bin.is_empty() {
-                    fail EngineError.Unavailable { message: "no local LLM provider or CLI planner available" }
-                }
-                run_cli_planner(config.cli_bin, "${PLANNER_SYSTEM_PROMPT}\n\n${prompt}")?
-            },
+        let has_vision = !(packet.image_b64 ?? "").is_empty()
+        let clis = planner_clis(config, has_vision)
+        let raw = if !clis.is_empty() {
+            run_planner_clis(clis, "${PLANNER_SYSTEM_PROMPT}\n\n${prompt}", packet.image_b64)?
+        } else {
+            match resolve_provider(config)? {
+                .Some(found) => chat_completion_with_image(found.0, found.1, if config.endpoint.is_empty() { "" } else { config.api_key }, prompt, packet.image_b64)?,
+                .None => fail EngineError.Unavailable { message: "no local LLM provider or CLI planner available" },
+            }
         }
         parse_action_response(raw)?
     }

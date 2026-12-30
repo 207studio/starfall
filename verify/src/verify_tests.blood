@@ -115,11 +115,14 @@ test "replayable actions have stable names" {
     check_action(.KeyHold { key: "shift", down: true }, "key_hold", true)
     check_action(.OpenApp { app_name: "Editor" }, "open_app", true)
     check_action(.OpenUrl { url: "about:blank" }, "open_url", true)
+    check_action(.BrowserClick { selector: "#save" }, "browser_click", true)
+    check_action(.BrowserType { selector: "#search", text: "x" }, "browser_type", true)
     check_action(.Wait {}, "wait", true)
 }
 
 test "non replayable actions have stable names" {
     check_action(.Assert {}, "assert", false)
+    check_action(.BrowserRead { selector: "h1" }, "browser_read", false)
     check_action(.RunShell { command: "pwd" }, "run_shell", false)
     check_action(.FillSecret { request: protocol.FillRequest { slot: .Password, domain: "example.org", target_ref: "field" } }, "fill_secret", false)
     check_action(.AskUser { prompt: "Continue?" }, "ask_user", false)
@@ -286,6 +289,127 @@ test "open_url routes through an attached browser executor and falls back when n
     assert outcome.ok && outcome.rung == .Browser
     assert urls.with_mutex { mut g => g.clone() } == ["https://example.test/shop"]
     assert state.with_mutex { mut g => g.log.is_empty() }
+    let frozen = execution.MockOsState.for_platform(.Macos)
+    frozen.frozen = true
+    let fstate = std.sync.Shared.new(std.sync.Mutex.new(frozen.clone()))
+    defer { std.sync.Shared.release_mutex(move fstate) }
+    let receipts: Vec<protocol.StepReceipt> = []
+    let checked = provide {
+        execution.MockOsBackend(fstate), execution.DenyAllSecretFiller(), RecordingBrowser(urls), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
+    } {
+        checked_step(1, .OpenUrl { url: "https://example.test/headless" }, .None, frozen.tree, .Drive, safety.KillSwitch.new(), mut receipts)
+    }
+    assert checked.ok && receipts.len() == 1 && receipts[0].outcome == .Verified
+}
+
+priv layer ScriptedBrowser(calls: std.sync.Shared<std.sync.Mutex<Vec<execution.BrowserAction>>>, reply: execution.ExecOutcome, broken: bool): execution.BrowserExecutor {
+    fn execute(action: execution.BrowserAction) -> execution.ExecOutcome fails { execution.OsError } {
+        calls.with_mutex { mut g => g.push(action.clone()) }
+        if broken { fail execution.OsError.Failed { message: reply.detail.clone() } }
+        reply.clone()
+    }
+}
+
+priv struct BrowserRun {
+    outcome: execution.ExecOutcome,
+    receipt: protocol.StepReceipt,
+    calls: Vec<execution.BrowserAction>,
+}
+
+priv fn run_browser(action: protocol.ActionCommand, mode: protocol.InputMode, reply: execution.ExecOutcome, broken: bool, stopped: bool) -> BrowserRun {
+    let os = search_os("hello")
+    os.frozen = true
+    let state = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let calls: std.sync.Shared<std.sync.Mutex<Vec<execution.BrowserAction>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move calls) }
+    let switch = safety.KillSwitch.new()
+    if stopped { switch.trip() }
+    let receipts: Vec<protocol.StepReceipt> = []
+    let outcome = provide {
+        execution.MockOsBackend(state), execution.DenyAllSecretFiller(), ScriptedBrowser(calls, reply, broken), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
+    } {
+        checked_step(1, action, target_node(action, os.tree), os.tree, mode, switch, mut receipts)
+    }
+    assert receipts.len() == 1
+    assert state.with_mutex { mut g => g.log.is_empty() }
+    assert state.with_mutex { mut g => g.observations } == 0
+    BrowserRun { outcome: outcome.clone(), receipt: receipts[0].clone(), calls: calls.with_mutex { mut g => g.clone() } }
+}
+
+priv fn browser_reply(ok: bool, detail: str) -> execution.ExecOutcome {
+    execution.ExecOutcome { ok: ok, rung: .Browser, detail: detail.clone() }
+}
+
+priv fn check_browser_success(action: protocol.ActionCommand, sent: execution.BrowserAction, detail: str) {
+    let modes: Vec<protocol.InputMode> = [.Drive, .Background]
+    for mode in modes {
+        let run = run_browser(action, mode, browser_reply(true, detail), false, false)
+        assert run.outcome == browser_reply(true, detail)
+        assert run.calls == [sent.clone()]
+        assert run.receipt.outcome == .Verified
+        assert run.receipt.action == action_name(action)
+        assert run.receipt.post_hash == "cdp:${detail}" && run.receipt.reason == detail
+    }
+}
+
+priv fn check_browser_failure(action: protocol.ActionCommand, expected: protocol.StepOutcome) {
+    let modes: Vec<protocol.InputMode> = [.Drive, .Background]
+    for mode in modes {
+        for broken in [false, true] {
+            let run = run_browser(action, mode, browser_reply(false, "element is not visible"), broken, false)
+            assert !run.outcome.ok && run.outcome.detail.contains("element is not visible")
+            assert run.calls.len() == 1
+            assert run.receipt.outcome == expected
+            assert run.receipt.post_hash == "cdp:${run.outcome.detail}" && run.receipt.reason == run.outcome.detail
+        }
+    }
+}
+
+test "browser clicks verify in both modes on a frozen desktop" {
+    check_browser_success(.BrowserClick { selector: "#save" }, .ClickSelector { selector: "#save" }, "clicked #save")
+}
+
+test "browser typing verifies in both modes on a frozen desktop" {
+    check_browser_success(.BrowserType { selector: "#search", text: "hello" }, .TypeSelector { selector: "#search", text: "hello" }, "typed into #search")
+}
+
+test "browser reads return the extracted text and verify in both modes" {
+    check_browser_success(.BrowserRead { selector: "main h1" }, .ReadText { selector: "main h1" }, "Order summary")
+}
+
+test "failed browser actions are uncertain only when irreversible" {
+    check_browser_failure(.BrowserClick { selector: "#save" }, .Failed)
+    check_browser_failure(.BrowserType { selector: "#search", text: "hello" }, .Failed)
+    check_browser_failure(.BrowserRead { selector: "h1" }, .Failed)
+    check_browser_failure(.BrowserClick { selector: "#buy-now" }, .Uncertain)
+}
+
+test "a tripped kill switch refuses browser actions before the executor" {
+    let actions: Vec<protocol.ActionCommand> = [.BrowserClick { selector: "#buy-now" }, .BrowserType { selector: "#search", text: "hello" }, .BrowserRead { selector: "h1" }]
+    let modes: Vec<protocol.InputMode> = [.Drive, .Background]
+    for action in actions {
+        for mode in modes {
+            let run = run_browser(action, mode, browser_reply(true, "ran"), false, true)
+            assert !run.outcome.ok && run.outcome.detail == "kill switch tripped"
+            assert run.calls.is_empty()
+            assert run.receipt.outcome == .Failed
+        }
+    }
+}
+
+test "browser selectors never resolve to desktop nodes or points" {
+    let tree = sample_tree()
+    let node = find_ref(tree, "save")
+    let actions: Vec<protocol.ActionCommand> = [.BrowserClick { selector: "save" }, .BrowserType { selector: "field", text: "x" }, .BrowserRead { selector: "7" }]
+    for action in actions {
+        assert explicit_ref(action).is_none()
+        assert target_node(action, tree).is_none()
+        assert !is_stale_replay(action, tree)
+        assert canonical_action(action, node) == action
+        assert touched_points(action, node, .Drive).is_empty()
+        assert touched_points(action, node, .Background).is_empty()
+    }
 }
 
 test "clear never sends keys without a focused node or after the kill switch" {

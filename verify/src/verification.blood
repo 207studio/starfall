@@ -119,6 +119,13 @@ priv fn clear_text(kill_switch: safety.KillSwitch) -> execution.ExecOutcome need
     done_outcome("cleared")
 }
 
+priv fn is_browser_dom_action(action: protocol.ActionCommand) -> bool {
+    match action {
+        .BrowserClick { .. } | .BrowserType { .. } | .BrowserRead { .. } => true,
+        _ => false,
+    }
+}
+
 pub fn checked_step(
     step: u32,
     action: protocol.ActionCommand,
@@ -160,6 +167,17 @@ priv fn verify_step(
         if !assertion_holds(marked.0, wanted, contains_text, expected_value, exists) { return refused("assertion failed") }
         receipt.outcome = .Verified
         return done_outcome("assertion passed")
+    }
+    if is_browser_dom_action(action) {
+        if kill_switch.is_tripped() { return refused("kill switch tripped") }
+        let outcome = try { perform(action, node, mode)? } catch { e => refused("$e") }
+        receipt.post_hash = "cdp:${outcome.detail}"
+        if outcome.ok {
+            receipt.outcome = .Verified
+            return outcome
+        }
+        if safety.high_impact(action, node) { return uncertain(mut receipt, outcome.detail) }
+        return outcome
     }
     let mutates = engine.expects_change(action)
     let waiting = action is .Wait { .. }
@@ -255,7 +273,15 @@ priv fn verify_step(
             .Paste { text, .. } => if !text.is_empty() { .Some(text.clone()) } else { .None },
             _ => .None,
         }
-        if mutates && !settle(mut receipt, digest, pre_frame, 2000, expected, false, kill_switch) {
+        let cdp_navigated = (action is .OpenUrl { .. }) && outcome.rung == .Browser && outcome.detail.starts_with("navigated to ")
+        if cdp_navigated {
+            receipt.post_hash = "cdp:${outcome.detail}"
+            if kill_switch.is_tripped() {
+                outcome = uncertain(mut receipt, "kill switch tripped")
+            } else {
+                receipt.outcome = .Verified
+            }
+        } else if mutates && !settle(mut receipt, digest, pre_frame, 2000, expected, false, kill_switch) {
             let reason = if safety.high_impact(action, node) {
                 "결과를 확인하지 못했어요. 중복 실행을 막기 위해 다시 시도하지 않아요."
             } else { "화면 변화를 확인하지 못했어요. 화면을 다시 확인해 주세요." }

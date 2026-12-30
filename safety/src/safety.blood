@@ -31,6 +31,9 @@ pub fn classify_effect(cmd: protocol.ActionCommand, target: Option<protocol.UiNo
         .KeyCombo { keys } => combo_effect(keys, target),
         .KeyHold { key, down } => if !down { .ReversibleUi } else if is_secure(target) { .CredentialAccess } else if targets_irreversible(target) { .Irreversible } else if is_privileged_hold_key(key) { .StateMutating } else { .ReversibleUi },
         .Assert { .. } => .ReadOnly,
+        .BrowserRead { selector } => if is_secure_selector(selector) { .CredentialAccess } else { .ReadOnly },
+        .BrowserClick { selector } => if is_irreversible_selector(selector) { .Irreversible } else { .ReversibleUi },
+        .BrowserType { selector, text } => if is_secure_selector(selector) { .CredentialAccess } else if is_destructive_shell(text) { .Irreversible } else { .ReversibleUi },
         .OpenUrl { .. } => .ExternalSideEffect,
         .AgentMessage { .. } => .ExternalSideEffect,
         .OpenApp { .. } => .ReversibleUi,
@@ -95,6 +98,35 @@ pub fn evaluate(cmd: protocol.ActionCommand, target: Option<protocol.UiNode>, ki
         },
         .Assert { .. } => allow(effect, "read_only", "Assert screen state"),
         .OpenUrl { url } => evaluate_url(effect, url),
+        .BrowserRead { selector } => {
+            if selector.trim().is_empty() {
+                deny(effect, "invalid_selector", "Browser selector is required")
+            } else if is_secure_selector(selector) {
+                deny(effect, "secure_field_input", "Reading a secure browser field is blocked")
+            } else {
+                allow(effect, "read_only", "Read browser element")
+            }
+        },
+        .BrowserClick { selector } => {
+            if selector.trim().is_empty() {
+                deny(effect, "invalid_selector", "Browser selector is required")
+            } else if is_irreversible_selector(selector) {
+                irreversible()
+            } else {
+                allow(effect, "browser_action", "Browser click")
+            }
+        },
+        .BrowserType { selector, text } => {
+            if selector.trim().is_empty() {
+                deny(effect, "invalid_selector", "Browser selector is required")
+            } else if is_secure_selector(selector) {
+                deny(effect, "secure_field_input", "Typing into a secure browser field is blocked")
+            } else if is_destructive_shell(text) {
+                confirm(effect, "destructive_text", "Confirm text that contains a destructive command")
+            } else {
+                allow(effect, "browser_input", "Browser text input")
+            }
+        },
         .FillSecret { request } => {
             if request.domain.trim().is_empty() || request.target_ref.trim().is_empty() {
                 deny(effect, "fill_secret_invalid", "Secret fill needs a domain and a target")

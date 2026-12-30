@@ -206,3 +206,103 @@ test "assert is read only" {
     assert verdict.rule_id == "read_only"
     assert !high_impact(check, .None)
 }
+
+fn browser_click(selector: str) -> protocol.ActionCommand {
+    protocol.ActionCommand.BrowserClick { selector: selector.clone() }
+}
+
+fn browser_type(selector: str, text: str) -> protocol.ActionCommand {
+    protocol.ActionCommand.BrowserType { selector: selector.clone(), text: text.clone() }
+}
+
+test "selector normalization strips punctuation and lowercases" {
+    assert normalize_selector_text("#Buy-Now") == " buy now"
+    assert normalize_selector_text("#.-_[]=\"':(),>+~/").trim().is_empty()
+    assert normalize_selector_text("#결제하기") == " 결제하기"
+}
+
+test "browser read is read only and blocks secure or empty selectors" {
+    for selector in ["main h1", "#buy-now"] {
+        let read = protocol.ActionCommand.BrowserRead { selector: selector.clone() }
+        let verdict = evaluate(read, .None, false)
+        assert verdict.action == .Allow
+        assert verdict.effect == .ReadOnly
+        assert verdict.rule_id == "read_only"
+        assert !high_impact(read, .None)
+    }
+    let secret = evaluate(protocol.ActionCommand.BrowserRead { selector: "#password" }, .None, false)
+    assert secret.action == .Deny && secret.effect == .CredentialAccess && secret.rule_id == "secure_field_input"
+    assert evaluate(protocol.ActionCommand.BrowserRead { selector: " " }, .None, false).rule_id == "invalid_selector"
+}
+
+test "irreversible browser clicks require confirmation" {
+    for selector in ["#buy-now", "#BUY_NOW", "#buyNow", "#placeOrder", "button.checkout", "button.checkout_submit", "[data-action=\"delete\"]", "[data-action='delete']", "form > button:not(.x)+.pay", "#결제하기", "#주문확정", "#주문-확정"] {
+        assert is_irreversible_selector(selector)
+        let verdict = evaluate(browser_click(selector), .None, false)
+        assert verdict.action == .Confirm
+        assert verdict.effect == .Irreversible
+        assert verdict.rule_id == "irreversible_ui"
+        assert high_impact(browser_click(selector), .None)
+    }
+}
+
+test "benign browser clicks are allowed" {
+    for selector in ["#save-btn", ".payload-viewer", ".payloadViewer", "#wireless-btn", "#search-input", "nav > a:first-child", "#저장"] {
+        assert !is_irreversible_selector(selector)
+        let verdict = evaluate(browser_click(selector), .None, false)
+        assert verdict.action == .Allow
+        assert verdict.effect == .ReversibleUi
+        assert verdict.rule_id == "browser_action"
+        assert !high_impact(browser_click(selector), .None)
+    }
+}
+
+test "browser typing into secure fields is denied" {
+    for selector in ["input[type=\"password\"]", "input[type=password]", "#user_passwd", "#userPassword", "#cardNumber", "#creditCard", "#passcode", "#pwd", "#cvv", "#card-cvc", "#pin", "input[name='card']", ".credit", "#ssn", "#otp", "#api_token", "#client-secret", "#비밀번호", "#비밀-번호", "#암호", "#카드번호", "#보안코드"] {
+        assert is_secure_selector(selector)
+        for text in ["hunter2", "rm -rf /"] {
+            let verdict = evaluate(browser_type(selector, text), .None, false)
+            assert verdict.action == .Deny
+            assert verdict.effect == .CredentialAccess
+            assert verdict.rule_id == "secure_field_input"
+        }
+    }
+}
+
+test "browser typing into ordinary fields is allowed" {
+    for selector in ["#search-box", "input[name=q]", "#shopping-cart", "#shipping-address", "#tokenizer", "#discard", "#검색"] {
+        assert !is_secure_selector(selector)
+        let verdict = evaluate(browser_type(selector, "hello"), .None, false)
+        assert verdict.action == .Allow
+        assert verdict.effect == .ReversibleUi
+        assert verdict.rule_id == "browser_input"
+        assert !high_impact(browser_type(selector, "hello"), .None)
+    }
+}
+
+test "destructive browser text requires confirmation" {
+    let action = browser_type("#search-box", "rm -rf /")
+    let verdict = evaluate(action, .None, false)
+    assert verdict.action == .Confirm
+    assert verdict.effect == .Irreversible
+    assert verdict.rule_id == "destructive_text"
+    assert high_impact(action, .None)
+}
+
+test "empty browser selectors are denied" {
+    for selector in ["", "   "] {
+        for action in [browser_click(selector), browser_type(selector, "hello"), browser_type(selector, "rm -rf /")] {
+            let verdict = evaluate(action, .None, false)
+            assert verdict.action == .Deny
+            assert verdict.rule_id == "invalid_selector"
+        }
+    }
+}
+
+test "tripped kill switch denies browser actions" {
+    for action in [protocol.ActionCommand.BrowserRead { selector: "main" }, browser_click("#save-btn"), browser_type("#search-box", "hello")] {
+        let verdict = evaluate(action, .None, true)
+        assert verdict.action == .Deny
+        assert verdict.rule_id == "kill_switch"
+    }
+}

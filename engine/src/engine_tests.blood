@@ -162,3 +162,15 @@ test "visual change expectations cover holds, assertions and browser navigation"
     }
     assert !expects_change(protocol.ActionCommand.KeyCombo { keys: ["cmd", "c"] })
 }
+
+test "browser selector actions parse and set visual change expectations" {
+    let click = protocol.ActionCommand.BrowserClick { selector: "#save" }
+    let typed = protocol.ActionCommand.BrowserType { selector: "input[name=q]", text: "hello" }
+    let read = protocol.ActionCommand.BrowserRead { selector: "main h1" }
+    assert parsed(r##"{"action":"browser_click","selector":"#save"}"##) == Option.Some(click.clone())
+    assert parsed(r#"{"action":"browser_type","selector":"input[name=q]","text":"hello"}"#) == Option.Some(typed.clone())
+    assert parsed(r#"{"action":"browser_read","selector":"main h1"}"#) == Option.Some(read.clone())
+    assert expects_change(click)
+    assert expects_change(typed)
+    assert !expects_change(read)
+}

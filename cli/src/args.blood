@@ -12,6 +12,9 @@ pub struct StackOptions {
     pub cli_bin: str = "",
     pub api_key: str = "",
     pub cdp_endpoint: str = "",
+    pub vault: bool = false,
+    pub engine: str = "",
+    pub constellation_url: str = "",
 }
 
 @derive(std.Eq, std.Show)
@@ -29,7 +32,7 @@ pub enum CliCommand {
         stack: StackOptions,
     },
     Capture { json: bool, out_path: str, stack: StackOptions },
-    Test { spec_path: str, stack: StackOptions },
+    Test { spec_path: str, junit_path: str = "", screenshot_dir: str = "", stack: StackOptions },
     Serve {
         host: str,
         port: u16,
@@ -76,7 +79,7 @@ pub fn parse_mode(text: str) -> Option<protocol.InputMode> {
 }
 
 priv fn is_value_flag(arg: str) -> bool {
-    arg == "--bridge-bin" || arg == "--hud-bin" || arg == "--endpoint" || arg == "--model" || arg == "--cli-bin" || arg == "--api-key" || arg == "--cdp"
+    arg == "--bridge-bin" || arg == "--hud-bin" || arg == "--endpoint" || arg == "--model" || arg == "--cli-bin" || arg == "--api-key" || arg == "--cdp" || arg == "--engine" || arg == "--constellation-url"
 }
 
 priv fn missing_value(arg: str) -> CliCommand {
@@ -94,6 +97,10 @@ priv fn take_stack_flag(args: Vec<str>, i: u64, mut stack: StackOptions) -> u64 
         stack.mock = true
         return 1
     }
+    if arg == "--vault" {
+        stack.vault = true
+        return 1
+    }
     if !is_value_flag(arg) || i + 1 >= args.len() { return 0 }
     let value = args[i + 1].clone()
     if arg == "--bridge-bin" {
@@ -108,6 +115,10 @@ priv fn take_stack_flag(args: Vec<str>, i: u64, mut stack: StackOptions) -> u64 
         stack.api_key = value
     } else if arg == "--cdp" {
         stack.cdp_endpoint = value
+    } else if arg == "--engine" {
+        stack.engine = value
+    } else if arg == "--constellation-url" {
+        stack.constellation_url = value
     } else {
         stack.cli_bin = value
     }
@@ -243,6 +254,8 @@ priv fn parse_capture(args: Vec<str>) -> CliCommand {
 
 priv fn parse_test(args: Vec<str>) -> CliCommand {
     let spec_path = ""
+    let junit_path = ""
+    let screenshot_dir = ""
     let stack = StackOptions {}
     let i: u64 = 1
     while i < args.len() {
@@ -251,12 +264,18 @@ priv fn parse_test(args: Vec<str>) -> CliCommand {
             i = i + used
             continue
         }
+        if args[i] == "--junit" || args[i] == "--screenshot-dir" {
+            let .Some(value) = args.get_cloned(i + 1) else { return missing_value(args[i]) }
+            if args[i] == "--junit" { junit_path = value } else { screenshot_dir = value }
+            i = i + 2
+            continue
+        }
         if args[i].starts_with("-") || !spec_path.is_empty() { return rejected(args[i]) }
         spec_path = args[i].clone()
         i = i + 1
     }
     if spec_path.is_empty() { return .Invalid { message: "test requires a spec path" } }
-    .Test { spec_path: spec_path, stack: stack }
+    .Test { spec_path: spec_path, junit_path: junit_path, screenshot_dir: screenshot_dir, stack: stack }
 }
 
 pub fn parse_args(args: Vec<str>) -> CliCommand {
@@ -313,5 +332,5 @@ pub fn parse_args(args: Vec<str>) -> CliCommand {
 }
 
 pub fn usage_text() -> str {
-    "starfall ${VERSION} (blood 0.0.22)\n\nUsage:\n  starfall version\n  starfall doctor [--json] [stack]\n  starfall observe [--json] [stack]\n  starfall run <goal> [--mode drive|background|guide|dry_run] [--no-reflex] [--vision] [--non-interactive] [stack]\n  starfall capture [--out PATH] [--json] [stack]\n  starfall test <spec.json> [stack]\n  starfall serve [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall up [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall mcp [--overlay-bin PATH] [stack]\n  starfall overlay-test\n\nStack options:\n  [--mock] [--bridge-bin PATH] [--hud-bin PATH] [--endpoint URL] [--model NAME] [--cli-bin PATH]\n  [--api-key KEY] [--cdp URL]\n"
+    "starfall ${VERSION} (blood 0.0.22)\n\nUsage:\n  starfall version\n  starfall doctor [--json] [stack]\n  starfall observe [--json] [stack]\n  starfall run <goal> [--mode drive|background|guide|dry_run] [--no-reflex] [--vision] [--non-interactive] [stack]\n  starfall capture [--out PATH] [--json] [stack]\n  starfall test <spec.json> [--junit PATH] [--screenshot-dir DIR] [stack]\n  starfall serve [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall up [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall mcp [--overlay-bin PATH] [stack]\n  starfall overlay-test\n\nStack options:\n  [--mock] [--bridge-bin PATH] [--hud-bin PATH] [--endpoint URL] [--model NAME] [--cli-bin PATH]\n  [--api-key KEY] [--cdp URL] [--engine claude|codex|gemini|...] [--constellation-url URL] [--vault]\n"
 }

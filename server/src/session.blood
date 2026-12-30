@@ -1,5 +1,9 @@
 namespace server
 
+priv const REPRO_KEPT: u64 = 512
+priv const REPRO_WINDOW_MS: i64 = 30_000
+priv const REPRO_FIXED_MS: i64 = 1000
+
 struct RouteState {
     cache: runtime.SkillCache,
     loaded: bool,
@@ -14,6 +18,7 @@ pub struct Session {
     suspensions: runtime.SuspensionStore,
     approvals: runtime.ApprovalQueue,
     broker: runtime.HumanInputBroker,
+    repro: std.sync.Mutex<Vec<protocol.ReproEvent>>,
 }
 
 pub fn Session.new() -> Session {
@@ -29,14 +34,16 @@ pub fn Session.new() -> Session {
         suspensions: runtime.SuspensionStore.new(),
         approvals: runtime.ApprovalQueue.new(),
         broker: runtime.HumanInputBroker.new(),
+        repro: std.sync.Mutex.new([]),
     }
 }
 
 pub fn Session.close(move session: Session) {
-    let Session { summons, state, shield, suspensions, approvals, broker } = move session
+    let Session { summons, state, shield, suspensions, approvals, broker, repro } = move session
     let _ = std.sync.Atomic.into_inner(move summons)
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move shield)
+    let _ = std.sync.Mutex.into_inner(move repro)
     runtime.SuspensionStore.close(move suspensions)
     runtime.ApprovalQueue.close(move approvals)
     runtime.HumanInputBroker.close(move broker)
@@ -95,6 +102,87 @@ fn dispatch_shield(session: Session) -> runtime.DispatchShield {
     shield
 }
 
+priv fn repro_text(text: str) -> str {
+    let secret: Vec<str> = ["sk-", "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-", "akia", "eyj", "bearer ", "password", "passwd", "secret", "token=", "api_key", "api-key", "api key", "apikey", "private key"]
+    if safety.is_secure_selector(text) || mentions(std.text.lower(text), secret) { return "[redacted]" }
+    clipped(text)
+}
+
+priv fn repro_event(receipt: protocol.StepReceipt, at_ms: i64) -> protocol.ReproEvent {
+    let app = repro_text(receipt.target_app)
+    protocol.ReproEvent {
+        at_ms: at_ms,
+        app_name: app.clone(),
+        target: if receipt.target_window_id > 0 { "window ${receipt.target_window_id}" } else { app.clone() },
+        action: receipt.action.clone(),
+        observable: match receipt.outcome {
+            .Verified => "verified",
+            .Failed => "failed",
+            .Uncertain => "uncertain",
+        },
+        secure: false,
+    }
+}
+
+priv fn repro_window(events: Vec<protocol.ReproEvent>, now_ms: i64) -> Vec<protocol.ReproEvent> {
+    let out: Vec<protocol.ReproEvent> = []
+    for event in events {
+        if !event.secure && event.at_ms > 0 && event.at_ms >= now_ms - REPRO_WINDOW_MS && event.at_ms <= now_ms { out.push(event.clone()) }
+    }
+    let count = out.len()
+    if count > REPRO_KEPT { out.slice(count - REPRO_KEPT, count) } else { out }
+}
+
+priv fn status_since(status: protocol.TaskRunStatus, seen: u64) -> protocol.TaskRunStatus {
+    let out = status.clone()
+    let count = out.receipts.len()
+    out.receipts = out.receipts.slice(if seen < count { seen } else { count }, count)
+    out
+}
+
+fn record_repro_status(session: Session, status: protocol.TaskRunStatus) needs { std.sys.Clock } {
+    if status.receipts.is_empty() { return }
+    session.repro.with { mut g =>
+        let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+        let now_ms: i64 = if wall_ms > 0 { wall_ms } else { 1 }
+        for receipt in status.receipts {
+            if receipt.action != "fill_secret" { g.push(repro_event(receipt, now_ms)) }
+        }
+        g = repro_window(g, now_ms)
+    }
+}
+
+fn repro_snapshot(session: Session) -> Result<protocol.ReproPacket, Answer> needs { execution.OsBackend, execution.SurfacePolicy, std.sys.Clock } {
+    let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
+    let .Ok(tree) = observed else { return Result.Err(refusal(500, "observe failed")) }
+    if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+        return Result.Err(refusal_coded(403, "surface_denied", "surface denied by policy"))
+    }
+    let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+    let now_ms: i64 = if wall_ms > 0 { wall_ms } else { REPRO_FIXED_MS }
+    let events = repro_window(session.repro.with { mut g => g.clone() }, now_ms)
+    if events.is_empty() {
+        let redacted = safety.redact_snapshot(tree)
+        let clean = redacted.0.clone()
+        let title = repro_text(clean.window_title)
+        for node in tree.nodes {
+            if !node.secure { continue }
+            for private in [node.title.trim().clone(), (node.value ?? "").trim().clone()] {
+                if !private.is_empty() && clean.window_title.contains(private) { title = "[redacted]" }
+            }
+        }
+        events.push(protocol.ReproEvent {
+            at_ms: now_ms,
+            app_name: repro_text(clean.app_name),
+            target: title,
+            action: "observe",
+            observable: "observed ${clean.nodes.len()} nodes",
+            secure: false,
+        })
+    }
+    Result.Ok(protocol.ReproPacket { captured_at_ms: now_ms, events: events, screenshot: "", secure: false })
+}
+
 fn start_run(
     session: Session,
     req: protocol.TaskRunRequest,
@@ -114,6 +202,7 @@ fn start_run(
     kill_switch.reset()
     let status = runtime.run_task_managed(req, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions)
     merge_promoted(session, config, req.goal, before, cache, status.receipts)
+    record_repro_status(session, status)
     status
 }
 
@@ -129,6 +218,7 @@ fn resume_run(
     let cache = before.clone()
     let status = runtime.resume_task_managed(cont, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions)
     merge_promoted(session, config, cont.req.goal, before, cache, status.receipts)
+    record_repro_status(session, status_since(status, cont.receipts.len()))
     status
 }
 
@@ -160,6 +250,7 @@ fn decide_run(
         runtime.reject_approval(pending)
     }
     status.mode = mode
+    record_repro_status(session, status_since(status, pending.receipts.len()))
     if !pending.terminal && body.approve && status.state == .Completed && mode != .DryRun {
         if saved is .Some(cont) {
             let next_step = pending.step_index + 1

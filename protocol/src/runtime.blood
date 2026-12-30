@@ -149,6 +149,26 @@ pub struct TaskRunRequest {
     pub vision: bool = false,
     pub non_interactive: bool = false,
     pub scripted_actions: Vec<ActionCommand> = [],
+    @std.Json(omit_empty: true) pub screenshot_dir: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReproEvent {
+    pub at_ms: i64,
+    pub app_name: str = "",
+    pub target: str = "",
+    pub action: str = "",
+    pub value: str = "",
+    pub observable: str = "",
+    pub secure: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReproPacket {
+    pub captured_at_ms: i64,
+    pub events: Vec<ReproEvent> = [],
+    pub screenshot: str = "",
+    pub secure: bool = false,
 }
 
 @derive(std.Eq, std.Show, std.Json)

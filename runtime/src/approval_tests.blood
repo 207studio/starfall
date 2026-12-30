@@ -104,6 +104,7 @@ priv fn run_flow_held(req: protocol.TaskRunRequest, steps: Vec<protocol.ActionCo
         engine.ScriptedPlanner(steps.clone()),
         MemoryEventSink(events),
         std.sys.Clock.Fixed,
+        std.sys.MemFs,
     } {
         let status = run_task_with_approvals(req, "run-a", locks, kill, DispatchShield.new(), mut cache, approvals, broker)
         queued = approvals.list().len()

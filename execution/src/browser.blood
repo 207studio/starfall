@@ -42,12 +42,16 @@ const send = (method, params = {}) => new Promise((resolve) => {
   pending.set(++serial, resolve);
   socket.send(JSON.stringify({ id: serial, method, params }));
 });
-const onElement = async (body) => {
+const onElement = async (body, waitMs = 0) => {
   const expression = `(() => { const el = document.querySelector(${JSON.stringify(action.selector)}); if (!el) return null; ${body} })()`;
-  const { result, exceptionDetails } = await send("Runtime.evaluate", { expression, returnByValue: true });
-  if (exceptionDetails) refuse("failed", exceptionDetails.exception?.description ?? exceptionDetails.text);
-  if (result.value == null) refuse("target_not_found", action.selector);
-  return result.value;
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const { result, exceptionDetails } = await send("Runtime.evaluate", { expression, returnByValue: true });
+    if (exceptionDetails) refuse("failed", exceptionDetails.exception?.description ?? exceptionDetails.text);
+    if (result.value != null) return result.value;
+    if (Date.now() >= deadline) refuse("target_not_found", action.selector);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 };
 if (action.kind === "navigate") {
   await send("Page.enable");
@@ -58,19 +62,32 @@ if (action.kind === "navigate") {
   const finished = !loaderId || await Promise.race([loaded, limit]);
   done(finished ? `navigated to ${action.url}` : `navigated to ${action.url}; still loading`);
 } else if (action.kind === "click_selector") {
-  const box = await onElement(`el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, visible: r.width > 0 && r.height > 0 };`);
+  const box = await onElement(`el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, visible: r.width > 0 && r.height > 0 };`, 2000);
   if (!box.visible) refuse("failed", `element is not visible: ${action.selector}`);
   const at = { x: box.x, y: box.y, button: "left", clickCount: 1 };
   await send("Input.dispatchMouseEvent", { type: "mousePressed", ...at });
   await send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at });
   done(`clicked ${action.selector}`);
 } else if (action.kind === "type_selector") {
-  const focused = await onElement(`el.focus(); return el === document.activeElement;`);
-  if (!focused) refuse("failed", `element cannot take focus: ${action.selector}`);
+  const problem = await onElement(`
+    if (el.disabled || el.readOnly) return "is not editable";
+    let field = el;
+    while (field.isContentEditable && field.parentElement?.isContentEditable) field = field.parentElement;
+    field.focus();
+    if (field !== document.activeElement) return "cannot take focus";
+    if (${action.clear === true}) {
+      if (field.isContentEditable) getSelection().selectAllChildren(field);
+      else field.select?.();
+    }
+    return "";
+  `, 2000);
+  if (problem) refuse("failed", `element ${problem}: ${action.selector}`);
   await send("Input.insertText", { text: action.text });
   done(`typed into ${action.selector}`);
 } else if (action.kind === "read_text") {
-  done(await onElement(`return String(el.value ?? el.innerText ?? el.textContent ?? "").slice(0, 65536);`));
+  const out = await onElement(`if (String(el.type ?? "").toLowerCase() === "password") return { denied: true }; return { text: String(el.value ?? el.innerText ?? el.textContent ?? "").slice(0, 65536) };`);
+  if (out.denied) refuse("permission_denied", "cannot read password field");
+  done(out.text);
 } else {
   refuse("unsupported", String(action.kind));
 }

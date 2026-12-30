@@ -288,6 +288,100 @@ void bridge() {
     CHECK(quote_json("a\"\n<") == "\"a\\\"\\u000a\\u003c\"");
 }
 
+void requests() {
+    for (const char* good : {"/api/", "/api/state", "/api/chat", "/api/attachments?name=a%20b.png&x=1", "/api/a.b/c~d"})
+        CHECK(is_valid_constellation_path(good));
+    for (const char* bad : {"", "/", "/api", "api/state", "/API/state", " /api/state", "/v1/api/", "http://127.0.0.1/api/", "/api/../etc",
+                            "/api/a..b", "/api/..", "/api/a b", "/api/a\tb", "/api/a\r\nHost: x", "/api/a\x01", "/api/a\x7F",
+                            "/api/\xED\x82\xA4", "/api/a#b", "/api/a\\b"})
+        CHECK(!is_valid_constellation_path(bad));
+    CHECK(!is_valid_constellation_path(std::string("/api/a\0b", 8)));
+
+    std::string method;
+    CHECK(normalize_http_method("", method) && method == "GET");
+    const std::pair<const char*, const char*> methods[] = {{"GET", "GET"}, {"get", "GET"}, {"Post", "POST"}, {"put", "PUT"},
+                                                           {"pAtCh", "PATCH"}, {"delete", "DELETE"}, {"head", "HEAD"}};
+    for (const auto& m : methods) CHECK(normalize_http_method(m.first, method) && method == m.second);
+    for (const char* bad : {" ", "GET ", " GET", "OPTIONS", "TRACE", "CONNECT", "GE", "GETS", "POST\r\n", "G\xC3\x89T"})
+        CHECK(!normalize_http_method(bad, method));
+    CHECK(!normalize_http_method(std::string("GET\0", 4), method));
+
+    CHECK(parse_port_or_default("4207", 1) == 4207 && parse_port_or_default("1") == 1 && parse_port_or_default("65535") == 65535);
+    CHECK(parse_port_or_default("") == 4207 && parse_port_or_default("", 9) == 9);
+    for (const char* bad : {"0", "65536", "99999", "04207", "abc", "42a7", "-1", "+80", " 4207", "4207 ", "4207.0", "100000", "4294971503",
+                            "99999999999999999999"})
+        CHECK(parse_port_or_default(bad) == 4207 && parse_port_or_default(bad, 7) == 7);
+
+    CHECK(percent_encode_component("").empty() && percent_encode_component("AZaz09") == "AZaz09");
+    CHECK(percent_encode_component("region-1.png") == "region%2D1%2Epng");
+    CHECK(percent_encode_component(" /?&=%#+_~") == "%20%2F%3F%26%3D%25%23%2B%5F%7E");
+    CHECK(percent_encode_component("\xED\x82\xA4\xEC\x9C\x84.png") == "%ED%82%A4%EC%9C%84%2Epng");
+    CHECK(percent_encode_component("\xF0\x9F\x8C\x9F") == "%F0%9F%8C%9F");
+    CHECK(percent_encode_component(std::string("a\0\n", 3)) == "a%00%0A");
+}
+
+void origins() {
+    struct Case {
+        const char* origin;
+        const char* host;
+        std::uint16_t port;
+    };
+    const Case cases[] = {{"http://127.0.0.1:4317", "127.0.0.1", 4317}, {"http://127.0.0.1", "127.0.0.1", 80},
+                          {"http://localhost", "localhost", 80},        {"http://localhost:65535", "localhost", 65535},
+                          {"http://localhost:80", "localhost", 80},     {"http://[::1]:4317", "::1", 4317},
+                          {"http://[::1]", "::1", 80},                  {"http://[::1]:1", "::1", 1}};
+    for (const Case& c : cases) {
+        std::string host;
+        std::uint16_t port = 0;
+        CHECK(parse_loopback_host_port(c.origin, host, port) && host == c.host && port == c.port);
+    }
+    std::string host;
+    std::uint16_t port = 0;
+    for (const char* bad : {"", "127.0.0.1:4317", "https://127.0.0.1", "http://", "http://evil.example", "http://127.0.0.1.evil.example",
+                            "http://127.0.0.2", "http://0.0.0.0:4317", "http://[::2]:1", "http://[::1", "http://::1", "http://[::1]4317",
+                            "http://127.0.0.1:", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:04317",
+                            "http://127.0.0.1:abc", "http://127.0.0.1:4317/", "http://localhost/a", "http://localhost?q", "http://localhost#a",
+                            "http://localhost@evil.example", "http://localhost:1@evil.example", "http://local host"})
+        CHECK(!parse_loopback_host_port(bad, host, port));
+}
+
+void replies() {
+    const std::string head = "window.__starfallBridgeReply && window.__starfallBridgeReply(";
+    CHECK(bridge_reply_script(7, true, 200, "{\"ok\":true}") == head + "7,true,200,\"{\\\"ok\\\":true}\")");
+    CHECK(bridge_reply_script(1, false, 0, "{}") == head + "1,false,0,\"{}\")");
+    CHECK(bridge_reply_script(9007199254740991LL, false, 503, "") == head + "9007199254740991,false,503,\"\")");
+    CHECK(bridge_reply_script(-1, true, 204, "\\\n</script>") == head + "-1,true,204,\"\\\\\\u000a\\u003c/script>\")");
+    CHECK(bridge_reply_script(2, true, 200, "\xED\x82\xA4") == head + "2,true,200,\"\xED\x82\xA4\")");
+    CHECK(is_utf8("") && is_utf8("a\xED\x82\xA4\xF0\x9F\x8C\x9F"));
+    for (const char* bad : {"\xFF", "a\x80", "\xED\x82", "\xC0\x80", "\xED\xA0\x80"}) CHECK(!is_utf8(bad));
+}
+
+void picking() {
+    PickedTarget t;
+    CHECK(parse_cursor_target(R"({"app_name":"A\"","window_id":42,"window_title":"W","title":"T","role":"button","bounds":{"x":-5,"y":6,"w":70,"h":80},"secure":false})", t));
+    CHECK(t.app_name == "A\"" && t.window_id == 42 && t.window_title == "W" && t.title == "T" && t.role == "button");
+    CHECK(t.x == -5 && t.y == 6 && t.w == 70 && t.h == 80);
+    t.observed_at_ms = 1700000000123LL;
+    const std::string one = R"({"kind":"element","app_name":"A\"","window_id":42,"window_title":"W","title":"T","role":"button","bounds":{"x":-5,"y":6,"w":70,"h":80},"observed_at_ms":1700000000123})";
+    CHECK(picked_targets_json({}) == "[]" && picked_targets_json({t}) == "[" + one + "]");
+    CHECK(picked_targets_json({t, t}) == "[" + one + "," + one + "]");
+    CHECK(matches_picked_target({t}, {-5, 6, 70, 80}) && !matches_picked_target({}, {-5, 6, 70, 80}));
+    for (const Rect& r : {Rect{-4, 6, 70, 80}, Rect{-5, 7, 70, 80}, Rect{-5, 6, 71, 80}, Rect{-5, 6, 70, 81}})
+        CHECK(!matches_picked_target({t}, r));
+    CHECK(parse_cursor_target(R"({"context":{"bounds":{"x":1,"y":2,"w":3,"h":4}}})", t) && t.x == 1 && t.h == 4);
+    CHECK(t.app_name.empty() && t.window_id == 0 && t.observed_at_ms == 0);
+    CHECK(parse_cursor_target(R"({"context":null,"bounds":{"x":9,"y":2,"w":3,"h":4},"secure":null})", t) && t.x == 9);
+    for (const char* bad : {"", "[]", "null", "{}", R"({"bounds":null})", R"({"bounds":{"x":1,"y":2,"w":0,"h":4}})",
+                            R"({"bounds":{"x":1,"y":2,"w":3,"h":0}})", R"({"bounds":{"x":1,"y":2,"w":-3,"h":4}})",
+                            R"({"bounds":{"x":1.5,"y":2,"w":3,"h":4}})", R"({"bounds":{"x":"1","y":2,"w":3,"h":4}})",
+                            R"({"bounds":{"x":1,"y":2,"w":3}})", R"({"bounds":{"x":1,"y":2,"w":3,"h":4},"secure":true})",
+                            R"({"bounds":{"x":1,"y":2,"w":3,"h":4},"secure":1})",
+                            R"({"context":{"secure":true,"bounds":{"x":1,"y":2,"w":3,"h":4}}})",
+                            R"({"context":{},"bounds":{"x":1,"y":2,"w":3,"h":4}})"})
+        CHECK(!parse_cursor_target(bad, t));
+    CHECK(t.x == 9);
+}
+
 }
 
 int main() {
@@ -301,6 +395,10 @@ int main() {
     wrapping();
     geometry();
     bridge();
+    requests();
+    origins();
+    replies();
+    picking();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

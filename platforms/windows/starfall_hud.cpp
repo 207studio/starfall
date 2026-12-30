@@ -1,12 +1,31 @@
 #include <windows.h>
 #include <objbase.h>
+#include <objidl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <uiautomation.h>
+#include <winhttp.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
+namespace Gdiplus {
+using std::max;
+using std::min;
+}
+#include <gdiplus.h>
 #include "WebView2.h"
 #include "overlay_core.h"
 #include "win_util.h"
@@ -22,46 +41,7 @@ constexpr wchar_t kDragScript[] =
     L"chrome.webview.postMessage({id:0,method:'window.drag'})});";
 
 constexpr char kBridgeScript[] = R"JS(
-let picked = [], timer = 0, turn = 0;
-const show = (preview) => window.__starfallTargets && window.__starfallTargets(picked.slice(), preview);
-const cancel = () => {
-  if (!timer) return false;
-  clearTimeout(timer);
-  timer = 0;
-  turn += 1;
-  show(false);
-  return true;
-};
-const pick = async (mine) => {
-  try {
-    const res = await fetch('/v1/starfall/cursor-context', { cache: 'no-store' });
-    const data = await res.json();
-    const found = data.context || data;
-    if (mine !== turn) return;
-    if (res.ok && found.bounds && !found.secure) {
-      const { app_name, window_id, window_title, title, role, bounds } = found;
-      picked.push({ kind: 'element', app_name, window_id, window_title, title, role, bounds, observed_at_ms: Date.now() });
-    }
-  } catch {}
-  if (mine !== turn) return;
-  timer = 0;
-  show(false);
-};
 window.webkit = { messageHandlers: { starfallHud: { postMessage(m) {
-  if (m.op === 'pickTarget' || m.op === 'pickRegion') {
-    if (timer) return;
-    show(true);
-    timer = setTimeout(pick, 3000, ++turn);
-    return;
-  }
-  if (m.op === 'constellation' || m.op === 'captureUpload') {
-    setTimeout(() => window.__starfallBridgeReply && window.__starfallBridgeReply(m.id, false, 0, '{}'));
-    return;
-  }
-  if (m.op === 'restoreFocus' && cancel()) return;
-  if (m.op === 'setBusy' && m.busy) cancel();
-  if (m.op === 'removeTarget') picked.splice(m.index, 1);
-  if (m.op === 'clearTargets') picked = [];
   chrome.webview.postMessage({ id: 0, method: 'hud.bridge', params: m });
 } } } };
 )JS";
@@ -118,6 +98,11 @@ private:
 
 constexpr UINT kToggleMessage = WM_APP + 7;
 constexpr UINT kInterveneMessage = WM_APP + 8;
+constexpr UINT kBridgeReplyMessage = WM_APP + 9;
+constexpr UINT_PTR kPickTimer = 1;
+constexpr UINT kPickDelay = 3000;
+constexpr std::size_t kReplyLimit = 8 * 1024 * 1024;
+constexpr double kSafeInteger = 9007199254740991.0;
 
 HWND g_window = nullptr;
 bool g_chord_latched = false;
@@ -310,6 +295,451 @@ void set_running(bool running) {
     }
 }
 
+std::string environment(const wchar_t* name) {
+    const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+    if (!size) return std::string();
+    std::wstring value(size, L'\0');
+    const DWORD copied = GetEnvironmentVariableW(name, &value[0], size);
+    return copied < size ? sfw::narrow(value.c_str()) : std::string();
+}
+
+struct BridgeJob {
+    std::atomic<bool> cancelled{false};
+    HINTERNET request = nullptr;
+};
+using JobRef = std::shared_ptr<BridgeJob>;
+
+struct Worker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+};
+
+std::mutex g_bridge_mutex;
+std::map<long long, JobRef> g_bridge_jobs;
+std::deque<std::function<void()>> g_ui_tasks;
+std::vector<Worker> g_workers;
+std::vector<sfo::PickedTarget> g_picked_targets;
+bool g_picking = false;
+JobRef g_pick_job;
+
+void run_script(const std::string& script) {
+    if (g_view) g_view->ExecuteScript(sfw::widen(script).c_str(), nullptr);
+}
+
+void post_task(std::function<void()> task) {
+    {
+        const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+        g_ui_tasks.push_back(std::move(task));
+    }
+    PostMessageW(g_window, kBridgeReplyMessage, 0, 0);
+}
+
+void run_tasks() {
+    std::deque<std::function<void()>> tasks;
+    {
+        const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+        tasks.swap(g_ui_tasks);
+    }
+    for (const auto& task : tasks) task();
+}
+
+bool spawn(std::function<void()> work) {
+    for (auto worker = g_workers.begin(); worker != g_workers.end();) {
+        if (!*worker->done) {
+            ++worker;
+            continue;
+        }
+        worker->thread.join();
+        worker = g_workers.erase(worker);
+    }
+    const auto done = std::make_shared<std::atomic<bool>>(false);
+    try {
+        std::thread thread([work = std::move(work), done] {
+            work();
+            *done = true;
+        });
+        g_workers.push_back({std::move(thread), done});
+    } catch (const std::system_error&) {
+        return false;
+    }
+    return true;
+}
+
+void join_workers() {
+    for (Worker& worker : g_workers) worker.thread.join();
+    g_workers.clear();
+}
+
+void close_request(BridgeJob& job) {
+    if (job.request) WinHttpCloseHandle(job.request);
+    job.request = nullptr;
+}
+
+void cancel_job(BridgeJob& job) {
+    const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+    job.cancelled = true;
+    close_request(job);
+}
+
+void cancel_bridge(long long id) {
+    JobRef job;
+    {
+        const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+        const auto found = g_bridge_jobs.find(id);
+        if (found == g_bridge_jobs.end()) return;
+        job = found->second;
+        g_bridge_jobs.erase(found);
+    }
+    cancel_job(*job);
+}
+
+JobRef begin_job(long long id) {
+    cancel_bridge(id);
+    const JobRef job = std::make_shared<BridgeJob>();
+    const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+    g_bridge_jobs[id] = job;
+    return job;
+}
+
+bool finish_job(long long id, const JobRef& job) {
+    const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+    const auto found = g_bridge_jobs.find(id);
+    if (found == g_bridge_jobs.end() || found->second != job) return false;
+    g_bridge_jobs.erase(found);
+    return !job->cancelled;
+}
+
+struct HttpCall {
+    std::string host;
+    std::uint16_t port = 0;
+    std::string method, path;
+    const wchar_t* headers = nullptr;
+    std::string body;
+    int timeout_ms = 15000;
+};
+
+struct HttpResult {
+    bool ok = false;
+    int status = 0;
+    std::string text = "{}";
+};
+
+struct HttpSignal {
+    HANDLE progress = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE closed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::atomic<DWORD> status{0};
+    std::atomic<DWORD> size{0};
+    std::vector<char> buffer = std::vector<char>(65536);
+
+    HttpSignal() = default;
+    HttpSignal(const HttpSignal&) = delete;
+    HttpSignal& operator=(const HttpSignal&) = delete;
+    ~HttpSignal() {
+        if (progress) CloseHandle(progress);
+        if (closed) CloseHandle(closed);
+    }
+};
+
+struct HttpCloser {
+    void operator()(void* handle) const { WinHttpCloseHandle(handle); }
+};
+using HttpHandle = std::unique_ptr<void, HttpCloser>;
+
+void CALLBACK http_event(HINTERNET, DWORD_PTR context, DWORD status, LPVOID, DWORD size) {
+    auto* signal = reinterpret_cast<HttpSignal*>(context);
+    if (!signal || status == WINHTTP_CALLBACK_STATUS_HANDLE_CREATED) return;
+    if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+        SetEvent(signal->closed);
+        return;
+    }
+    signal->size = size;
+    signal->status = status;
+    SetEvent(signal->progress);
+}
+
+bool arm(HINTERNET request, HttpSignal& signal, int timeout_ms) {
+    DWORD_PTR context = reinterpret_cast<DWORD_PTR>(&signal);
+    DWORD headers_timeout = static_cast<DWORD>(timeout_ms);
+    if (!WinHttpSetTimeouts(request, timeout_ms, timeout_ms, timeout_ms, timeout_ms) ||
+        !WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &headers_timeout, sizeof(headers_timeout)) ||
+        !WinHttpSetOption(request, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)))
+        return false;
+    const auto previous =
+        WinHttpSetStatusCallback(request, http_event, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0);
+    return reinterpret_cast<INT_PTR>(previous) != -1;
+}
+
+template <class Call>
+bool with_request(BridgeJob& job, Call call) {
+    const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+    return job.request && call(job.request);
+}
+
+template <class Call>
+bool advance(BridgeJob& job, HttpSignal& signal, DWORD expected, Call call) {
+    signal.status = 0;
+    if (!with_request(job, call)) return false;
+    const HANDLE events[] = {signal.progress, signal.closed};
+    WaitForMultipleObjects(2, events, FALSE, INFINITE);
+    return signal.status == expected;
+}
+
+void exchange(BridgeJob& job, HttpSignal& signal, const HttpCall& call, HttpResult& out) {
+    const DWORD header_length = call.headers ? static_cast<DWORD>(-1) : 0;
+    const DWORD length = static_cast<DWORD>(call.body.size());
+    void* const body = length ? const_cast<char*>(call.body.data()) : nullptr;
+    if (!advance(job, signal, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, [&](HINTERNET request) {
+            return WinHttpSendRequest(request, call.headers, header_length, body, length, length, 0) != FALSE;
+        }))
+        return;
+    if (!advance(job, signal, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+                 [](HINTERNET request) { return WinHttpReceiveResponse(request, nullptr) != FALSE; }))
+        return;
+    DWORD status = 0, size = sizeof(status);
+    if (!with_request(job, [&](HINTERNET request) {
+            return WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                                       &status, &size, WINHTTP_NO_HEADER_INDEX) != FALSE;
+        }))
+        return;
+    out.status = static_cast<int>(status);
+    std::string text;
+    for (;;) {
+        if (!advance(job, signal, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, [&](HINTERNET request) {
+                return WinHttpReadData(request, signal.buffer.data(), static_cast<DWORD>(signal.buffer.size()), nullptr) != FALSE;
+            }))
+            return;
+        const std::size_t count = signal.size;
+        if (!count) break;
+        if (count > kReplyLimit - text.size()) return;
+        text.append(signal.buffer.data(), count);
+    }
+    out.ok = status >= 200 && status < 300;
+    if (sfo::is_utf8(text)) out.text = std::move(text);
+}
+
+HttpResult perform(BridgeJob& job, const HttpCall& call) {
+    HttpResult out;
+    if (job.cancelled || call.body.size() > MAXLONG) return out;
+    const HttpHandle session(
+        WinHttpOpen(L"Starfall", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
+    if (!session) return out;
+    const HttpHandle connection(WinHttpConnect(session.get(), sfw::widen(call.host).c_str(), call.port, 0));
+    if (!connection) return out;
+    HttpSignal signal;
+    HttpHandle request(WinHttpOpenRequest(connection.get(), sfw::widen(call.method).c_str(), sfw::widen(call.path).c_str(), nullptr,
+                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0));
+    if (!request || !signal.progress || !signal.closed || !arm(request.get(), signal, call.timeout_ms)) return out;
+    {
+        const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+        if (!job.cancelled) job.request = request.release();
+    }
+    if (request) {
+        request.reset();
+    } else {
+        exchange(job, signal, call, out);
+        const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+        close_request(job);
+    }
+    WaitForSingleObject(signal.closed, INFINITE);
+    return out;
+}
+
+void fail_bridge(long long id) {
+    run_script(sfo::bridge_reply_script(id, false, 0, "{}"));
+}
+
+void deliver(long long id, const JobRef& job, const HttpResult& result) {
+    if (job->cancelled) return;
+    post_task([id, job, result] {
+        if (finish_job(id, job)) run_script(sfo::bridge_reply_script(id, result.ok, result.status, result.text));
+    });
+}
+
+void start_job(long long id, std::function<HttpResult(BridgeJob&)> work) {
+    const JobRef job = begin_job(id);
+    if (!spawn([id, job, work = std::move(work)] { deliver(id, job, work(*job)); }) && finish_job(id, job)) fail_bridge(id);
+}
+
+HttpCall constellation_call(const std::string& method, const std::string& path, int timeout_ms) {
+    HttpCall call;
+    call.host = "127.0.0.1";
+    call.port = sfo::parse_port_or_default(environment(L"CONSTELLATION_PORT"), 4207);
+    call.method = method;
+    call.path = path;
+    call.timeout_ms = timeout_ms;
+    return call;
+}
+
+void constellation(long long id, const Json& params) {
+    std::string path, raw, method;
+    sfo::read::text(params.get("path"), path);
+    sfo::read::text(params.get("method"), raw);
+    if (!sfo::is_valid_constellation_path(path) || !sfo::normalize_http_method(raw, method)) {
+        fail_bridge(id);
+        return;
+    }
+    HttpCall call = constellation_call(method, path, path == "/api/chat" ? 120000 : 15000);
+    if (method != "GET" && sfo::read::text(params.get("body"), call.body)) call.headers = L"Content-Type: application/json";
+    start_job(id, [call = std::move(call)](BridgeJob& job) { return perform(job, call); });
+}
+
+class GdiplusSession {
+public:
+    GdiplusSession() {
+        const Gdiplus::GdiplusStartupInput startup;
+        started = Gdiplus::GdiplusStartup(&token, &startup, nullptr) == Gdiplus::Ok;
+    }
+    GdiplusSession(const GdiplusSession&) = delete;
+    GdiplusSession& operator=(const GdiplusSession&) = delete;
+    ~GdiplusSession() {
+        if (started) Gdiplus::GdiplusShutdown(token);
+    }
+    explicit operator bool() const { return started; }
+
+private:
+    ULONG_PTR token = 0;
+    bool started = false;
+};
+
+std::string encode_png(int width, int height, void* pixels) {
+    static const CLSID png = {0x557CF406, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x1E}};
+    static std::mutex gdiplus_mutex;
+    const std::lock_guard<std::mutex> lock(gdiplus_mutex);
+    std::string out;
+    const GdiplusSession session;
+    IStream* stream = nullptr;
+    if (!session || FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return out;
+    {
+        Gdiplus::Bitmap image(width, height, width * 4, PixelFormat32bppRGB, static_cast<BYTE*>(pixels));
+        STATSTG stat{};
+        HGLOBAL memory = nullptr;
+        if (image.Save(stream, &png, nullptr) == Gdiplus::Ok && SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) &&
+            SUCCEEDED(GetHGlobalFromStream(stream, &memory))) {
+            if (const auto* bytes = static_cast<const char*>(GlobalLock(memory))) {
+                out.assign(bytes, static_cast<std::size_t>(stat.cbSize.QuadPart));
+                GlobalUnlock(memory);
+            }
+        }
+    }
+    stream->Release();
+    return out;
+}
+
+std::string capture_png(const sfo::Rect& area) {
+    std::string out;
+    if (area.w > 32767 || area.h > 32767) return out;
+    const int width = static_cast<int>(area.w), height = static_cast<int>(area.h);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    const HDC screen = GetDC(nullptr);
+    if (!screen) return out;
+    const HDC memory = CreateCompatibleDC(screen);
+    void* pixels = nullptr;
+    const HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (memory && bitmap && pixels) {
+        const HGDIOBJ previous = SelectObject(memory, bitmap);
+        const bool copied = BitBlt(memory, 0, 0, width, height, screen, area.x, area.y, SRCCOPY | CAPTUREBLT) != FALSE;
+        GdiFlush();
+        SelectObject(memory, previous);
+        if (copied) out = encode_png(width, height, pixels);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (memory) DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    return out;
+}
+
+void capture_upload(long long id, const Json& params) {
+    sfo::Rect area;
+    std::string name = "region.png";
+    sfo::read::text(params.get("name"), name);
+    if (!sfo::read::rect(params, area) || area.w <= 1 || area.h <= 1 || !(g_agent_busy || g_agent_running) || !IsWindowVisible(g_window) ||
+        !sfo::matches_picked_target(g_picked_targets, area)) {
+        fail_bridge(id);
+        return;
+    }
+    HttpCall call = constellation_call("POST", "/api/attachments?name=" + sfo::percent_encode_component(name), 20000);
+    call.headers = L"Content-Type: image/png";
+    start_job(id, [call = std::move(call), area](BridgeJob& job) {
+        HttpCall upload = call;
+        if (!job.cancelled) upload.body = capture_png(area);
+        return upload.body.empty() ? HttpResult() : perform(job, upload);
+    });
+}
+
+void push_targets(bool preview) {
+    run_script("window.__starfallTargets && window.__starfallTargets(" + sfo::picked_targets_json(g_picked_targets) + "," +
+               (preview ? "true" : "false") + ")");
+}
+
+void end_pick() {
+    g_pick_job.reset();
+    g_picking = false;
+    push_targets(false);
+}
+
+bool cancel_pick(bool announce) {
+    if (!g_picking) return false;
+    KillTimer(g_window, kPickTimer);
+    if (g_pick_job) cancel_job(*g_pick_job);
+    g_pick_job.reset();
+    g_picking = false;
+    if (announce) push_targets(false);
+    return true;
+}
+
+void begin_pick() {
+    if (g_picking) return;
+    g_picking = true;
+    push_targets(true);
+    if (!SetTimer(g_window, kPickTimer, kPickDelay, nullptr)) end_pick();
+}
+
+void resolve_pick() {
+    KillTimer(g_window, kPickTimer);
+    if (!g_picking || g_pick_job) return;
+    HttpCall call;
+    call.method = "GET";
+    call.path = "/v1/starfall/cursor-context";
+    if (!sfo::parse_loopback_host_port(g_origin, call.host, call.port)) {
+        end_pick();
+        return;
+    }
+    const JobRef job = std::make_shared<BridgeJob>();
+    g_pick_job = job;
+    const bool started = spawn([job, call] {
+        const HttpResult result = perform(*job, call);
+        sfo::PickedTarget target;
+        const bool found = result.ok && result.status == 200 && sfo::parse_cursor_target(result.text, target);
+        target.observed_at_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if (job->cancelled) return;
+        post_task([job, found, target] {
+            if (g_pick_job != job) return;
+            if (found) g_picked_targets.push_back(target);
+            end_pick();
+        });
+    });
+    if (!started) end_pick();
+}
+
+void reset_bridge() {
+    cancel_pick(false);
+    std::map<long long, JobRef> jobs;
+    {
+        const std::lock_guard<std::mutex> lock(g_bridge_mutex);
+        jobs.swap(g_bridge_jobs);
+    }
+    for (const auto& entry : jobs) cancel_job(*entry.second);
+    g_picked_targets.clear();
+    g_agent_busy = false;
+}
+
 bool handle_bridge(const Json& params) {
     std::string op;
     if (!sfo::read::text(params.get("op"), op)) return false;
@@ -317,10 +747,30 @@ bool handle_bridge(const Json& params) {
         const Json* v = params.get(key);
         return v && v->type == Json::Bool && v->boolean;
     };
-    if (op == "restoreFocus") ShowWindow(g_window, SW_HIDE);
-    else if (op == "setRunning") set_running(flag("running"));
-    else if (op == "setBusy") g_agent_busy = flag("busy");
-    else return op == "cancelBridge" || op == "clearTargets" || op == "removeTarget";
+    double number = 0;
+    if (op == "constellation" || op == "captureUpload" || op == "cancelBridge") {
+        if (!sfo::read::integer(params.get("id"), -kSafeInteger, kSafeInteger, number)) return false;
+        const long long id = static_cast<long long>(number);
+        if (op == "constellation") constellation(id, params);
+        else if (op == "captureUpload") capture_upload(id, params);
+        else cancel_bridge(id);
+    } else if (op == "pickTarget" || op == "pickRegion") {
+        begin_pick();
+    } else if (op == "restoreFocus") {
+        if (!cancel_pick(true)) ShowWindow(g_window, SW_HIDE);
+    } else if (op == "removeTarget") {
+        if (!sfo::read::integer(params.get("index"), 0, static_cast<double>(g_picked_targets.size()) - 1, number)) return false;
+        g_picked_targets.erase(g_picked_targets.begin() + static_cast<std::ptrdiff_t>(number));
+    } else if (op == "clearTargets") {
+        g_picked_targets.clear();
+    } else if (op == "setRunning") {
+        set_running(flag("running"));
+    } else if (op == "setBusy") {
+        g_agent_busy = flag("busy");
+        if (g_agent_busy) cancel_pick(true);
+    } else {
+        return false;
+    }
     return true;
 }
 
@@ -393,14 +843,6 @@ void notice(const wchar_t* text) {
     InvalidateRect(g_window, nullptr, TRUE);
 }
 
-std::string environment(const wchar_t* name) {
-    const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
-    if (!size) return std::string();
-    std::wstring value(size, L'\0');
-    const DWORD copied = GetEnvironmentVariableW(name, &value[0], size);
-    return copied < size ? sfw::narrow(value.c_str()) : std::string();
-}
-
 std::wstring bridge_script() {
     const std::string secret = environment(L"STARFALL_SECRET");
     std::string script = "if (window.top === window && location.origin === " + sfo::quote_json(g_origin) + ") {\n";
@@ -447,8 +889,12 @@ void attach(ICoreWebView2Controller* controller) {
                 if (FAILED(args->get_Uri(&uri))) return S_OK;
                 const std::string url = take(uri);
                 const bool fallback = g_falling_back && url.compare(0, 5, "data:") == 0;
-                if (!fallback && !sfo::same_origin(url, g_origin)) args->put_Cancel(TRUE);
-                else set_running(false);
+                if (!fallback && !sfo::same_origin(url, g_origin)) {
+                    args->put_Cancel(TRUE);
+                    return S_OK;
+                }
+                set_running(false);
+                reset_bridge();
                 return S_OK;
             }),
         &token);
@@ -585,6 +1031,13 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             if (g_view) g_view->ExecuteScript(sfw::widen(script).c_str(), nullptr);
             return 0;
         }
+        case kBridgeReplyMessage:
+            run_tasks();
+            return 0;
+        case WM_TIMER:
+            if (wparam != kPickTimer) return DefWindowProcW(window, message, wparam, lparam);
+            resolve_pick();
+            return 0;
         case WM_SIZE:
             fit();
             return 0;
@@ -611,6 +1064,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         }
         case WM_DESTROY:
             set_running(false);
+            reset_bridge();
             if (g_controller) g_controller->Close();
             PostQuitMessage(0);
             return 0;
@@ -669,6 +1123,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&message);
     }
     if (hook) UnhookWindowsHookEx(hook);
+    reset_bridge();
+    join_workers();
     if (g_view) g_view->Release();
     if (g_controller) g_controller->Release();
     CoUninitialize();

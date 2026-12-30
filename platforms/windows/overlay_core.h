@@ -921,4 +921,127 @@ inline std::string quote_json(const std::string& s) {
     return out + '"';
 }
 
+inline bool is_valid_constellation_path(const std::string& path) {
+    if (path.compare(0, 5, "/api/") != 0 || path.find("..") != std::string::npos) return false;
+    for (const char c : path) {
+        const auto b = static_cast<unsigned char>(c);
+        if (b <= 0x20 || b >= 0x7F || c == '#' || c == '\\') return false;
+    }
+    return true;
+}
+
+inline bool normalize_http_method(const std::string& raw, std::string& out) {
+    std::string upper = raw.empty() ? std::string("GET") : raw;
+    for (char& c : upper)
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    for (const char* known : {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}) {
+        if (upper != known) continue;
+        out = upper;
+        return true;
+    }
+    return false;
+}
+
+inline std::uint16_t parse_port_or_default(const std::string& raw, std::uint16_t fallback = 4207) {
+    if (raw.empty() || raw.size() > 5 || raw[0] == '0') return fallback;
+    std::uint32_t port = 0;
+    for (const char c : raw) {
+        if (c < '0' || c > '9') return fallback;
+        port = port * 10 + static_cast<std::uint32_t>(c - '0');
+    }
+    return port <= 65535 ? static_cast<std::uint16_t>(port) : fallback;
+}
+
+inline std::string percent_encode_component(const std::string& raw) {
+    static const char* const hex = "0123456789ABCDEF";
+    std::string out;
+    for (const char c : raw) {
+        const auto b = static_cast<unsigned char>(c);
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            out += c;
+        } else {
+            out += '%';
+            out += hex[b >> 4];
+            out += hex[b & 15];
+        }
+    }
+    return out;
+}
+
+inline bool parse_loopback_host_port(const std::string& origin, std::string& host, std::uint16_t& port) {
+    if (!is_loopback_url(origin) || origin.find_first_of("/?#", 7) != std::string::npos) return false;
+    const std::string authority = origin.substr(7);
+    const bool bracketed = authority[0] == '[';
+    const std::size_t end = bracketed ? authority.find(']') : authority.find(':');
+    const std::size_t colon = authority.find(':', bracketed ? end : 0);
+    host = bracketed ? authority.substr(1, end - 1) : authority.substr(0, end);
+    port = colon == std::string::npos ? std::uint16_t{80} : parse_port_or_default(authority.substr(colon + 1), 80);
+    return true;
+}
+
+inline std::string bridge_reply_script(long long id, bool ok, int status, const std::string& text) {
+    return "window.__starfallBridgeReply && window.__starfallBridgeReply(" + std::to_string(id) + "," + (ok ? "true" : "false") + "," +
+           std::to_string(status) + "," + quote_json(text) + ")";
+}
+
+inline bool is_utf8(const std::string& s) {
+    for (std::size_t i = 0; i < s.size();) {
+        const std::size_t n = utf8_length(s, i);
+        if (!n) return false;
+        i += n;
+    }
+    return true;
+}
+
+struct PickedTarget {
+    std::string app_name;
+    std::uint64_t window_id = 0;
+    std::string window_title, title, role;
+    std::int32_t x = 0, y = 0;
+    std::uint32_t w = 0, h = 0;
+    std::int64_t observed_at_ms = 0;
+};
+
+inline bool parse_cursor_target(const std::string& body, PickedTarget& out) {
+    Json root;
+    if (!JsonParser::parse(body, root)) return false;
+    const Json* context = root.get("context");
+    const Json& found = context && context->type == Json::Object ? *context : root;
+    const Json* secure = found.get("secure");
+    if (secure && secure->type != Json::Null && (secure->type != Json::Bool || secure->boolean)) return false;
+    const Json* bounds = found.get("bounds");
+    Rect rect;
+    if (!bounds || !read::rect(*bounds, rect) || !rect.w || !rect.h) return false;
+    PickedTarget target;
+    read::text(found.get("app_name"), target.app_name);
+    read::text(found.get("window_title"), target.window_title);
+    read::text(found.get("title"), target.title);
+    read::text(found.get("role"), target.role);
+    double window = 0;
+    if (read::integer(found.get("window_id"), 0, 9007199254740991.0, window)) target.window_id = static_cast<std::uint64_t>(window);
+    target.x = rect.x;
+    target.y = rect.y;
+    target.w = rect.w;
+    target.h = rect.h;
+    out = std::move(target);
+    return true;
+}
+
+inline std::string picked_targets_json(const std::vector<PickedTarget>& targets) {
+    std::string out = "[";
+    for (const PickedTarget& t : targets) {
+        if (out.size() > 1) out += ',';
+        out += "{\"kind\":\"element\",\"app_name\":" + quote_json(t.app_name) + ",\"window_id\":" + std::to_string(t.window_id) +
+               ",\"window_title\":" + quote_json(t.window_title) + ",\"title\":" + quote_json(t.title) + ",\"role\":" + quote_json(t.role) +
+               ",\"bounds\":{\"x\":" + std::to_string(t.x) + ",\"y\":" + std::to_string(t.y) + ",\"w\":" + std::to_string(t.w) +
+               ",\"h\":" + std::to_string(t.h) + "},\"observed_at_ms\":" + std::to_string(t.observed_at_ms) + "}";
+    }
+    return out + "]";
+}
+
+inline bool matches_picked_target(const std::vector<PickedTarget>& targets, const Rect& r) {
+    return std::any_of(targets.begin(), targets.end(),
+                       [&](const PickedTarget& t) { return t.x == r.x && t.y == r.y && t.w == r.w && t.h == r.h; });
+}
+
 }

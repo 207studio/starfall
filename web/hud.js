@@ -44,8 +44,12 @@
   let lastGoal = "";
   let slowTimer = 0;
   let stopping = null;
+  let stopSeq = 0;
+  let lastRunContext = null;
+  let seenEvents = null;
   let dismissedContext = "";
   let picking = false;
+  let activePickMode = null;
   let pickTimer = 0;
   let hovering = false;
   let cstlConnected = false;
@@ -141,9 +145,40 @@
 
   function wantsAntigravityTransfer(text) {
     const lower = text.toLowerCase();
-    const mentionsAg = lower.includes("안티그라비티") || lower.includes("antigravity");
+    const mentionsAg = ["안티그래비티", "안티그라비티", "antigravity"].some((k) => lower.includes(k));
     const mentionsMove = ["세션", "대화", "옮", "이관", "이동", "넘겨", "migrate", "transfer", "session"].some((k) => lower.includes(k));
     return mentionsAg && mentionsMove;
+  }
+
+  const utf8Length = (text) => encodeURIComponent(text).replace(/%../g, "x").length;
+
+  function targetsAnswer(targets) {
+    const clip = (value, limit = 200) => String(value || "").slice(0, limit);
+    const first = targets[0];
+    const rows = targets.map((t, i) => `${i + 1}. ${clip(targetLabel(t))} (${t.bounds.x},${t.bounds.y} ${t.bounds.w}x${t.bounds.h})`);
+    let encoded;
+    let shown = rows.length;
+    do {
+      const lines = rows.slice(0, shown);
+      if (shown < rows.length) lines.push(`... +${rows.length - shown} more`);
+      const summary = lines.join("\n");
+      encoded = JSON.stringify({
+        kind: "answer",
+        answer: summary,
+        context: {
+          secure: false,
+          app_name: clip(first.app_name),
+          window_id: first.window_id || 0,
+          window_title: clip(first.window_title),
+          role: clip(first.role || first.kind || "region", 40),
+          title: clip(first.title || targetLabel(first)),
+          value: summary,
+          bounds: first.bounds,
+        },
+      });
+      shown -= 1;
+    } while (shown > 0 && utf8Length(encoded) > 7500);
+    return encoded;
   }
 
   async function askConstellation(text, current, before) {
@@ -160,7 +195,7 @@
     }
     let peerSessions = [];
     if (wantsAntigravityTransfer(text)) {
-      progress("안티그라비티 세션 수집 중");
+      progress("안티그래비티 세션 수집 중");
       const peers = await api("peers").catch(() => []);
       if (current !== turn) return;
       if (Array.isArray(peers)) peerSessions = peers;
@@ -189,22 +224,7 @@
         target_computer: { id: targetComputer.id || "local", name: targetName, platform: targetComputer.platform || "" },
       });
     } else if (selectedTargets.length) {
-      const first = selectedTargets[0];
-      const summary = selectedTargets.map((t, i) => `${i + 1}. ${targetLabel(t)} (${t.bounds.x},${t.bounds.y} ${t.bounds.w}x${t.bounds.h})`).join("\n");
-      payload.starfallAnswer = JSON.stringify({
-        kind: "answer",
-        answer: summary,
-        context: {
-          secure: false,
-          app_name: first.app_name || "",
-          window_id: first.window_id || 0,
-          window_title: first.window_title || "",
-          role: first.role || first.kind || "region",
-          title: first.title || targetLabel(first),
-          value: summary,
-          bounds: first.bounds,
-        },
-      });
+      payload.starfallAnswer = targetsAnswer(selectedTargets);
     } else if (lastCursorContext) {
       payload.starfallAnswer = JSON.stringify({ kind: "answer", answer: "", context: lastCursorContext });
     }
@@ -241,6 +261,8 @@
     const options = body === undefined
       ? { cache: "no-store" }
       : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    const secret = window.STARFALL_SECRET;
+    if (options.headers && typeof secret === "string" && secret) options.headers["X-Starfall-Secret"] = secret;
     if (request && ["ask", "run", "observe", "events", "respond", "approve"].includes(path)) options.signal = request.signal;
     const res = await fetch(`${apiBase}/v1/starfall/${path}`, options);
     if (res.status === 204) return {};
@@ -314,7 +336,12 @@
     showWhisper(messages[err.status] || (err.status ? "요청을 처리하지 못했어요. 잠시 후 다시 시도해 주세요." : "연결하지 못했어요. 잠시 후 다시 시도해 주세요."), 6000);
   }
 
-  function present(data, current) {
+  function safeSummary(summary) {
+    const text = typeof summary === "string" ? summary.trim() : "";
+    return text.length <= 200 && /[가-힣]/.test(text) && !/[A-Za-z{}[\]`]/.test(text) ? text : "";
+  }
+
+  function present(data, current, asked = 0, finishedSeen = 0) {
     if (current !== turn) return;
     clearPrompts();
     const uncertain = data.receipts?.find(step => step.outcome === "uncertain");
@@ -325,7 +352,10 @@
       return;
     }
     if (data.state === "failed" || data.state === "error" || data.error || data.ok === false) {
-      fail({ status: 500 });
+      const reason = safeSummary(data.summary);
+      if (!reason) return fail({ status: 500 });
+      setFace("idle");
+      showWhisper(reason, 6000);
       return;
     }
     if (data.state === "waiting_confirmation") {
@@ -350,11 +380,11 @@
       return;
     }
     if (data.state === "running" || data.state === "guiding") {
-      if (data.state === "running") setDriving(true);
+      setDriving(data.state === "running");
       progress("진행 중");
       showWhisper(data.summary || "진행하고 있어요...");
       setFace("working");
-      return follow(data.run_id, current);
+      return follow(data.run_id, current, asked, finishedSeen);
     }
     clearTargets();
     const text = data.summary || "다 끝났어요.";
@@ -362,7 +392,49 @@
     setFace("happy", 1200);
   }
 
-  async function follow(runId, current, asked = 0) {
+  const finishedRuns = (events, runId) => events.filter((ev) => ev.event === "run_finished" && ev.status?.run_id === runId);
+  const questionsFor = (events, runId) => events.filter((ev) => ev.event === "needs_human_input" && ev.run_id === runId);
+
+  function unseenEvents(events) {
+    if (!seenEvents) return [];
+    const seen = seenEvents.map((ev) => JSON.stringify(ev));
+    const next = events.map((ev) => JSON.stringify(ev));
+    let shared = Math.min(seen.length, next.length);
+    while (shared && !seen.slice(-shared).every((ev, i) => ev === next[i])) shared -= 1;
+    return events.slice(shared);
+  }
+
+  async function refreshEvents() {
+    if (busy) return;
+    const events = await api("events").catch(() => null);
+    if (!busy && Array.isArray(events)) seenEvents = events;
+  }
+
+  async function watchDriving(send) {
+    const current = turn;
+    let live = true;
+    let timer = 0;
+    const poll = async () => {
+      if (!live || current !== turn) return;
+      const events = await api("events").catch(() => null);
+      if (!live || current !== turn) return;
+      if (Array.isArray(events)) {
+        const change = unseenEvents(events).filter((ev) => ev.event === "drive_state_changed").pop();
+        seenEvents = events;
+        if (change) setDriving(Boolean(change.driving));
+      }
+      timer = setTimeout(poll, 250);
+    };
+    timer = setTimeout(poll, 250);
+    try {
+      return await send();
+    } finally {
+      live = false;
+      clearTimeout(timer);
+    }
+  }
+
+  async function follow(runId, current, asked = 0, finishedSeen = 0) {
     if (!runId) return;
     while (current === turn) {
       await new Promise((resolve) => setTimeout(resolve, 600));
@@ -370,12 +442,14 @@
       const events = await api("events").catch(() => null);
       if (current !== turn) return;
       if (!Array.isArray(events)) continue;
-      const done = events.find((ev) => ev.event === "run_finished" && ev.status && ev.status.run_id === runId);
-      if (done) return present(done.status, current);
-      const questions = events.filter((ev) => ev.event === "needs_human_input" && ev.run_id === runId);
+      const finished = finishedRuns(events, runId);
+      if (finished.length > finishedSeen) return present(finished[finished.length - 1].status, current);
+      finishedSeen = finished.length;
+      const questions = questionsFor(events, runId);
       if (questions.length > asked) {
         return present({ state: "waiting_human_input", run_id: runId, summary: questions[questions.length - 1].prompt }, current);
       }
+      asked = questions.length;
       const guides = events.filter((ev) => ev.event === "guide_step_changed" && ev.run_id === runId);
       if (guides.length) {
         progress(`${guides.length}단계 안내 중`);
@@ -392,10 +466,10 @@
       if (before) return askConstellation(text, current, before);
     }
     try {
-      return await api("ask", { text, context: selectedTargets.length ? null : lastCursorContext, targets: selectedTargets });
+      return await watchDriving(() => api("ask", { text, context: selectedTargets.length ? null : lastCursorContext, targets: selectedTargets }));
     } catch (err) {
       if (current !== turn || ![404, 405, 501].includes(err.status)) throw err;
-      return api("run", { goal: groundedText(text), allow_reflex: true, allow_skill_cache: true });
+      return watchDriving(() => api("run", { goal: groundedText(text), allow_reflex: true, allow_skill_cache: true }));
     }
   }
 
@@ -411,7 +485,10 @@
     request = running ? new AbortController() : null;
     pickBtn.disabled = regionBtn.disabled = running;
     bridge?.postMessage({ op: "setBusy", busy: running });
-    if (!running) setDriving(false);
+    if (!running) {
+      setDriving(false);
+      setTimeout(refreshEvents, 250);
+    }
     clearTimeout(slowTimer);
   }
 
@@ -425,11 +502,15 @@
 
   function matchesScreen(snapshot) {
     if (!Array.isArray(snapshot.nodes)) return false;
+    if (!selectedTargets.length && lastRunContext?.app_name) {
+      const { app_name, window_id } = lastRunContext;
+      return app_name === snapshot.app_name && (!window_id || !snapshot.window_id || window_id === snapshot.window_id);
+    }
     return selectedTargets.every(target => {
-      if (target.kind === "region") return true;
       if (target.app_name && target.app_name !== snapshot.app_name) return false;
       if (target.window_id && target.window_id !== snapshot.window_id) return false;
       if (target.window_title && target.window_title !== snapshot.window_title) return false;
+      if (target.kind === "region") return true;
       const sameBounds = rect => rect && ["x", "y", "w", "h"].every(k => rect[k] === target.bounds[k]);
       if (target.role === "window") return sameBounds(snapshot.window_bounds);
       return snapshot.nodes.some(node => !node.secure && sameBounds(node.bounds) && (!target.title || target.title === node.title));
@@ -447,6 +528,10 @@
     const runId = replyId;
     setRunning(true);
     if (!runId) lastGoal = text;
+    if (!runId && !resume) {
+      const source = selectedTargets[0] || lastCursorContext;
+      lastRunContext = source && { app_name: source.app_name, window_id: source.window_id, window_title: source.window_title };
+    }
     if (!resume) input.value = "";
     clearPrompts();
     showWhisper(resume ? "화면을 다시 확인하고 있어요..." : "확인하고 있어요...");
@@ -456,14 +541,17 @@
     setFace("thinking");
     try {
       if (runId) {
-        const before = await api("events").catch(() => []);
-        const asked = before.filter((ev) => ev.event === "needs_human_input" && ev.run_id === runId).length;
+        const history = await api("events").catch(() => null);
         if (current !== turn) return;
-        await api("respond", { run_id: runId, answer: text });
+        const before = Array.isArray(history) ? history : [];
+        const asked = questionsFor(before, runId).length;
+        const finishedSeen = finishedRuns(before, runId).length;
+        const data = await watchDriving(() => api("respond", { run_id: runId, answer: text }));
         if (current !== turn) return;
         setFace("working");
         clearTimeout(slowTimer);
-        await follow(runId, current, asked);
+        if (data?.status) await present(data.status, current, asked, finishedSeen);
+        else await follow(runId, current, asked, finishedSeen);
       } else {
         if (resume) {
           const snapshot = await api("observe");
@@ -582,11 +670,14 @@
       showRunAction("사용자 입력이 감지되어 멈췄어요. 재개하면 화면을 다시 확인한 뒤 이어갑니다.", true);
       resumeBtn.disabled = true;
     }
+    const seq = ++stopSeq;
     stopping = api("stop", {}).then(() => {
-      resumeBtn.disabled = false;
+      if (seq === stopSeq) resumeBtn.disabled = false;
     }).catch(() => {
-      showWhisper("중지를 확인하지 못했어요. 작업 상태를 확인해 주세요.");
-    }).finally(() => { stopping = null; });
+      if (seq === stopSeq) showWhisper("중지를 확인하지 못했어요. 작업 상태를 확인해 주세요.");
+    }).finally(() => {
+      if (seq === stopSeq) stopping = null;
+    });
   }
 
   window.__starfallUserIntervened = (id = generation + 1) => {
@@ -651,14 +742,17 @@
     if (!preview) input.focus();
     selectedTargets = targets.filter(target => !target.secure);
     lastCursorContext = null;
-    pickBtn.setAttribute("aria-pressed", String(preview));
-    regionBtn.setAttribute("aria-pressed", String(preview));
+    const regionMode = activePickMode === "pickRegion";
+    pickBtn.setAttribute("aria-pressed", String(preview && !regionMode));
+    regionBtn.setAttribute("aria-pressed", String(preview && regionMode));
+    if (!preview) activePickMode = null;
     renderChips();
   };
 
   function startPick(op) {
     if (busy || picking || confirmId || replyId) return;
     if (bridge) {
+      activePickMode = op;
       bridge.postMessage({ op });
       return;
     }
@@ -685,6 +779,7 @@
   async function pollContext() {
     const current = turn;
     let delay = 600;
+    if (!seenEvents) refreshEvents();
     const available = () => !document.hidden && !busy && !picking && !selectedTargets.length && !hovering;
     if (available()) {
       let context = null;
@@ -693,8 +788,7 @@
         const found = data.context || data;
         if (!found.secure && !/^starfall/i.test(found.app_name || "") && targetLabel(found) !== dismissedContext) context = found;
       } catch (err) {
-        if (err.permission) return;
-        if (err.status === 404) delay = 5000;
+        if (err.permission || err.status === 404) delay = 5000;
       }
       if (available() && current === turn) {
         const changed = (context && targetLabel(context)) !== (lastCursorContext && targetLabel(lastCursorContext));

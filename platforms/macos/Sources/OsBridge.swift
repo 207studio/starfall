@@ -1,6 +1,9 @@
 import notify
 import AppKit
 import ApplicationServices
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
 import Vision
 
 struct PermissionState: Codable, Equatable {
@@ -55,6 +58,8 @@ struct ExecOutcome: Codable, Equatable {
     var rung: String
     var detail: String
 }
+
+final class ReplyBox<T>: @unchecked Sendable { var value: T? }
 
 enum OsBridge {
     static let inputMarker: Int64 = 0x5354415246414C4C
@@ -340,10 +345,13 @@ extension OsBridge {
 
     static func trim(_ entries: [BridgeElement], to limit: Int) -> [BridgeElement] {
         guard entries.count > limit else { return entries }
-        func primary(_ node: UiNode) -> Bool {
-            node.depth == 0 || node.secure || node.focused || interactiveRoles.contains(node.role)
+        func tier(_ node: UiNode) -> Int {
+            if node.depth == 0 || node.secure || node.focused { return 0 }
+            if interactiveRoles.contains(node.role) { return 1 }
+            return ["group", "unknown", "scroll_area"].contains(node.role) ? 3 : 2
         }
-        let ranked = entries.indices.filter { primary(entries[$0].node) } + entries.indices.filter { !primary(entries[$0].node) }
+        let tiers = entries.map { tier($0.node) }
+        let ranked = (0...3).flatMap { wanted in entries.indices.filter { tiers[$0] == wanted } }
         let kept = Set(ranked.prefix(limit))
         var parents: [String: String?] = [:]
         for entry in entries { parents[entry.node.id] = entry.node.parent_id }
@@ -357,13 +365,35 @@ extension OsBridge {
         }
     }
 
-    static func collect(maxNodes: Int = 120, maxVisited: Int = 2000, seconds: Double = 5) -> (UiTreeSnapshot, [BridgeElement])? {
+    static func focusedElement(pid: pid_t, window: AXUIElement?) -> AXUIElement? {
+        if let focused = element(AXUIElementCreateApplication(pid), "AXFocusedUIElement") { return focused }
+        guard let focused = element(AXUIElementCreateSystemWide(), "AXFocusedUIElement") else { return nil }
+        var owner: pid_t = 0
+        AXUIElementGetPid(focused, &owner)
+        if owner == pid { return focused }
+        guard let window, let host = element(focused, "AXWindow"), CFEqual(host, window) else { return nil }
+        return focused
+    }
+
+    static func anchor(_ target: AXUIElement, in found: [BridgeElement],
+                       parent: (AXUIElement) -> AXUIElement? = { element($0, "AXParent") }) -> (id: String?, depth: UInt32) {
+        var current = target
+        for hops in 1...UInt32(64) {
+            guard let next = parent(current) else { break }
+            if let match = found.first(where: { CFEqual($0.element, next) }) { return (match.node.id, match.node.depth + hops) }
+            current = next
+        }
+        return (found.first?.node.id, (found.first?.node.depth ?? 0) + 1)
+    }
+
+    static func collect(maxNodes: Int = 200, maxVisited: Int = 2500, seconds: Double = 1.5) -> (UiTreeSnapshot, [BridgeElement])? {
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
         guard let running = NSWorkspace.shared.frontmostApplication, running.processIdentifier > 0 else { return nil }
         let pid = running.processIdentifier
         let app = AXUIElementCreateApplication(pid)
         _ = enhanceChromium(running)
         let window = activeWindow(app)
+        let focused = focusedElement(pid: pid, window: window)
         let roots = [window ?? app]
         var snapshot = UiTreeSnapshot()
         snapshot.timestamp_ms = Int64(Date().timeIntervalSince1970 * 1000)
@@ -377,25 +407,39 @@ extension OsBridge {
         var pending: [(AXUIElement, String?, UInt32)] = roots.map { ($0, nil, 0) }
         let deadline = Date().addingTimeInterval(seconds)
         var next = 0
-        while next < pending.count && next < maxVisited && found.count < maxVisited && Date() < deadline {
+        var reached = false
+        func keep(_ element: AXUIElement, _ entry: inout UiNode) {
+            let key = nodeKey(pid: pid, node: entry, identifier: text(element, "AXIdentifier") ?? "", depth: entry.depth)
+            let count = (seen[key] ?? 0) + 1
+            seen[key] = count
+            entry.id = count == 1 ? key : "\(key)-\(count)"
+            found.append(BridgeElement(element: element, node: entry))
+        }
+        while next < pending.count && next < maxVisited && Date() < deadline {
             let (current, parent, depth) = pending[next]
             next += 1
             var entry = node(current, id: "", parent: parent, depth: depth)
             var nearest = parent
+            if let focused {
+                entry.focused = CFEqual(focused, current)
+                reached = reached || entry.focused
+            }
             let labeled = !entry.title.isEmpty || !(entry.value ?? "").isEmpty
-            if depth == 0 || entry.secure || interactiveRoles.contains(entry.role) || labeled {
-                let key = nodeKey(pid: pid, node: entry, identifier: text(current, "AXIdentifier") ?? "", depth: depth)
-                let count = (seen[key] ?? 0) + 1
-                seen[key] = count
-                entry.id = count == 1 ? key : "\(key)-\(count)"
+            if depth == 0 || entry.secure || entry.focused || interactiveRoles.contains(entry.role) || labeled {
+                keep(current, &entry)
                 nearest = entry.id
-                found.append(BridgeElement(element: current, node: entry))
             }
             if entry.secure { continue }
             let children = (attribute(current, "AXChildren").1 as? [AXUIElement]) ?? []
             let room = max(0, maxVisited - pending.count)
             pending += children.filter { child in !roots.contains { CFEqual($0, child) } }
                 .prefix(room).map { ($0, nearest, depth + 1) }
+        }
+        if let focused, !reached, !insideSecureField(focused) {
+            let (parent, depth) = anchor(focused, in: found)
+            var entry = node(focused, id: "", parent: parent, depth: depth)
+            entry.focused = true
+            keep(focused, &entry)
         }
         found = trim(found, to: maxNodes)
         snapshot.nodes = found.map(\.node)
@@ -479,17 +523,120 @@ extension OsBridge {
         return (best?[kCGWindowNumber as String] as? NSNumber)?.uint64Value ?? 0
     }
 
+    static func isOverlay(pid: pid_t, name: String, ownPID: pid_t = getpid()) -> Bool {
+        pid == ownPID || ["starfall-hud", "starfall-overlay"].contains(name.lowercased())
+    }
+
     static func captureIDs(_ windows: [[String: Any]], ownPID: pid_t = getpid()) -> [CGWindowID] {
         windows.compactMap { info in
-            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
                   let name = info[kCGWindowOwnerName as String] as? String,
-                  !["starfall-hud", "starfall-overlay"].contains(name.lowercased()) else { return nil }
+                  !isOverlay(pid: pid, name: name, ownPID: ownPID) else { return nil }
             return info[kCGWindowNumber as String] as? CGWindowID
         }
     }
 
-    static func capture(_ rect: CGRect, nominal: Bool = false) -> CGImage? {
+    static func bounded<T>(until deadline: DispatchTime, _ start: @escaping (@escaping (T?) -> Void) -> Void) -> T? {
+        let box = ReplyBox<T>()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            start { value in
+                box.value = value
+                done.signal()
+            }
+        }
+        return done.wait(timeout: deadline) == .success ? box.value : nil
+    }
+
+    static func compose(_ pieces: [(image: CGImage, area: CGRect)], into rect: CGRect, scale: CGFloat) -> CGImage? {
+        if pieces.count == 1, pieces[0].area == rect { return pieces[0].image }
+        guard !pieces.isEmpty, let context = CGContext(
+            data: nil, width: max(1, Int((rect.width * scale).rounded())), height: max(1, Int((rect.height * scale).rounded())),
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        for (image, area) in pieces {
+            context.draw(image, in: CGRect(x: (area.minX - rect.minX) * scale, y: (rect.maxY - area.maxY) * scale,
+                                           width: area.width * scale, height: area.height * scale))
+        }
+        return context.makeImage()
+    }
+
+    @available(macOS 14.0, *)
+    private static func screenshot(_ rect: CGRect, nominal: Bool, deadline: DispatchTime, ownPID: pid_t = getpid()) -> CGImage? {
+        guard let content: SCShareableContent = bounded(until: deadline, { reply in
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, _ in reply(content) }
+        }) else { return nil }
+        let windows = visibleWindows()
+        let listed = Set(windows.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }).subtracting(captureIDs(windows, ownPID: ownPID))
+        let excluded = content.windows.filter { window in
+            listed.contains(window.windowID) || window.owningApplication.map { isOverlay(pid: $0.processID, name: $0.applicationName, ownPID: ownPID) } == true
+        }
+        var pieces: [(image: CGImage, area: CGRect)] = []
+        var scale: CGFloat = 1
+        for display in content.displays {
+            let area = display.frame.intersection(rect)
+            if area.isEmpty { continue }
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
+            let density = nominal ? 1 : max(1, CGFloat(filter.pointPixelScale))
+            let configuration = SCStreamConfiguration()
+            configuration.sourceRect = area.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+            configuration.width = max(1, Int((area.width * density).rounded()))
+            configuration.height = max(1, Int((area.height * density).rounded()))
+            configuration.captureResolution = nominal ? .nominal : .best
+            configuration.showsCursor = false
+            guard let image: CGImage = bounded(until: deadline, { reply in
+                SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, _ in reply(image) }
+            }) else { return nil }
+            pieces.append((image, area))
+            scale = max(scale, density)
+        }
+        return compose(pieces, into: rect, scale: scale)
+    }
+
+    static func serveGrab() {
+        let arguments = CommandLine.arguments
+        guard arguments.count == 8, arguments[1] == "--grab" else { return }
+        let numbers = arguments[2...6].compactMap(Double.init)
+        guard #available(macOS 14.0, *), numbers.count == 5, let owner = pid_t(arguments[7]) else { exit(1) }
+        let rect = CGRect(x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3])
+        let data = NSMutableData()
+        guard CGMainDisplayID() != 0,
+              let image = screenshot(rect, nominal: numbers[4] == 1, deadline: .now() + 5, ownPID: owner),
+              let target = CGImageDestinationCreateWithData(data, UTType.tiff.identifier as CFString, 1, nil) else { exit(1) }
+        CGImageDestinationAddImage(target, image, nil)
+        guard CGImageDestinationFinalize(target) else { exit(1) }
+        FileHandle.standardOutput.write(data as Data)
+        exit(0)
+    }
+
+    private static func grab(_ rect: CGRect, nominal: Bool, deadline: DispatchTime) -> (ran: Bool, image: CGImage?) {
+        var path = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(getpid(), &path, UInt32(path.count)) > 0 else { return (false, nil) }
+        let helper = FileManager.default.temporaryDirectory.appendingPathComponent("starfall-grab-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: helper) }
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = helper
+        process.arguments = ["--grab"] + [rect.minX, rect.minY, rect.width, rect.height, nominal ? 1 : 0].map { "\($0)" } + ["\(getpid())"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        do {
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: String(cString: path)), to: helper)
+            try process.run()
+        } catch { return (false, nil) }
+        let data: Data? = bounded(until: deadline) { $0(output.fileHandleForReading.readDataToEndOfFile()) }
+        if data == nil { kill(process.processIdentifier, SIGKILL) }
+        let source = data.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }
+        return (true, source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })
+    }
+
+    static func capture(_ rect: CGRect, nominal: Bool = false, timeout: Double = 5) -> CGImage? {
         guard CGPreflightScreenCaptureAccess(), !rect.isEmpty else { return nil }
+        if #available(macOS 14.0, *) {
+            let deadline = DispatchTime.now() + timeout
+            let result = grab(rect, nominal: nominal, deadline: deadline)
+            return result.ran ? result.image : screenshot(rect, nominal: nominal, deadline: deadline)
+        }
         var ids = captureIDs(visibleWindows()).map { UnsafeRawPointer(bitPattern: UInt($0)) }
         guard !ids.isEmpty, let list = CFArrayCreate(nil, &ids, ids.count, nil) else { return nil }
         let resolution: CGWindowImageOption = nominal ? .nominalResolution : .bestResolution
@@ -544,16 +691,24 @@ enum InputGeneration {
         return id
     }()
 
-    static func read() -> UInt64 {
-        var value: UInt64 = 0
-        notify_get_state(token, &value)
-        return value
-    }
+    static let system: (load: () -> UInt64, store: (UInt64) -> Void) = (
+        {
+            var value: UInt64 = 0
+            notify_get_state(token, &value)
+            return value
+        },
+        { value in
+            notify_set_state(token, value)
+            notify_post(name)
+        })
+
+    static var state = system
+
+    static func read() -> UInt64 { state.load() }
 
     static func publish(stopped: Bool) {
         let epoch = (read() >> 1) + 1
-        notify_set_state(token, epoch << 1 | (stopped ? 1 : 0))
-        notify_post(name)
+        state.store(epoch << 1 | (stopped ? 1 : 0))
     }
 }
 
@@ -573,5 +728,6 @@ extension OsBridge {
         let location = CGEvent(source: nil)?.location ?? .zero
         release(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: location, mouseButton: .left))
         release(CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: location, mouseButton: .right))
+        release(CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp, mouseCursorPosition: location, mouseButton: .center))
     }
 }

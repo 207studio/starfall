@@ -72,6 +72,39 @@ struct BridgeRequest {
     func string(_ key: String) -> String? { args[key] as? String }
 
     func flag(_ key: String) -> Bool { (args[key] as? Bool) ?? false }
+
+    func boolean(_ key: String) -> Bool? {
+        guard let value = args[key] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return value.boolValue
+    }
+
+    func button() -> MouseButton? {
+        args["button"] == nil ? MouseButton.named["left"] : string("button").flatMap { MouseButton.named[$0] }
+    }
+
+    func modifiers() -> CGEventFlags? {
+        guard let raw = args["modifiers"], !(raw is NSNull) else { return [] }
+        guard let names = raw as? [String] else { return nil }
+        var flags: CGEventFlags = []
+        for name in names {
+            guard let (flag, _) = Keys.modifiers[name.lowercased()] else { return nil }
+            flags.insert(flag)
+        }
+        return flags
+    }
+}
+
+struct MouseButton {
+    var down: CGEventType
+    var dragged: CGEventType
+    var up: CGEventType
+    var button: CGMouseButton
+
+    static let named: [String: MouseButton] = [
+        "left": MouseButton(down: .leftMouseDown, dragged: .leftMouseDragged, up: .leftMouseUp, button: .left),
+        "right": MouseButton(down: .rightMouseDown, dragged: .rightMouseDragged, up: .rightMouseUp, button: .right),
+        "middle": MouseButton(down: .otherMouseDown, dragged: .otherMouseDragged, up: .otherMouseUp, button: .center),
+    ]
 }
 
 struct KeyStroke: Equatable {
@@ -83,6 +116,7 @@ struct KeyStroke: Equatable {
 enum Keys {
     static let modifiers: [String: (CGEventFlags, CGKeyCode)] = [
         "cmd": (.maskCommand, 55), "command": (.maskCommand, 55), "meta": (.maskCommand, 55),
+        "super": (.maskCommand, 55), "win": (.maskCommand, 55),
         "ctrl": (.maskControl, 59), "control": (.maskControl, 59),
         "alt": (.maskAlternate, 58), "option": (.maskAlternate, 58),
         "shift": (.maskShift, 56),
@@ -95,7 +129,7 @@ enum Keys {
         "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
         ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
         "enter": 36, "return": 36, "tab": 48, "space": 49, "backspace": 51, "escape": 53, "esc": 53,
-        "delete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+        "delete": 117, "del": 117, "insert": 114, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
         "left": 123, "right": 124, "down": 125, "up": 126,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
         "f9": 101, "f10": 109, "f11": 103, "f12": 111,
@@ -131,57 +165,75 @@ enum Keys {
         if stroke.media != nil { return names.count == 1 ? stroke : nil }
         return names.isEmpty ? nil : stroke
     }
+
+    static func single(_ raw: String) -> (flag: CGEventFlags, code: CGKeyCode)? {
+        let name = raw.lowercased()
+        if let (flag, code) = modifiers[name] { return (flag, code) }
+        return codes[name].map { ([], $0) }
+    }
 }
 
 enum Input {
     static var generation = InputGeneration.read
     static var dispatch: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
     static var started: UInt64 = 0
+    static var sticky: CGEventFlags = []
     static var active: Bool { started & 1 == 0 && generation() == started }
     static let source = CGEventSource(stateID: .hidSystemState)
 
-    static func post(_ event: CGEvent?, flags: CGEventFlags = []) -> Bool {
+    static func begin() {
+        let now = generation()
+        if now != started { sticky = [] }
+        started = now
+    }
+
+    static func post(_ event: CGEvent?, flags: CGEventFlags = [], releasing: Bool = false) -> Bool {
         guard let event else { return false }
-        event.flags = flags
+        event.flags = flags.union(sticky)
         event.setIntegerValueField(.eventSourceUserData, value: OsBridge.inputMarker)
-        guard active else { return false }
+        guard releasing || active else { return false }
         dispatch(event)
         usleep(8_000)
         return true
     }
 
-    static func mouse(_ type: CGEventType, _ at: CGPoint, _ button: CGMouseButton, state: Int64 = 0) -> Bool {
+    static func mouse(_ type: CGEventType, _ at: CGPoint, _ button: CGMouseButton, state: Int64 = 0, flags: CGEventFlags = []) -> Bool {
         let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: button)
         if state > 0 { event?.setIntegerValueField(.mouseEventClickState, value: state) }
-        return post(event)
+        return post(event, flags: flags)
     }
 
     static func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool {
         post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down), flags: flags)
     }
 
-    static func press(_ stroke: KeyStroke) -> Bool {
-        if let media = stroke.media { return pressMedia(media) }
-        var held: [(CGEventFlags, CGKeyCode)] = []
-        for (flag, code) in [(CGEventFlags.maskCommand, CGKeyCode(55)), (.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56)]
-        where stroke.flags.contains(flag) {
-            held.append((flag, code))
-        }
+    static func hold(_ flag: CGEventFlags, _ code: CGKeyCode, down: Bool) -> Bool {
+        if down { sticky.formUnion(flag) } else { sticky.subtract(flag) }
+        return post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down), releasing: !down)
+    }
+
+    static func holding(_ wanted: CGEventFlags, _ body: (CGEventFlags) -> Bool) -> Bool {
+        let order: [(CGEventFlags, CGKeyCode)] = [(.maskCommand, 55), (.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56)]
+        let held = order.filter { wanted.contains($0.0) && !sticky.contains($0.0) }
         var flags: CGEventFlags = []
         var ok = true
         for (flag, code) in held {
             flags.insert(flag)
             ok = key(code, down: true, flags: flags) && ok
         }
-        for code in stroke.codes {
-            ok = key(code, down: true, flags: flags) && ok
-            ok = key(code, down: false, flags: flags) && ok
-        }
+        ok = ok && body(flags)
         for (flag, code) in held.reversed() {
             flags.remove(flag)
             ok = key(code, down: false, flags: flags) && ok
         }
         return ok
+    }
+
+    static func press(_ stroke: KeyStroke) -> Bool {
+        if let media = stroke.media { return pressMedia(media) }
+        return holding(stroke.flags) { flags in
+            stroke.codes.allSatisfy { key($0, down: true, flags: flags) && key($0, down: false, flags: flags) }
+        }
     }
 
     static func pressMedia(_ key: Int) -> Bool {
@@ -265,8 +317,14 @@ enum BridgeOps {
         guard let candidate else { return true }
         let node = candidate.node
         let live = OsBridge.node(candidate.element, id: node.id, parent: node.parent_id, depth: node.depth)
+        var focused = live.focused
+        if keyboard, !focused {
+            var pid: pid_t = 0
+            AXUIElementGetPid(candidate.element, &pid)
+            focused = OsBridge.focusedElement(pid: pid, window: nil).map { CFEqual($0, candidate.element) } ?? false
+        }
         if live.title != node.title || live.bounds != node.bounds || live.role != node.role || live.secure != node.secure ||
-            live.enabled != node.enabled || (keyboard && !live.focused) { stale = true; return false }
+            live.enabled != node.enabled || (keyboard && !focused) { stale = true; return false }
         return true
     }
 
@@ -288,7 +346,7 @@ enum BridgeOps {
     }
 
     static func handle(_ request: BridgeRequest) -> BridgeResponse {
-        Input.started = Input.generation()
+        Input.begin()
         stale = false
         switch request.op {
         case "permissions": return respond(OsBridge.permissions(automation: CGPreflightPostEventAccess()))
@@ -304,6 +362,9 @@ enum BridgeOps {
             guard let image = OsBridge.capture(area, nominal: true),
                   let digest = OsBridge.frameHash(image) else { return failure("failed", "fingerprint unavailable") }
             return respond(CaptureFrame(width: 48, height: 30, scale_factor: 1, bytes_b64: "", content_hash: digest))
+        case "reset_input":
+            InputGeneration.publish(stopped: false)
+            return outcome(true, "hid_coordinate", "input reset")
         case "click": return click(request)
         case "move_cursor":
             guard let to = request.point("x", "y") else { return invalid("x and y required") }
@@ -324,6 +385,7 @@ enum BridgeOps {
                 return invalid("keys must be a non-empty list of known key names")
             }
             return synthesize("keys") { Input.press(stroke) }
+        case "key_hold": return keyHold(request)
         case "open_app":
             guard let name = request.string("app_name") else { return invalid("app_name required") }
             let result = OsBridge.openApp(name)
@@ -384,7 +446,7 @@ enum BridgeOps {
 
     static func synthesize(_ detail: String, _ events: () -> Bool) -> BridgeResponse {
         guard AXIsProcessTrusted() else { return outcome(false, "hid_coordinate", "accessibility permission required") }
-        guard current(keyboard: ["typed", "pasted", "keys"].contains(detail)) else { return failure("stale_target", "target changed") }
+        guard current(keyboard: ["typed", "pasted", "keys", "key held"].contains(detail)) else { return failure("stale_target", "target changed") }
         guard Input.active else { return outcome(false, "hid_coordinate", "input cancelled") }
         let ok = events() && Input.active
         if stale { return failure("stale_target", "target changed") }
@@ -393,39 +455,48 @@ enum BridgeOps {
 
     static func click(_ request: BridgeRequest) -> BridgeResponse {
         guard let at = request.point("x", "y") else { return invalid("x and y required") }
-        let name = request.args["button"] == nil ? "left" : (request.string("button") ?? "")
-        let kinds: [String: (CGEventType, CGEventType, CGMouseButton)] = [
-            "left": (.leftMouseDown, .leftMouseUp, .left),
-            "right": (.rightMouseDown, .rightMouseUp, .right),
-            "middle": (.otherMouseDown, .otherMouseUp, .center),
-        ]
-        guard let (down, up, button) = kinds[name] else { return invalid("button must be left, right or middle") }
+        guard let kind = request.button() else { return invalid("button must be left, right or middle") }
+        guard let modifiers = request.modifiers() else { return invalid("modifiers must be a list of modifier names") }
         let clicks = request.args["clicks"] == nil ? 1 : (request.number("clicks") ?? 0)
         guard clicks >= 1, clicks <= 3, clicks == clicks.rounded() else { return invalid("clicks must be 1, 2 or 3") }
         return synthesize("clicked") {
-            var ok = Input.mouse(.mouseMoved, at, button)
-            for state in 1...Int64(clicks) {
-                guard ok, current(at) else { return false }
-                ok = Input.mouse(down, at, button, state: state)
-                ok = Input.mouse(up, at, button, state: state) && ok
+            guard Input.mouse(.mouseMoved, at, kind.button), current(at) else { return false }
+            return Input.holding(modifiers) { flags in
+                (1...Int64(clicks)).allSatisfy { state in
+                    Input.mouse(kind.down, at, kind.button, state: state, flags: flags)
+                        && Input.mouse(kind.up, at, kind.button, state: state, flags: flags)
+                }
             }
-            return ok
         }
+    }
+
+    static func keyHold(_ request: BridgeRequest) -> BridgeResponse {
+        guard let name = request.string("key"), let key = Keys.single(name) else { return invalid("key must be one known key name") }
+        guard let down = request.boolean("down") else { return invalid("down must be true or false") }
+        if down { return synthesize("key held") { Input.hold(key.flag, key.code, down: true) } }
+        guard AXIsProcessTrusted() else { return outcome(false, "hid_coordinate", "accessibility permission required") }
+        let ok = Input.hold(key.flag, key.code, down: false)
+        return outcome(ok, "hid_coordinate", ok ? "key released" : "event creation failed")
     }
 
     static func drag(_ request: BridgeRequest) -> BridgeResponse {
         guard let from = request.point("from_x", "from_y"), let to = request.point("to_x", "to_y") else {
             return invalid("from_x, from_y, to_x and to_y required")
         }
+        guard let kind = request.button() else { return invalid("button must be left, right or middle") }
+        guard let modifiers = request.modifiers() else { return invalid("modifiers must be a list of modifier names") }
         return synthesize("dragged") {
-            guard Input.mouse(.mouseMoved, from, .left), current(from), Input.mouse(.leftMouseDown, from, .left, state: 1) else { return false }
-            usleep(50_000)
-            for step in 1...20 {
-                let t = Double(step) / 20
-                let at = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-                guard Input.mouse(.leftMouseDragged, at, .left, state: 1) else { return false }
+            guard Input.mouse(.mouseMoved, from, kind.button), current(from) else { return false }
+            return Input.holding(modifiers) { flags in
+                guard Input.mouse(kind.down, from, kind.button, state: 1, flags: flags) else { return false }
+                usleep(50_000)
+                for step in 1...20 {
+                    let t = Double(step) / 20
+                    let at = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+                    guard Input.mouse(kind.dragged, at, kind.button, state: 1, flags: flags) else { return false }
+                }
+                return Input.mouse(kind.up, to, kind.button, state: 1, flags: flags)
             }
-            return Input.mouse(.leftMouseUp, to, .left, state: 1)
         }
     }
 
@@ -433,21 +504,23 @@ enum BridgeOps {
         let dx = request.args["dx"] == nil ? 0 : request.number("dx")
         let dy = request.args["dy"] == nil ? 0 : request.number("dy")
         guard let dx, let dy, abs(dx) <= 100_000, abs(dy) <= 100_000 else { return invalid("dx and dy must be numbers within 100000") }
+        guard let modifiers = request.modifiers() else { return invalid("modifiers must be a list of modifier names") }
         let at = request.point("x", "y")
         return synthesize("scrolled") {
             if let at, !Input.mouse(.mouseMoved, at, .left) { return false }
             let steps = max(1, Int((max(abs(dx), abs(dy)) / 1000).rounded(.up)))
-            for step in 0..<steps {
-                func part(_ total: Double) -> Int32 {
-                    let whole = Int(total)
-                    return Int32(whole * (step + 1) / steps - whole * step / steps)
+            return Input.holding(modifiers) { flags in
+                (0..<steps).allSatisfy { step in
+                    func part(_ total: Double) -> Int32 {
+                        let whole = Int(total)
+                        return Int32(whole * (step + 1) / steps - whole * step / steps)
+                    }
+                    let event = CGEvent(
+                        scrollWheelEvent2Source: Input.source, units: .pixel, wheelCount: 2,
+                        wheel1: part(dy), wheel2: part(dx), wheel3: 0)
+                    return Input.post(event, flags: flags)
                 }
-                let event = CGEvent(
-                    scrollWheelEvent2Source: Input.source, units: .pixel, wheelCount: 2,
-                    wheel1: part(dy), wheel2: part(dx), wheel3: 0)
-                if !Input.post(event) { return false }
             }
-            return true
         }
     }
 
@@ -481,13 +554,24 @@ enum BridgeOps {
             return invalid("node_id and \(key) required", rung: rung)
         }
         guard AXIsProcessTrusted() else { return outcome(false, rung, "accessibility permission required") }
-        guard let target = OsBridge.collect()?.1.first(where: { $0.node.id == id }) else {
+        let found: BridgeElement?
+        if let cached = elements.first(where: { $0.node.id == id }) {
+            let live = OsBridge.node(cached.element, id: id, parent: cached.node.parent_id, depth: cached.node.depth)
+            found = BridgeElement(element: cached.element, node: live)
+        } else {
+            found = OsBridge.collect()?.1.first(where: { $0.node.id == id })
+        }
+        guard let target = found else {
             return outcome(false, rung, "node not found: \(id)")
+        }
+        if setting && (target.node.secure || OsBridge.insideSecureField(target.element)) {
+            return outcome(false, rung, "blocked: secure field")
         }
         guard current() else { return failure("stale_target", "target changed") }
         if let observed {
             guard let previous = observed.nodes.first(where: { $0.id == id }), previous.title == target.node.title,
-                  previous.bounds == target.node.bounds else { return failure("stale_target", "element changed") }
+                  previous.bounds == target.node.bounds, previous.role == target.node.role,
+                  previous.secure == target.node.secure else { return failure("stale_target", "element changed") }
         }
         guard Input.active else { return outcome(false, rung, "input cancelled") }
         let error: AXError
@@ -601,6 +685,46 @@ enum SelfTest {
         return (process.terminationStatus, lines)
     }
 
+    static func synthetic(_ check: (Bool, String) -> Void, _ send: (String) -> BridgeResponse?) {
+        var state: UInt64 = 5
+        var events: [CGEvent] = []
+        let trusted = AXIsProcessTrusted()
+        InputGeneration.state = ({ state }, { state = $0 })
+        Input.dispatch = { events.append($0) }
+        defer {
+            InputGeneration.state = InputGeneration.system
+            Input.begin()
+        }
+        func types() -> [CGEventType] { events.map(\.type) }
+        check(send(#"{"op":"click","args":{"x":1,"y":1}}"#)?.ok == false && events.isEmpty, "stopped input refuses clicks")
+        check(!Input.active && send(#"{"op":"reset_input"}"#)?.ok == true && state == 6, "reset_input clears the stop latch")
+        Input.begin()
+        check(Input.active, "input active after reset")
+        guard trusted else { return }
+        check(send(#"{"op":"click","args":{"x":1,"y":1,"clicks":2,"modifiers":["shift","super"]}}"#)?.ok == true, "modified click")
+        let clicks = events.filter { [.leftMouseDown, .leftMouseUp].contains($0.type) }
+        check(clicks.map { $0.getIntegerValueField(.mouseEventClickState) } == [1, 1, 2, 2], "double click states")
+        check(clicks.allSatisfy { $0.flags.contains([.maskShift, .maskCommand]) } && events.last?.flags.contains(.maskShift) == false, "click modifiers")
+        check(types() == [.mouseMoved, .flagsChanged, .flagsChanged, .leftMouseDown, .leftMouseUp, .leftMouseDown, .leftMouseUp, .flagsChanged, .flagsChanged], "modifiers wrap the click")
+        for (name, kind) in MouseButton.named {
+            events = []
+            let drag = #"{"op":"drag","args":{"from_x":1,"from_y":1,"to_x":9,"to_y":9,"modifiers":["alt"],"button":"\#(name)"}}"#
+            check(send(drag)?.ok == true, "\(name) drag")
+            check(types().filter { $0 != .flagsChanged } == [.mouseMoved, kind.down] + Array(repeating: kind.dragged, count: 20) + [kind.up], "\(name) drag events")
+            check(events.filter { $0.type == kind.dragged }.allSatisfy { $0.flags.contains(.maskAlternate) }, "\(name) drag modifiers")
+        }
+        events = []
+        check(send(#"{"op":"scroll","args":{"dy":5,"modifiers":["ctrl"]}}"#)?.ok == true, "modified scroll")
+        check(types() == [.flagsChanged, .scrollWheel, .flagsChanged] && events[1].flags.contains(.maskControl), "scroll modifiers")
+        events = []
+        check(send(#"{"op":"key_hold","args":{"key":"shift","down":true}}"#)?.ok == true, "hold shift")
+        check(send(#"{"op":"key_hold","args":{"key":"g","down":true}}"#)?.ok == true, "hold g")
+        check(types() == [.flagsChanged, .keyDown] && events.last?.flags.contains(.maskShift) == true, "held modifier applies to later keys")
+        state = 9
+        check(send(#"{"op":"key_hold","args":{"key":"g","down":true}}"#)?.ok == false && events.count == 2, "stopped input refuses key down")
+        check(send(#"{"op":"key_hold","args":{"key":"g","down":false}}"#)?.ok == true && types().last == .keyUp, "key release passes the latch")
+        check(events.last?.flags.contains(.maskShift) == false, "intervention forgets held modifiers")
+    }
 
     static func run() -> Int32 {
         var failures: [String] = []
@@ -633,12 +757,26 @@ enum SelfTest {
             #"{"op":"click","args":{"x":1,"y":1,"clicks":0}}"#,
             #"{"op":"key_combo","args":{"keys":["cmd","nope"]}}"#,
             #"{"op":"scroll","args":{"dy":"5"}}"#,
+            #"{"op":"scroll","args":{"dy":5,"modifiers":["a"]}}"#,
+            #"{"op":"click","args":{"x":1,"y":1,"modifiers":["bogus"]}}"#,
+            #"{"op":"click","args":{"x":1,"y":1,"modifiers":"shift"}}"#,
+            #"{"op":"drag","args":{"from_x":1,"from_y":1,"to_x":2,"to_y":2,"button":"back"}}"#,
+            #"{"op":"drag","args":{"from_x":1,"from_y":1,"to_x":2,"to_y":2,"modifiers":[1]}}"#,
+            #"{"op":"key_hold","args":{"down":true}}"#,
+            #"{"op":"key_hold","args":{"key":"g"}}"#,
+            #"{"op":"key_hold","args":{"key":"g","down":1}}"#,
+            #"{"op":"key_hold","args":{"key":"mute","down":true}}"#,
+            #"{"op":"key_hold","args":{"key":"new_tab","down":true}}"#,
             #"{"op":"nope"}"#,
         ] {
-            check(send(invalid)?.ok == false, "rejects \(invalid)")
+            let response = send(invalid)
+            let detail = response.map { object($0)["detail"] as? String ?? "" } ?? ""
+            check(response?.ok == false && (detail.hasPrefix("invalid arguments") || detail.hasPrefix("unknown op")), "rejects \(invalid)")
         }
         check(Keys.parse(["Command", "shift", "t"]) == KeyStroke(flags: [.maskCommand, .maskShift], codes: [17]), "key_combo mapping")
         check(Keys.parse(["browser_back"]) == KeyStroke(flags: .maskCommand, codes: [33]), "shortcut mapping")
+        check(Keys.parse(["del"]) == KeyStroke(codes: [117]) && Keys.parse(["insert"]) == KeyStroke(codes: [114]), "del and insert")
+        check(Keys.parse(["super", "a"]) == KeyStroke(flags: .maskCommand, codes: [0]) && Keys.parse(["win"]) == KeyStroke(flags: .maskCommand), "super and win")
         check(Keys.parse([]) == nil && Keys.parse(["cmd", "mute"]) == nil, "key_combo rejection")
         let long = String(repeating: "a", count: 19) + "😀"
         var epoch: UInt64 = 2
@@ -652,12 +790,24 @@ enum SelfTest {
             OsBridge.releaseAllInputs { released.append($0.type) }
         }
         check(!Input.type(String(repeating: "x", count: 80)) && emitted == 1, "cancel during typing")
-        check(released.filter { $0 == .keyUp }.count == 8 && released.suffix(2) == [.leftMouseUp, .rightMouseUp], "release modifiers and buttons")
+        check(released.filter { $0 == .keyUp }.count == 8 && released.suffix(3) == [.leftMouseUp, .rightMouseUp, .otherMouseUp], "release modifiers and buttons")
         epoch += 1
         Input.started = epoch
         check(Input.mouse(.leftMouseDown, .zero, .left) && !Input.mouse(.leftMouseDragged, .zero, .left) && emitted == 2, "cancel during drag")
         Input.generation = InputGeneration.read
+        synthetic(check, send)
         Input.dispatch = { $0.post(tap: .cghidEventTap) }
+        for request in [#"{"op":"frame_hash"}"#, #"{"op":"capture"}"#] {
+            let began = Date()
+            let response = send(request)
+            check(Date().timeIntervalSince(began) < 6, "\(request) is bounded")
+            let reply = response.map(object)
+            if !CGPreflightScreenCaptureAccess() {
+                check(reply?["error"] as? String == "permission_denied", "\(request) needs permission")
+            } else if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
+                check(response?.ok == true && (reply?["content_hash"] as? String)?.count == 16, "\(request) succeeds")
+            }
+        }
         check(Input.chunks(long).map(\.count) == [19, 2], "surrogate-safe chunking")
         let entries = ["window", "static_text", "static_text", "button"].enumerated().map { index, role in
             BridgeElement(element: AXUIElementCreateSystemWide(), node: UiNode(
@@ -697,6 +847,7 @@ enum SelfTest {
 @main
 enum OsBridgeMain {
     static func main() {
+        OsBridge.serveGrab()
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments == ["--self-test"] { exit(SelfTest.run()) }
         if arguments == ["--daemon"] { Daemon.run() }

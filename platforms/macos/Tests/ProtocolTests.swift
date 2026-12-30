@@ -16,7 +16,11 @@ func object(_ text: String) -> NSDictionary? {
 @main
 enum ProtocolTests {
     static func main() {
+        OsBridge.serveGrab()
         captureChecks()
+        screenshots()
+        collection()
+        latch()
         roundtrips()
         rejections()
         stage()
@@ -110,6 +114,57 @@ enum ProtocolTests {
 }
 
 extension ProtocolTests {
+    static func screenshots() {
+        let began = Date()
+        let never: Int? = OsBridge.bounded(until: .now() + 0.05) { _ in }
+        let stuck: Int? = OsBridge.bounded(until: .now() + 0.05) { _ in Thread.sleep(forTimeInterval: 1) }
+        expect(never == nil && stuck == nil && Date().timeIntervalSince(began) < 0.9, "silent or blocking capture times out")
+        expect(OsBridge.bounded(until: .now() + 5) { $0(7) } == 7, "bounded reply")
+        let context = CGContext(data: nil, width: 20, height: 10, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 20, height: 10))
+        let piece = (image: context.makeImage()!, area: CGRect(x: 0, y: 0, width: 10, height: 5))
+        let whole = OsBridge.compose([piece], into: CGRect(x: -10, y: 0, width: 20, height: 10), scale: 2)
+        let pixels = whole.map(NSBitmapImageRep.init(cgImage:))
+        expect(whole?.width == 40 && whole?.height == 20, "partly offscreen capture keeps its size")
+        expect(pixels?.colorAt(x: 30, y: 5)?.alphaComponent == 1 && pixels?.colorAt(x: 30, y: 15)?.alphaComponent == 0
+               && pixels?.colorAt(x: 10, y: 5)?.alphaComponent == 0, "partly offscreen capture keeps its place")
+        guard CGPreflightScreenCaptureAccess(), CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        let origin = CGDisplayBounds(CGMainDisplayID()).origin
+        let start = Date()
+        let live = OsBridge.capture(CGRect(origin: origin, size: CGSize(width: 64, height: 40)), nominal: true)
+        expect(live?.width == 64 && live?.height == 40 && Date().timeIntervalSince(start) < 6, "live capture")
+    }
+
+    static func collection() {
+        func entry(_ index: Int, _ role: String, focused: Bool = false) -> BridgeElement {
+            BridgeElement(element: AXUIElementCreateApplication(pid_t(index + 1)), node: UiNode(
+                id: "n\(index)", role: role, title: "t", bounds: WireRect(x: 0, y: 0, w: 1, h: 1), enabled: true,
+                focused: focused, secure: false, actions: [], depth: index == 0 ? 0 : 1, parent_id: index == 0 ? nil : "n0"))
+        }
+        let entries = [entry(0, "window"), entry(1, "group"), entry(2, "static_text")]
+            + (3..<10).map { entry($0, "button") } + [entry(10, "unknown", focused: true)]
+        expect(OsBridge.trim(entries, to: 4).map(\.node.id) == ["n0", "n3", "n4", "n10"], "focused node survives the cap")
+        expect(OsBridge.trim(entries, to: 10).map(\.node.id) == entries.map(\.node.id).filter { $0 != "n1" }, "containers go first")
+        let deep = AXUIElementCreateApplication(100)
+        let middle = AXUIElementCreateApplication(101)
+        let place = OsBridge.anchor(deep, in: entries) { CFEqual($0, deep) ? middle : entries[3].element }
+        expect(place.id == "n3" && place.depth == 3, "focused node hangs off its nearest kept ancestor")
+        let orphan = OsBridge.anchor(deep, in: entries) { _ in nil }
+        expect(orphan.id == "n0" && orphan.depth == 1, "orphan focus hangs off the root")
+    }
+
+    static func latch() {
+        var value: UInt64 = 4
+        InputGeneration.state = ({ value }, { value = $0 })
+        defer { InputGeneration.state = InputGeneration.system }
+        InputGeneration.publish(stopped: true)
+        expect(value == 7 && InputGeneration.read() & 1 == 1, "stop latches")
+        InputGeneration.publish(stopped: false)
+        expect(value == 8, "reset clears the latch in a new generation")
+    }
+
     static func captureChecks() {
         let rect = CGRect(x: -300, y: 50, width: 200, height: 100)
         let windows: [[String: Any]] = ["starfall-hud", "Notes", "starfall-overlay", "Other"].enumerated().map { i, owner in

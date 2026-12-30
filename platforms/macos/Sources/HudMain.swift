@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import JavaScriptCore
 import WebKit
 
 final class HudPanel: NSPanel {
@@ -61,6 +62,9 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         panel.delegate = self
         let config = WKWebViewConfiguration()
         config.userContentController.add(self, name: "starfallHud")
+        if let script = Self.secretScript(ProcessInfo.processInfo.environment["STARFALL_SECRET"]) {
+            config.userContentController.addUserScript(script)
+        }
         web = WKWebView(frame: NSRect(origin: .zero, size: panel.frame.size), configuration: config)
         web.autoresizingMask = [.width, .height]
         web.navigationDelegate = self
@@ -95,6 +99,12 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     static func shouldPause(running: Bool, ownWindow: Bool, source: Int64?, isConstellation: Bool = false) -> Bool {
         running && !ownWindow && !isConstellation && source != OsBridge.inputMarker
+    }
+
+    static func secretScript(_ secret: String?) -> WKUserScript? {
+        guard let secret, !secret.isEmpty, let json = try? JSONEncoder().encode(secret) else { return nil }
+        return WKUserScript(source: "window.STARFALL_SECRET = \(String(decoding: json, as: UTF8.self));",
+                            injectionTime: .atDocumentStart, forMainFrameOnly: true)
     }
 
     static func makePanel() -> HudPanel {
@@ -343,6 +353,13 @@ enum HudSelfTest {
         check(!HudController.shouldPause(running: true, ownWindow: true, source: 0), "HUD input")
         check(!HudController.shouldPause(running: true, ownWindow: false, source: OsBridge.inputMarker), "agent input")
         check(!HudController.shouldPause(running: true, ownWindow: false, source: 0, isConstellation: true), "constellation input")
+        check(HudController.secretScript(nil) == nil && HudController.secretScript("") == nil, "no secret, no script")
+        let secret = "a\"b\\c\n</script>"
+        let script = HudController.secretScript(secret)
+        check(script?.injectionTime == .atDocumentStart && script?.isForMainFrameOnly == true, "secret stays in the main frame")
+        let context = JSContext()
+        context?.evaluateScript("var window = {};" + (script?.source ?? ""))
+        check(context?.evaluateScript("window.STARFALL_SECRET")?.toString() == secret, "secret survives encoding")
         if failures.isEmpty {
             print("hud self-test: ok")
             return 0
@@ -355,6 +372,7 @@ enum HudSelfTest {
 @main
 enum HudMain {
     static func main() {
+        OsBridge.serveGrab()
         let arguments = Array(CommandLine.arguments.dropFirst())
         if let first = arguments.first, OsBridge.commands.contains(first) {
             exit(OsBridge.run(arguments))

@@ -51,13 +51,11 @@ extension HudController: WKScriptMessageHandler {
     }
 
     private func handleConstellation(_ body: [String: Any]) {
-        guard let id = body["id"] as? Int,
-              let path = body["path"] as? String,
-              path.hasPrefix("/api/"),
-              !path.contains("..") else { return }
+        guard let id = body["id"] as? Int else { return }
+        guard let path = body["path"] as? String, path.hasPrefix("/api/"), !path.contains("..") else { captureFailed(id); return }
         let method = (body["method"] as? String ?? "GET").uppercased()
         let port = ProcessInfo.processInfo.environment["CONSTELLATION_PORT"] ?? "4207"
-        guard let target = URL(string: "http://127.0.0.1:\(port)\(path)") else { return }
+        guard let target = URL(string: "http://127.0.0.1:\(port)\(path)") else { captureFailed(id); return }
         var req = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: path == "/api/chat" ? 120 : 15)
         req.httpMethod = method
         if let payload = body["body"] as? String, method != "GET" {
@@ -83,12 +81,12 @@ extension HudController: WKScriptMessageHandler {
     }
 
     private func handleCaptureUpload(_ body: [String: Any]) {
-        guard let id = body["id"] as? Int,
-              let x = body["x"] as? Double,
+        guard let id = body["id"] as? Int else { return }
+        guard let x = body["x"] as? Double,
               let y = body["y"] as? Double,
               let w = body["w"] as? Double,
               let h = body["h"] as? Double,
-              w > 1, h > 1 else { return }
+              w > 1, h > 1 else { captureFailed(id); return }
         let name = (body["name"] as? String) ?? "region.png"
         let rect = CGRect(x: x, y: y, width: w, height: h)
         guard (agentBusy || agentRunning), panel.isVisible, picker.selection.targets.contains(where: { $0.bounds.quartzRect == rect }) else {
@@ -96,10 +94,9 @@ extension HudController: WKScriptMessageHandler {
             return
         }
         clearOverlays()
-        let window = CGWindowID(panel.windowNumber)
         bridge.captures.insert(id)
         bridge.captureQueue.async { [weak self] in
-            let image = CGWindowListCreateImage(rect, .optionOnScreenBelowWindow, window, .bestResolution)
+            let image = OsBridge.capture(rect)
             let png = image.flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
             DispatchQueue.main.async {
                 guard let self, self.bridge.captures.remove(id) != nil else { return }
@@ -116,7 +113,7 @@ extension HudController: WKScriptMessageHandler {
     private func upload(_ png: Data, name: String, id: Int) {
         let port = ProcessInfo.processInfo.environment["CONSTELLATION_PORT"] ?? "4207"
         let encodedName = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "region.png"
-        guard let target = URL(string: "http://127.0.0.1:\(port)/api/attachments?name=\(encodedName)") else { return }
+        guard let target = URL(string: "http://127.0.0.1:\(port)/api/attachments?name=\(encodedName)") else { captureFailed(id); return }
         var req = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         req.httpMethod = "POST"
         req.httpBody = png

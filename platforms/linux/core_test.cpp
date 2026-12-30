@@ -441,6 +441,190 @@ static void test_capture() {
           sfl::os::base64("abc") == "YWJj");
 }
 
+static sfl::os::Host atspi_host(std::map<std::string, std::string> vars, bool walked, const std::string& output,
+                                std::vector<std::string>* calls = nullptr) {
+    sfl::os::Host host = fake_host(
+        vars, {{"xdotool getdisplaygeometry", "1920 1080\n"},
+               {"xdotool getactivewindow", "77\n"},
+               {"xdotool getwindowgeometry --shell 77", "WINDOW=77\nX=10\nY=20\nWIDTH=300\nHEIGHT=200\nSCREEN=0\n"},
+               {"xdotool getwindowname 77", "Sign in\n"},
+               {"xdotool getwindowpid 77", "42\n"}});
+    const auto xdotool = host.run;
+    host.run = [=](const std::vector<std::string>& args) {
+        if (calls) calls->push_back(joined(args));
+        if (args[0] != "python3") return xdotool(args);
+        if (args.size() > 4) CHECK(args[4] == "42" && args[5] == "Sign in" && args[6] == "199" && args[7] == "12");
+        return sfl::os::Output{walked, output};
+    };
+    return host;
+}
+
+static std::string node_line(const std::string& id, const std::string& parent, const std::string& role,
+                             const std::string& title, const std::string& extra = R"("secure":false)") {
+    return "{\"id\":\"" + id + "\",\"parent_id\":\"" + parent + "\",\"role\":\"" + role + "\",\"title\":\"" + title +
+           "\",\"depth\":1,\"bounds\":{\"x\":1,\"y\":2,\"w\":3,\"h\":4},\"enabled\":true," + extra + "}\n";
+}
+
+static std::vector<sfl::Json> observed(const std::string& output, bool walked = true) {
+    sfl::Json json;
+    CHECK(json_of(sfl::os::handle(R"({"op":"observe"})", atspi_host({{"DISPLAY", ":0"}}, walked, output)).json, json));
+    const sfl::Json* nodes = json.get("nodes");
+    CHECK(nodes && !nodes->items.empty() && field(nodes->items[0], "id") == "x11:77" && !nodes->items[0].get("parent_id"));
+    return nodes ? nodes->items : std::vector<sfl::Json>();
+}
+
+static bool flagged(const sfl::Json& json, const char* key) {
+    const sfl::Json* found = json.get(key);
+    CHECK(found && found->type == sfl::Json::Bool);
+    return found && found->flag;
+}
+
+static void test_atspi_roles() {
+    const std::pair<const char*, const char*> roles[] = {
+        {"frame", "window"}, {"dialog", "dialog"}, {"alert", "dialog"}, {"push button", "button"}, {"button", "button"},
+        {"toggle button", "button"}, {"entry", "text_field"}, {"text", "text_field"}, {"password text", "text_field"},
+        {"text area", "text_area"}, {"terminal", "text_area"}, {"search box", "search_field"}, {"link", "link"},
+        {"check menu item", "menu_item"}, {"page tab", "tab"}, {"check box", "check_box"}, {"Radio Button", "radio_button"},
+        {"combo box", "combo_box"}, {"list box", "list"}, {"tree table", "list"}, {"table cell", "list_item"},
+        {"label", "static_text"}, {"static", "static_text"}, {"icon", "image"}, {"panel", "group"},
+        {"scroll pane", "scroll_area"}, {"tool bar", "toolbar"}, {"slider", "unknown"}, {"", "unknown"}};
+    for (const auto& role : roles) CHECK(std::string(sfl::os::atspi_role(role.first)) == role.second);
+    for (const char* wire : {"window", "dialog", "button", "text_field", "text_area", "search_field", "link", "menu_item", "tab",
+                             "check_box", "radio_button", "combo_box", "list", "list_item", "static_text", "image", "group",
+                             "scroll_area", "toolbar", "unknown"})
+        CHECK(std::string(sfl::os::atspi_role(wire)) == wire);
+}
+
+static void test_atspi_tree() {
+    const std::string tree =
+        node_line("0", "", "panel", "") +
+        node_line("0.0", "0", "push button", "Save \\\"it\\\"", R"("secure":false,"actions":["click",7,"press"])") +
+        node_line("0.1", "0", "entry", "Name", R"("secure":false,"focused":true,"value":"Ada")") +
+        node_line("0.2", "missing", "slider", "", R"("secure":false,"value":"")");
+    const auto nodes = observed(tree);
+    CHECK(nodes.size() == 5);
+    if (nodes.size() != 5) return;
+    CHECK(!flagged(nodes[0], "focused") && flagged(nodes[3], "focused") && !flagged(nodes[2], "focused"));
+    CHECK(field(nodes[1], "id") == "atspi:77:0" && field(nodes[1], "parent_id") == "x11:77" && !nodes[1].get("value"));
+    CHECK(field(nodes[2], "role") == "button" && field(nodes[2], "title") == "Save \"it\"" && flagged(nodes[2], "enabled"));
+    CHECK(field(nodes[2], "parent_id") == "atspi:77:0" && field(*nodes[2].get("bounds"), "w") == "3");
+    CHECK(nodes[2].get("actions")->items.size() == 2 && nodes[2].get("actions")->items[1].text == "press");
+    CHECK(field(nodes[3], "role") == "text_field" && field(nodes[3], "value") == "Ada");
+    CHECK(field(nodes[4], "parent_id") == "x11:77" && field(nodes[4], "role") == "unknown" && field(nodes[4], "value").empty());
+
+    const auto wild = observed(
+        R"({"id":"a","secure":false,"depth":99,"bounds":{"x":-1e99,"y":1e999,"w":-5,"h":2.6}})" "\n"
+        R"({"id":"b","secure":false,"depth":-3,"bounds":[1]})" "\n");
+    CHECK(wild.size() == 3);
+    if (wild.size() != 3) return;
+    const sfl::Json& bounds = *wild[1].get("bounds");
+    CHECK(field(bounds, "x") == "-1000000" && field(bounds, "y") == "1000000" && field(bounds, "w") == "0" &&
+          field(bounds, "h") == "3");
+    CHECK(field(wild[1], "depth") == "12" && field(wild[2], "depth") == "1" && field(*wild[2].get("bounds"), "w") == "0");
+}
+
+static void test_atspi_redaction() {
+    const std::string leak = R"("value":"hunter2","actions":["hunter2"])";
+    const std::string clean = R"({"id":"0","role":"password text","title":"","depth":1,"bounds":{"x":1,"y":2,"w":3,"h":4},"secure":true})";
+    for (const std::string& line :
+         {clean + "\n", node_line("0", "", "password text", "hunter2", R"("secure":true,)" + leak),
+          node_line("0", "", "password text", "hunter2", R"("secure":false,)" + leak),
+          node_line("0", "", "entry", "hunter2", R"("secure":true,)" + leak), node_line("0", "", "entry", "hunter2", leak),
+          node_line("0", "", "entry", "hunter2", R"("secure":"no",)" + leak)}) {
+        const std::string children = node_line("0.0", "0", "label", "hunter2") + node_line("0.0.0", "0.0", "label", "hunter2");
+        for (const std::string& output : {line + children, children + line}) {
+            const auto nodes = observed(output);
+            CHECK(nodes.size() == 2);
+            if (nodes.size() != 2) continue;
+            CHECK(flagged(nodes[1], "secure") && field(nodes[1], "title").empty() && !nodes[1].get("value"));
+            CHECK(nodes[1].get("actions")->items.empty() && field(nodes[1], "role") == "text_field");
+            CHECK(sfl::os::handle(R"({"op":"observe"})", atspi_host({{"DISPLAY", ":0"}}, true, output)).json.find("hunter2") ==
+                  std::string::npos);
+        }
+    }
+    const auto repeated = observed(node_line("0", "", "entry", "hunter2") + node_line("0", "", "entry", "", R"("secure":true)"));
+    CHECK(repeated.size() == 2 && flagged(repeated[1], "secure") && field(repeated[1], "title").empty());
+
+    sfl::os::Node node;
+    node.id = "0";
+    node.title = node.value = "hunter2";
+    node.has_value = true;
+    node.actions = {"hunter2"};
+    sfl::os::Window root;
+    root.id = "77";
+    CHECK(sfl::os::node_json(node, root).find("hunter2") == std::string::npos);
+    node.secure = false;
+    CHECK(sfl::os::node_json(node, root).find("hunter2") != std::string::npos);
+}
+
+static void test_atspi_limits() {
+    std::string many;
+    for (int n = 0; n < 500; ++n) many += node_line(std::to_string(n), "", "label", "row");
+    const auto capped = observed(many);
+    CHECK(capped.size() == 200 && field(capped.back(), "id") == "atspi:77:198");
+
+    const std::string good = node_line("0", "", "label", "ok");
+    for (const std::string& empty : {std::string(), std::string("\n\n"), std::string("Traceback\n{\n[]\n{\"id\":7}\n{\"id\":\"\"}"),
+                                     node_line("a", "b", "label", "") + node_line("b", "a", "label", "")}) {
+        const auto nodes = observed(empty);
+        CHECK(nodes.size() == 1 && flagged(nodes[0], "focused") && field(nodes[0], "title") == "Sign in");
+    }
+    CHECK(observed(good, false).size() == 1);
+    CHECK(observed("junk\n" + good + good + good.substr(0, 40)).size() == 2);
+}
+
+static void test_wayland() {
+    std::vector<std::string> calls;
+    sfl::os::Host pure = atspi_host({{"WAYLAND_DISPLAY", "wayland-0"}, {"DISPLAY", ""}}, true, "", &calls);
+    pure.has_tool = [](const std::string&) { return true; };
+    sfl::Json json;
+    CHECK(json_of(sfl::os::handle(R"({"op":"permissions"})", pure).json, json));
+    CHECK(!flagged(json, "accessibility") && !flagged(json, "automation") && !flagged(json, "screen_recording"));
+    CHECK(field(json, "note") == "Wayland session without XWayland DISPLAY is not supported; enable XWayland or run under X11");
+    for (const char* request :
+         {R"({"op":"observe"})", R"({"op":"cursor_pos"})", R"({"op":"element_at","args":{"x":1,"y":1}})",
+          R"({"op":"click","args":{"x":1,"y":1}})", R"({"op":"move_cursor","args":{"x":1,"y":1}})",
+          R"({"op":"drag","args":{"from_x":1,"from_y":1,"to_x":2,"to_y":2}})", R"({"op":"scroll","args":{"dy":1}})",
+          R"({"op":"type_text","args":{"text":"a"}})", R"({"op":"paste","args":{"text":"a"}})",
+          R"({"op":"key_combo","args":{"keys":["a"]}})", R"({"op":"key_hold","args":{"key":"a","down":true}})",
+          R"({"op":"capture"})", R"({"op":"frame_hash"})"}) {
+        CHECK(json_of(sfl::os::handle(request, pure).json, json));
+        CHECK(!flagged(json, "ok") && field(json, "error") == "unsupported");
+        CHECK(field(json, "detail") == "Wayland session without XWayland is not supported");
+    }
+    CHECK(calls.empty());
+
+    sfl::os::Host nested = atspi_host({{"WAYLAND_DISPLAY", "wayland-0"}, {"DISPLAY", ":0"}}, true, "");
+    nested.has_tool = [](const std::string&) { return true; };
+    CHECK(json_of(sfl::os::handle(R"({"op":"permissions"})", nested).json, json));
+    CHECK(flagged(json, "accessibility") && flagged(json, "automation") && !flagged(json, "screen_recording"));
+    CHECK(field(json, "note").find("only X11 apps") != std::string::npos);
+    CHECK(sfl::os::handle(R"({"op":"observe"})", nested).ok);
+    CHECK(json_of(sfl::os::handle(R"({"op":"capture"})", nested).json, json) && field(json, "error") == "unsupported");
+}
+
+static void test_permission_notes() {
+    const auto note = [](std::map<std::string, std::string> vars, bool walked, std::vector<std::string> tools, bool access) {
+        sfl::os::Host host = vars.count("BROKEN") ? fake_host(vars, {}) : atspi_host(vars, walked, "");
+        host.has_tool = [tools](const std::string& name) {
+            for (const auto& tool : tools)
+                if (tool == name) return true;
+            return false;
+        };
+        sfl::Json json;
+        CHECK(json_of(sfl::os::handle(R"({"op":"permissions"})", host).json, json));
+        CHECK(flagged(json, "accessibility") == access && flagged(json, "automation") == access);
+        return field(json, "note");
+    };
+    const auto has = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };
+    CHECK(has(note({{"DISPLAY", ":0"}}, true, {"xdotool", "python3", "scrot"}, true), "element tree via AT-SPI2"));
+    CHECK(has(note({{"DISPLAY", ":0"}}, false, {"xdotool", "python3"}, true), "install python3 and python3-pyatspi"));
+    CHECK(has(note({{"DISPLAY", ":0"}}, true, {"xdotool"}, true), "install python3 and python3-pyatspi"));
+    CHECK(has(note({{"DISPLAY", ":0"}, {"BROKEN", "1"}}, true, {}, false), "install xdotool"));
+    CHECK(has(note({{"DISPLAY", ":0"}, {"BROKEN", "1"}}, true, {"xdotool"}, false), "check DISPLAY"));
+    CHECK(has(note({}, true, {"xdotool"}, false), "No X11 display"));
+}
+
 int main() {
     test_commands();
     test_line_buffer();
@@ -451,6 +635,12 @@ int main() {
     test_open_app();
     test_capture();
     test_os_bridge();
+    test_atspi_roles();
+    test_atspi_tree();
+    test_atspi_redaction();
+    test_atspi_limits();
+    test_wayland();
+    test_permission_notes();
     if (failures) return 1;
     std::puts("core_test: ok");
     return 0;

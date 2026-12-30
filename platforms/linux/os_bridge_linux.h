@@ -1,7 +1,9 @@
 #pragma once
 #include <cmath>
 #include <istream>
+#include <map>
 #include <ostream>
+#include <set>
 
 #include "core.h"
 
@@ -17,6 +19,13 @@ constexpr std::size_t kMaxText = 20000;
 constexpr std::size_t kMaxKeys = 16;
 constexpr int kDesktopLaunchMs = 2000;
 constexpr int kBinaryLaunchMs = 400;
+constexpr std::size_t kMaxNodes = 200;
+constexpr int kMaxDepth = 12;
+constexpr std::size_t kMaxActions = 8;
+constexpr std::size_t kMaxNodeId = 128;
+constexpr const char* kPureWayland = "Wayland session without XWayland is not supported";
+constexpr const char* kPureWaylandNote =
+    "Wayland session without XWayland DISPLAY is not supported; enable XWayland or run under X11";
 
 enum class Op {
     Permissions, Observe, CursorPos, ElementAt, OpenUrl, AudioCaps, Click, MoveCursor, Drag, Scroll,
@@ -334,7 +343,13 @@ struct Window {
     std::string id, title, app;
 };
 
-inline bool x11(const Host& host) { return detect_session(host.env) == Session::X11; }
+inline bool pure_wayland(const Host& host) {
+    return !host.env("WAYLAND_DISPLAY").empty() && host.env("DISPLAY").empty();
+}
+
+inline bool x11(const Host& host) { return !host.env("DISPLAY").empty(); }
+
+inline bool xwayland(const Host& host) { return x11(host) && detect_session(host.env) == Session::Wayland; }
 
 inline bool x11_reachable(const Host& host) { return x11(host) && host.run({"xdotool", "getdisplaygeometry"}).ok; }
 
@@ -345,8 +360,9 @@ inline bool display_size(const Host& host, long& width, long& height) {
            integer(screen.text.substr(gap + 1), height) && width > 0 && height > 0;
 }
 
-inline Reply no_x11() {
-    return failure("unsupported", "desktop access needs an X11 session and xdotool; Wayland is not supported");
+inline Reply no_x11(const Host& host) {
+    return failure("unsupported",
+                   pure_wayland(host) ? kPureWayland : "desktop access needs a reachable X11 display and xdotool");
 }
 
 inline bool active_window(const Host& host, Window& out) {
@@ -374,10 +390,259 @@ inline std::string bounds_json(const Window& w) {
            ",\"h\":" + std::to_string(w.h) + "}";
 }
 
-inline std::string node_json(const Window& w) {
+struct Node {
+    std::string id, parent_id, role = "unknown", title, value;
+    bool has_value = false, enabled = false, focused = false, secure = true;
+    Window area;
+    int depth = 1;
+    std::vector<std::string> actions;
+};
+
+static const char* const kAtspiScript = R"PY(import collections, json, os, sys, threading
+rows = []
+gate = threading.Lock()
+def finish():
+    gate.acquire()
+    try:
+        data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in list(rows))
+        sys.stdout.buffer.write(data.encode("utf-8", "replace"))
+        sys.stdout.buffer.flush()
+    finally:
+        os._exit(0)
+timer = threading.Timer(1.4, finish)
+timer.daemon = True
+timer.start()
+import pyatspi
+from gi.repository import Atspi
+pid, title, limit, deepest = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+State = Atspi.StateType
+protected = getattr(pyatspi, "STATE_PROTECTED", None)
+def attempt(call, fallback=None):
+    try:
+        return call()
+    except Exception:
+        return fallback
+def children(node, most):
+    for index in range(min(attempt(node.get_child_count, 0), most)):
+        child = attempt(lambda: node.get_child_at_index(index))
+        if child is not None:
+            yield index, child
+def find_window():
+    apps = [app for _, app in children(pyatspi.Registry.getDesktop(0), 256)]
+    owned = [app for app in apps if pid > 0 and attempt(app.get_process_id, 0) == pid]
+    windows = [window for app in owned or apps for _, window in children(app, 64)]
+    active = [w for w in windows if attempt(lambda: w.get_state_set().contains(State.ACTIVE), False)]
+    named = [w for w in windows if attempt(w.get_name, "") == title]
+    both = [w for w in active if w in named]
+    if owned:
+        found = both or active or named or (windows if len(windows) == 1 else [])
+    else:
+        found = both or (active if pid <= 0 and len(active) == 1 else [])
+    return found[0] if found else None
+def describe(node, key, parent, depth):
+    states = node.get_state_set()
+    if not states.contains(State.SHOWING):
+        return None
+    role = (node.get_role_name() or "").lower()
+    secure = "password" in role or node.get_role() == Atspi.Role.PASSWORD_TEXT
+    secure = secure or (protected is not None and states.contains(protected))
+    area = attempt(lambda: node.get_component_iface().get_extents(Atspi.CoordType.SCREEN))
+    row = {"id": key, "parent_id": parent, "depth": depth, "role": role, "title": "", "actions": [],
+           "bounds": {"x": area.x, "y": area.y, "w": area.width, "h": area.height} if area else {},
+           "enabled": states.contains(State.ENABLED) or states.contains(State.SENSITIVE),
+           "focused": states.contains(State.FOCUSED), "secure": secure}
+    if secure:
+        return row
+    row["title"] = (node.get_name() or node.get_description() or "")[:200]
+    if role in ("entry", "text"):
+        hints = attempt(node.get_attributes) or {}
+        if "search" in hints.get("xml-roles", "") + hints.get("text-input-type", ""):
+            row["role"] = "search box"
+        elif states.contains(State.MULTI_LINE):
+            row["role"] = "text area"
+    text = attempt(node.get_text_iface)
+    number = None if text else attempt(node.get_value_iface)
+    if text:
+        size = min(attempt(lambda: Atspi.Text.get_character_count(text), 0), 1000)
+        value = (attempt(lambda: Atspi.Text.get_text(text, 0, size)) or "").replace("\ufffc", "")
+        if states.contains(State.EDITABLE) or value not in ("", row["title"]):
+            row["value"] = value
+    elif number:
+        value = attempt(lambda: Atspi.Value.get_current_value(number))
+        if value is not None:
+            row["value"] = "%g" % value
+    action = attempt(node.get_action_iface)
+    if action:
+        count = min(attempt(lambda: Atspi.Action.get_n_actions(action), 0), 8)
+        names = [attempt(lambda: Atspi.Action.get_action_name(action, n)) for n in range(count)]
+        row["actions"] = [name[:64] for name in names if name]
+    return row
+def walk():
+    attempt(lambda: Atspi.set_timeout(300, 300))
+    window = find_window()
+    queue = collections.deque([(window, "", 0)] if window else [])
+    while queue:
+        parent, path, depth = queue.popleft()
+        for index, child in children(parent, 400):
+            key = path + "." + str(index) if path else str(index)
+            row = attempt(lambda: describe(child, key, path, depth + 1))
+            if row is None:
+                continue
+            rows.append(row)
+            if len(rows) >= limit:
+                return
+            if not row["secure"] and depth + 1 < deepest:
+                queue.append((child, key, depth + 1))
+walk()
+finish()
+)PY";
+
+inline std::vector<std::string> atspi_command(const Window& window) {
+    return {"python3", "-I", "-c", kAtspiScript, std::to_string(window.pid), window.title,
+            std::to_string(kMaxNodes - 1), std::to_string(kMaxDepth)};
+}
+
+inline const char* atspi_role(const std::string& name) {
+    std::string role = lower(name);
+    for (char& c : role)
+        if (c == '_' || c == '-') c = ' ';
+    const auto is = [&](std::initializer_list<const char*> names) { return detail::one_of(role, names); };
+    if (role.find("password") != std::string::npos) return "text_field";
+    if (is({"window", "frame", "internal frame"})) return "window";
+    if (is({"dialog", "alert", "file chooser", "color chooser", "font chooser"})) return "dialog";
+    if (is({"button", "push button", "toggle button", "push button menu"})) return "button";
+    if (is({"text field", "text", "entry", "spin button", "date editor"})) return "text_field";
+    if (is({"text area", "terminal"})) return "text_area";
+    if (is({"search field", "search box", "searchbox"})) return "search_field";
+    if (is({"link"})) return "link";
+    if (is({"menu item", "menu", "check menu item", "radio menu item", "tearoff menu item"})) return "menu_item";
+    if (is({"tab", "page tab"})) return "tab";
+    if (is({"check box", "switch"})) return "check_box";
+    if (is({"radio button"})) return "radio_button";
+    if (is({"combo box", "autocomplete"})) return "combo_box";
+    if (is({"list", "list box", "table", "tree", "tree table"})) return "list";
+    if (is({"list item", "table cell", "table row", "tree item"})) return "list_item";
+    if (is({"static text", "static", "label", "heading", "paragraph", "caption"})) return "static_text";
+    if (is({"image", "icon", "image map"})) return "image";
+    if (is({"scroll area", "scroll pane", "viewport"})) return "scroll_area";
+    if (is({"toolbar", "tool bar"})) return "toolbar";
+    if (is({"group", "grouping", "panel", "filler", "form", "section", "article", "landmark", "split pane", "layered pane",
+            "root pane", "glass pane", "option pane", "page tab list", "menu bar", "popup menu", "status bar", "document frame",
+            "document web", "document text", "document email", "document spreadsheet", "document presentation"}))
+        return "group";
+    return "unknown";
+}
+
+inline long clamped(const Json* json, double low, double high) {
+    if (!json || json->type != Json::Number) return 0;
+    const double value = std::strtod(json->text.c_str(), nullptr);
+    return std::lround(value < low ? low : value > high ? high : value);
+}
+
+inline bool parse_node(const std::string& line, Node& out) {
+    Json json;
+    if (!JsonReader(line).document(json) || json.type != Json::Object || !detail::text(json, "id", out.id, true) ||
+        out.id.empty() || out.id.size() > kMaxNodeId)
+        return false;
+    const auto text = [&](const char* key) {
+        const Json* found = json.get(key);
+        return found && found->type == Json::String ? found->text : std::string();
+    };
+    const auto is = [&](const char* key, bool wanted) {
+        const Json* found = json.get(key);
+        return found && found->type == Json::Bool && found->flag == wanted;
+    };
+    const std::string role = text("role");
+    out.parent_id = text("parent_id");
+    out.role = atspi_role(role);
+    out.secure = !is("secure", false) || lower(role).find("password") != std::string::npos;
+    out.enabled = is("enabled", true);
+    out.focused = is("focused", true);
+    out.depth = static_cast<int>(clamped(json.get("depth"), 1, kMaxDepth));
+    if (out.depth < 1) out.depth = 1;
+    if (const Json* bounds = json.get("bounds")) {
+        out.area.x = clamped(bounds->get("x"), -kMaxCoordinate, kMaxCoordinate);
+        out.area.y = clamped(bounds->get("y"), -kMaxCoordinate, kMaxCoordinate);
+        out.area.w = clamped(bounds->get("w"), 0, kMaxCoordinate);
+        out.area.h = clamped(bounds->get("h"), 0, kMaxCoordinate);
+    }
+    if (out.secure) return true;
+    out.title = text("title");
+    out.value = text("value");
+    out.has_value = json.get("value") && json.get("value")->type == Json::String;
+    if (const Json* actions = json.get("actions"))
+        for (const auto& action : actions->items)
+            if (action.type == Json::String && out.actions.size() < kMaxActions) out.actions.push_back(action.text);
+    return true;
+}
+
+inline std::vector<Node> atspi_nodes(const std::string& text) {
+    std::vector<Node> parsed;
+    std::map<std::string, std::string> parents;
+    std::set<std::string> hidden;
+    for (std::size_t start = 0; start < text.size();) {
+        std::size_t end = text.find('\n', start);
+        if (end == std::string::npos) end = text.size();
+        Node node;
+        const bool usable = parse_node(text.substr(start, end - start), node);
+        start = end + 1;
+        if (!usable) continue;
+        if (node.secure) hidden.insert(node.id);
+        if (parents.emplace(node.id, node.parent_id).second) parsed.push_back(node);
+    }
+    const auto concealed = [&](const Node& node) {
+        std::string id = node.parent_id;
+        for (int hops = 0; hops <= kMaxDepth; ++hops) {
+            if (hidden.count(id)) return true;
+            const auto parent = parents.find(id);
+            if (parent == parents.end()) return false;
+            id = parent->second;
+        }
+        return true;
+    };
+    std::vector<Node> kept;
+    std::set<std::string> ids;
+    for (auto& node : parsed) {
+        if (kept.size() + 1 >= kMaxNodes) break;
+        if (concealed(node)) continue;
+        if (hidden.count(node.id)) {
+            node.secure = true;
+            node.title.clear();
+            node.actions.clear();
+        }
+        if (!ids.count(node.parent_id)) node.parent_id.clear();
+        ids.insert(node.id);
+        kept.push_back(node);
+    }
+    return kept;
+}
+
+inline std::string node_json(const Window& w, bool focused) {
     return "{\"id\":" + quote("x11:" + w.id) + ",\"role\":\"window\",\"title\":" + quote(w.title) +
-           ",\"bounds\":" + bounds_json(w) +
-           ",\"enabled\":true,\"focused\":true,\"secure\":false,\"actions\":[],\"depth\":0}";
+           ",\"bounds\":" + bounds_json(w) + ",\"enabled\":true,\"focused\":" + boolean(focused) +
+           ",\"secure\":false,\"actions\":[],\"depth\":0}";
+}
+
+inline std::string node_json(const Node& n, const Window& root) {
+    const std::string prefix = "atspi:" + root.id + ":";
+    std::string actions;
+    if (!n.secure)
+        for (const auto& action : n.actions) actions += (actions.empty() ? "" : ",") + quote(action);
+    return "{\"id\":" + quote(prefix + n.id) + ",\"role\":\"" + n.role + "\",\"title\":" + quote(n.secure ? "" : n.title) +
+           (n.has_value && !n.secure ? ",\"value\":" + quote(n.value) : "") + ",\"bounds\":" + bounds_json(n.area) +
+           ",\"enabled\":" + boolean(n.enabled) + ",\"focused\":" + boolean(n.focused) + ",\"secure\":" + boolean(n.secure) +
+           ",\"actions\":[" + actions + "],\"depth\":" + std::to_string(n.depth) +
+           ",\"parent_id\":" + quote(n.parent_id.empty() ? "x11:" + root.id : prefix + n.parent_id) + "}";
+}
+
+inline std::string nodes_json(const Window& root, const std::vector<Node>& nodes) {
+    bool inner = false;
+    std::string rest;
+    for (const auto& node : nodes) {
+        inner = inner || node.focused;
+        rest += "," + node_json(node, root);
+    }
+    return "[" + node_json(root, !inner) + rest + "]";
 }
 
 inline std::string content_hash(const std::string& data) {
@@ -389,13 +654,14 @@ inline std::string content_hash(const std::string& data) {
 }
 
 inline Reply observe(const Host& host) {
-    if (!x11_reachable(host)) return no_x11();
+    if (!x11_reachable(host)) return no_x11(host);
     Window window;
     if (!active_window(host, window)) return failure("target_not_found", "no active window");
     long width = 0, height = 0;
     if (!display_size(host, width, height)) return failure("failed", "display geometry unavailable");
     const std::string w = std::to_string(width), h = std::to_string(height);
-    const std::string nodes = "[" + node_json(window) + "]";
+    const Output walked = host.run(atspi_command(window));
+    const std::string nodes = nodes_json(window, walked.ok ? atspi_nodes(walked.text) : std::vector<Node>());
     const std::string seed = window.app + '\n' + window.title + '\n' + nodes;
     return {true, false,
             "{\"seq\":0,\"timestamp_ms\":" + std::to_string(host.now_ms()) + ",\"app_name\":" + quote(window.app) +
@@ -413,12 +679,12 @@ inline bool pointer(const Host& host, long& x, long& y) {
 
 inline Reply cursor_pos(const Host& host) {
     long x = 0, y = 0;
-    if (!x11(host) || !pointer(host, x, y)) return no_x11();
+    if (!x11(host) || !pointer(host, x, y)) return no_x11(host);
     return {true, false, "{\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) + "}"};
 }
 
 inline Reply element_at(const Host& host, const Request& request) {
-    if (!x11_reachable(host)) return no_x11();
+    if (!x11_reachable(host)) return no_x11(host);
     long x = request.x, y = request.y;
     if (!request.has_point && !pointer(host, x, y)) return failure("failed", "cursor position unavailable");
     Window window;
@@ -443,17 +709,32 @@ inline std::vector<std::string> capture_tools(const Host& host) {
     return found;
 }
 
+inline bool pyatspi_ready(const Host& host) {
+    return host.has_tool("python3") && host.run({"python3", "-I", "-c", "import pyatspi"}).ok;
+}
+
+inline std::string permission_note(const Host& host, bool reachable, bool tree, bool frames) {
+    if (pure_wayland(host)) return kPureWaylandNote;
+    if (!x11(host)) return "No X11 display; set DISPLAY or run inside an X11 session";
+    if (!reachable)
+        return host.has_tool("xdotool") ? "xdotool cannot reach the X11 display; check DISPLAY and XAUTHORITY"
+                                        : "Desktop access needs xdotool in PATH; install xdotool";
+    std::string note = xwayland(host) ? "XWayland session: only X11 apps are visible and accept input"
+                                      : "X11 access and input via xdotool";
+    note += tree ? "; element tree via AT-SPI2"
+                 : "; window-level only, install python3 and python3-pyatspi for the element tree";
+    if (xwayland(host)) return note + "; screen capture needs an X11 session";
+    return frames ? note : note + "; install ImageMagick or scrot for screen capture";
+}
+
 inline Reply permissions(const Host& host) {
     const bool reachable = x11_reachable(host);
-    const bool frames = reachable && !capture_tools(host).empty();
-    const char* note = frames      ? "X11 window-level access and input via xdotool"
-                       : reachable ? "X11 window-level access and input via xdotool; install ImageMagick or scrot for "
-                                     "screen capture"
-                                   : "Desktop queries need an X11 session and xdotool; Wayland is not supported";
+    const bool frames = reachable && !xwayland(host) && !capture_tools(host).empty();
+    const bool tree = reachable && pyatspi_ready(host);
     return {true, false,
-            std::string("{\"accessibility\":") + boolean(reachable) +
+            std::string("{\"accessibility\":") + boolean(reachable) + ",\"automation\":" + boolean(reachable) +
                 ",\"screen_recording\":" + boolean(frames) + ",\"input_monitoring\":" + boolean(reachable) +
-                ",\"note\":" + quote(note) + "}"};
+                ",\"note\":" + quote(permission_note(host, reachable, tree, frames)) + "}"};
 }
 
 inline Reply audio_caps(const Host& host) {
@@ -498,7 +779,8 @@ inline std::string base64(const std::string& data) {
 }
 
 inline Reply frame(const Host& host, bool pixels) {
-    if (!x11_reachable(host)) return no_x11();
+    if (!x11_reachable(host)) return no_x11(host);
+    if (xwayland(host)) return failure("unsupported", "screen capture needs an X11 session; XWayland cannot see the desktop");
     const std::vector<std::string> tools = capture_tools(host);
     if (tools.empty()) return failure("unsupported", "screen capture needs ImageMagick import or scrot in PATH");
     long width = 0, height = 0;
@@ -615,7 +897,7 @@ inline Reply key_combo(const Host& host, const Request& r) {
 }
 
 inline Reply input(const Host& host, const Request& r) {
-    if (!x11_reachable(host)) return no_x11();
+    if (!x11_reachable(host)) return no_x11(host);
     switch (r.op) {
     case Op::Click: return click(host, r);
     case Op::MoveCursor: return move_cursor(host, r);

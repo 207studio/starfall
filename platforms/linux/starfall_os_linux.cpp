@@ -21,7 +21,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int kTimeoutMs = 2000;
 constexpr int kGrabTimeoutMs = 10000;
-constexpr std::size_t kMaxOutput = 64 * 1024;
+constexpr std::size_t kMaxOutput = 2u << 20;
 constexpr std::size_t kMaxFrame = 32u << 20;
 
 int remaining_ms(Clock::time_point deadline) {

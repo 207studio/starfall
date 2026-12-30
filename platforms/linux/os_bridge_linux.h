@@ -10,16 +10,31 @@ namespace os {
 
 constexpr std::size_t kMaxRequest = 1u << 20;
 constexpr double kMaxCoordinate = 1000000;
+constexpr int kMaxScroll = 100000;
+constexpr int kScrollNotch = 100;
+constexpr int kScrollBurst = 50;
+constexpr std::size_t kMaxText = 20000;
+constexpr std::size_t kMaxKeys = 16;
+constexpr int kDesktopLaunchMs = 2000;
+constexpr int kBinaryLaunchMs = 400;
 
-enum class Op { Permissions, Observe, CursorPos, ElementAt, OpenUrl, AudioCaps, Quit };
+enum class Op {
+    Permissions, Observe, CursorPos, ElementAt, OpenUrl, AudioCaps, Click, MoveCursor, Drag, Scroll,
+    TypeText, Paste, KeyCombo, KeyHold, OpenApp, Capture, FrameHash, ResetInput, Quit
+};
 
-static const char* const kOps[] = {"permissions", "observe", "cursor_pos", "element_at", "open_url", "audio_caps", "quit"};
+static const char* const kOps[] = {"permissions", "observe",   "cursor_pos", "element_at",  "open_url",
+                                   "audio_caps",  "click",     "move_cursor", "drag",       "scroll",
+                                   "type_text",   "paste",     "key_combo",  "key_hold",    "open_app",
+                                   "capture",     "frame_hash", "reset_input", "quit"};
 
 struct Request {
     Op op = Op::Permissions;
-    int x = 0, y = 0;
-    bool has_point = false;
-    std::string url;
+    int x = 0, y = 0, to_x = 0, to_y = 0, dx = 0, dy = 0, clicks = 1;
+    bool has_point = false, submit = false, down = false;
+    std::string button = "1";
+    std::string url, text, app_name;
+    std::vector<std::string> keys, modifiers;
 };
 
 struct Reply {
@@ -36,6 +51,10 @@ struct Output {
 struct Host {
     Env env;
     std::function<Output(const std::vector<std::string>&)> run;
+    std::function<bool(const std::vector<std::string>&, const std::string&)> run_stdin;
+    std::function<bool(const std::vector<std::string>&, int)> launch;
+    std::function<bool(const std::string&)> has_tool;
+    std::function<Output(const std::string&)> grab;
     std::function<bool(const std::string&)> open;
     std::function<std::string(long)> process_name;
     std::function<std::int64_t()> now_ms;
@@ -110,6 +129,146 @@ inline bool coordinate(const Json& args, const char* key, int& out) {
     return true;
 }
 
+inline bool given(const Json& args, const char* key) {
+    const Json* found = args.get(key);
+    return found && found->type != Json::Null;
+}
+
+inline bool optional_point(const Json& args, Request& out) {
+    const bool nested = given(args, "point");
+    const Json& from = nested ? *args.get("point") : args;
+    if (!nested && !given(args, "x") && !given(args, "y")) return true;
+    out.has_point = from.type == Json::Object && coordinate(from, "x", out.x) && coordinate(from, "y", out.y);
+    return out.has_point;
+}
+
+struct Key {
+    const char* name;
+    const char* symbol;
+};
+
+inline bool is_modifier(const std::string& symbol) {
+    return detail::one_of(symbol, {"ctrl", "alt", "shift", "super"});
+}
+
+inline std::string key_symbol(const std::string& name) {
+    static const Key named[] = {
+        {"ctrl", "ctrl"}, {"control", "ctrl"}, {"cmd", "ctrl"}, {"command", "ctrl"}, {"meta", "ctrl"},
+        {"alt", "alt"}, {"option", "alt"}, {"shift", "shift"}, {"super", "super"}, {"win", "super"},
+        {"enter", "Return"}, {"return", "Return"}, {"tab", "Tab"}, {"escape", "Escape"}, {"esc", "Escape"},
+        {"backspace", "BackSpace"}, {"del", "Delete"}, {"delete", "Delete"}, {"insert", "Insert"}, {"space", "space"},
+        {"left", "Left"}, {"up", "Up"}, {"right", "Right"}, {"down", "Down"}, {"home", "Home"}, {"end", "End"},
+        {"pageup", "Prior"}, {"page_up", "Prior"}, {"pagedown", "Next"}, {"page_down", "Next"}, {"menu", "Menu"},
+        {"printscreen", "Print"}, {"print", "Print"}, {"capslock", "Caps_Lock"},
+        {";", "semicolon"}, {"=", "equal"}, {",", "comma"}, {"-", "minus"}, {".", "period"}, {"/", "slash"},
+        {"`", "grave"}, {"[", "bracketleft"}, {"\\", "backslash"}, {"]", "bracketright"}, {"'", "apostrophe"}, {"+", "plus"},
+        {"mute", "XF86AudioMute"}, {"volume_up", "XF86AudioRaiseVolume"}, {"volume_down", "XF86AudioLowerVolume"},
+        {"play_pause", "XF86AudioPlay"}, {"media_next", "XF86AudioNext"}, {"media_previous", "XF86AudioPrev"}};
+    const std::string key = lower(name);
+    for (const auto& entry : named)
+        if (key == entry.name || (std::string(entry.symbol).compare(0, 4, "XF86") == 0 && key == lower(entry.symbol)))
+            return entry.symbol;
+    if (key.size() == 1 && ((key[0] >= 'a' && key[0] <= 'z') || (key[0] >= '0' && key[0] <= '9'))) return key;
+    for (int n = 1; n <= 12; ++n)
+        if (key == "f" + std::to_string(n)) return "F" + std::to_string(n);
+    return "";
+}
+
+inline bool add_key(const std::string& symbol, std::vector<std::string>& out) {
+    if (symbol.empty()) return false;
+    for (const auto& held : out)
+        if (held == symbol) return true;
+    out.push_back(symbol);
+    return true;
+}
+
+inline bool read_keys(const Json* list, std::vector<std::string>& modifiers, std::vector<std::string>* keys) {
+    if (!list || list->type != Json::Array || list->items.size() > kMaxKeys) return false;
+    for (const auto& item : list->items) {
+        if (item.type != Json::String) return false;
+        const std::string name = lower(item.text);
+        if (keys && (name == "browser_back" || name == "browser_forward")) {
+            add_key("alt", modifiers);
+            add_key(name == "browser_back" ? "Left" : "Right", *keys);
+            continue;
+        }
+        const std::string symbol = key_symbol(name);
+        if (!keys && !is_modifier(symbol)) return false;
+        if (!add_key(symbol, is_modifier(symbol) ? modifiers : *keys)) return false;
+    }
+    return true;
+}
+
+inline bool typeable(const std::string& text) {
+    if (text.size() > kMaxText) return false;
+    for (std::size_t i = 0; i < text.size();) {
+        const std::size_t length = utf8_length(text, i);
+        if (!length || !text[i]) return false;
+        i += length;
+    }
+    return true;
+}
+
+inline const char* rung_of(Op op) {
+    if (op == Op::OpenUrl) return "browser";
+    return op == Op::OpenApp ? "post_to_pid" : "hid_coordinate";
+}
+
+inline const char* read_args(const Json& args, Request& out) {
+    const auto button = [&] {
+        if (!given(args, "button")) return true;
+        const std::string name = args.get("button")->type == Json::String ? args.get("button")->text : "";
+        out.button = name == "left" ? "1" : name == "middle" ? "2" : name == "right" ? "3" : "";
+        return !out.button.empty();
+    };
+    const auto flag = [&](const char* key, bool& into) {
+        const Json* found = args.get(key);
+        into = found && found->type == Json::Bool && found->flag;
+        return found && found->type == Json::Bool;
+    };
+    const auto delta = [&](const char* key, int& into) {
+        return !given(args, key) || (coordinate(args, key, into) && into >= -kMaxScroll && into <= kMaxScroll);
+    };
+    const char* const bad_button = "button must be left, right or middle";
+    if (given(args, "modifiers") && (out.op == Op::Click || out.op == Op::Drag || out.op == Op::Scroll) &&
+        !read_keys(args.get("modifiers"), out.modifiers, nullptr))
+        return "modifiers must be a list of ctrl, alt, shift, super or cmd";
+    switch (out.op) {
+    case Op::Click:
+        if (!optional_point(args, out) || !out.has_point) return "x and y required";
+        if (!button()) return bad_button;
+        if (given(args, "clicks") && !detail::number(args.get("clicks"), 1, 3, out.clicks)) return "clicks must be 1, 2 or 3";
+        return nullptr;
+    case Op::MoveCursor: return optional_point(args, out) && out.has_point ? nullptr : "x and y required";
+    case Op::Drag:
+        if (!coordinate(args, "from_x", out.x) || !coordinate(args, "from_y", out.y) ||
+            !coordinate(args, "to_x", out.to_x) || !coordinate(args, "to_y", out.to_y))
+            return "from_x, from_y, to_x and to_y required";
+        return button() ? nullptr : bad_button;
+    case Op::Scroll:
+        if (!delta("dx", out.dx) || !delta("dy", out.dy)) return "dx and dy must be numbers within 100000";
+        return optional_point(args, out) ? nullptr : "x and y must both be numbers, or both omitted";
+    case Op::TypeText:
+        if (!detail::text(args, "text", out.text, true) || !typeable(out.text))
+            return "text must be UTF-8 without NUL, at most 20000 bytes";
+        return !given(args, "submit") || flag("submit", out.submit) ? nullptr : "submit must be a boolean";
+    case Op::Paste: return detail::text(args, "text", out.text, true) ? nullptr : "missing string: text";
+    case Op::KeyCombo:
+        return read_keys(args.get("keys"), out.modifiers, &out.keys) && out.modifiers.size() + out.keys.size() > 0
+                   ? nullptr
+                   : "keys must be a list of 1 to 16 known key names";
+    case Op::KeyHold: {
+        std::string name;
+        if (!detail::text(args, "key", name, true) || !add_key(key_symbol(name), out.keys))
+            return "key must be a known key name";
+        return flag("down", out.down) ? nullptr : "down must be a boolean";
+    }
+    case Op::OpenApp: return detail::text(args, "app_name", out.app_name, true) ? nullptr : "missing string: app_name";
+    case Op::OpenUrl: return detail::text(args, "url", out.url, true) ? nullptr : "missing string: url";
+    default: return nullptr;
+    }
+}
+
 inline bool build_request(const std::string& name, const Json& args, Request& out, Reply& rejected) {
     out = Request();
     std::size_t index = 0;
@@ -124,24 +283,13 @@ inline bool build_request(const std::string& name, const Json& args, Request& ou
         rejected = failure("invalid_request", "args must be an object");
         return false;
     }
-    const auto given = [&](const char* key) {
-        const Json* found = args.get(key);
-        return found && found->type != Json::Null;
-    };
-    if (out.op == Op::ElementAt && (given("x") || given("y"))) {
-        out.has_point = coordinate(args, "x", out.x) && coordinate(args, "y", out.y);
-        if (!out.has_point) {
-            rejected = failure("invalid_request", "x and y must both be numbers, or both omitted");
-            return false;
-        }
+    if (out.op == Op::ElementAt && !optional_point(args, out)) {
+        rejected = failure("invalid_request", "x and y must both be numbers, or both omitted");
+        return false;
     }
-    if (out.op == Op::OpenUrl) {
-        const Json* url = args.get("url");
-        if (!url || url->type != Json::String) {
-            rejected = outcome(false, "browser", "invalid arguments: missing string: url");
-            return false;
-        }
-        out.url = url->text;
+    if (const char* error = read_args(args, out)) {
+        rejected = outcome(false, rung_of(out.op), std::string("invalid arguments: ") + error);
+        return false;
     }
     return true;
 }
@@ -190,8 +338,15 @@ inline bool x11(const Host& host) { return detect_session(host.env) == Session::
 
 inline bool x11_reachable(const Host& host) { return x11(host) && host.run({"xdotool", "getdisplaygeometry"}).ok; }
 
+inline bool display_size(const Host& host, long& width, long& height) {
+    const Output screen = host.run({"xdotool", "getdisplaygeometry"});
+    const std::size_t gap = screen.text.find(' ');
+    return screen.ok && gap != std::string::npos && integer(screen.text, width) &&
+           integer(screen.text.substr(gap + 1), height) && width > 0 && height > 0;
+}
+
 inline Reply no_x11() {
-    return failure("unsupported", "desktop queries need an X11 session and xdotool; Wayland is not supported");
+    return failure("unsupported", "desktop access needs an X11 session and xdotool; Wayland is not supported");
 }
 
 inline bool active_window(const Host& host, Window& out) {
@@ -238,17 +393,13 @@ inline Reply observe(const Host& host) {
     Window window;
     if (!active_window(host, window)) return failure("target_not_found", "no active window");
     long width = 0, height = 0;
-    const Output screen = host.run({"xdotool", "getdisplaygeometry"});
-    const std::size_t gap = screen.text.find(' ');
-    if (!screen.ok || gap == std::string::npos || !integer(screen.text, width) ||
-        !integer(screen.text.substr(gap + 1), height) || width <= 0 || height <= 0)
-        return failure("failed", "display geometry unavailable");
+    if (!display_size(host, width, height)) return failure("failed", "display geometry unavailable");
     const std::string w = std::to_string(width), h = std::to_string(height);
     const std::string nodes = "[" + node_json(window) + "]";
     const std::string seed = window.app + '\n' + window.title + '\n' + nodes;
     return {true, false,
             "{\"seq\":0,\"timestamp_ms\":" + std::to_string(host.now_ms()) + ",\"app_name\":" + quote(window.app) +
-                ",\"app_pid\":" + std::to_string(window.pid) + ",\"window_title\":" + quote(window.title) +
+                ",\"app_pid\":" + std::to_string(window.pid) + ",\"window_id\":" + window.id + ",\"window_title\":" + quote(window.title) +
                 ",\"window_bounds\":" + bounds_json(window) + ",\"display\":{\"id\":0,\"width_px\":" + w +
                 ",\"height_px\":" + h + ",\"width_pt\":" + w + ".0,\"height_pt\":" + h +
                 ".0,\"scale_factor\":1.0,\"origin_x\":0,\"origin_y\":0},\"nodes\":" + nodes + ",\"content_hash\":\"" +
@@ -275,19 +426,34 @@ inline Reply element_at(const Host& host, const Request& request) {
         y - window.y >= window.h)
         return failure("target_not_found", "no active window at that point");
     return {true, false,
-            "{\"app_name\":" + quote(window.app) + ",\"window_title\":" + quote(window.title) +
+            "{\"app_name\":" + quote(window.app) + ",\"window_id\":" + window.id + ",\"window_title\":" + quote(window.title) +
                 ",\"role\":\"window\",\"title\":" + quote(window.title) +
                 ",\"value\":\"\",\"bounds\":" + bounds_json(window) + ",\"secure\":false}"};
 }
 
+inline std::vector<std::string> capture_command(const std::string& tool, const std::string& path) {
+    if (tool == "import") return {"import", "-silent", "-window", "root", "-quality", "80", "jpeg:" + path};
+    return {"scrot", "-q", "80", path};
+}
+
+inline std::vector<std::string> capture_tools(const Host& host) {
+    std::vector<std::string> found;
+    for (const char* tool : {"import", "scrot"})
+        if (host.has_tool(tool)) found.push_back(tool);
+    return found;
+}
+
 inline Reply permissions(const Host& host) {
     const bool reachable = x11_reachable(host);
-    const char* note = reachable ? "X11 window-level access via xdotool; screen capture is not implemented"
-                                 : "Desktop queries need an X11 session and xdotool; Wayland is not supported";
+    const bool frames = reachable && !capture_tools(host).empty();
+    const char* note = frames      ? "X11 window-level access and input via xdotool"
+                       : reachable ? "X11 window-level access and input via xdotool; install ImageMagick or scrot for "
+                                     "screen capture"
+                                   : "Desktop queries need an X11 session and xdotool; Wayland is not supported";
     return {true, false,
             std::string("{\"accessibility\":") + boolean(reachable) +
-                ",\"screen_recording\":false,\"input_monitoring\":" + boolean(reachable) + ",\"note\":" + quote(note) +
-                "}"};
+                ",\"screen_recording\":" + boolean(frames) + ",\"input_monitoring\":" + boolean(reachable) +
+                ",\"note\":" + quote(note) + "}"};
 }
 
 inline Reply audio_caps(const Host& host) {
@@ -318,6 +484,189 @@ inline Reply open_url(const Host& host, const std::string& url) {
     return outcome(ok, "browser", ok ? "opened " + url : "no handler opened the URL");
 }
 
+inline std::string base64(const std::string& data) {
+    static const char* const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((data.size() + 2) / 3 * 4);
+    for (std::size_t i = 0; i < data.size(); i += 3) {
+        std::uint32_t chunk = 0;
+        for (std::size_t n = 0; n < 3; ++n)
+            chunk = (chunk << 8) | (i + n < data.size() ? static_cast<unsigned char>(data[i + n]) : 0u);
+        for (std::size_t n = 0; n < 4; ++n) out += i + n <= data.size() ? table[(chunk >> (18 - 6 * n)) & 63] : '=';
+    }
+    return out;
+}
+
+inline Reply frame(const Host& host, bool pixels) {
+    if (!x11_reachable(host)) return no_x11();
+    const std::vector<std::string> tools = capture_tools(host);
+    if (tools.empty()) return failure("unsupported", "screen capture needs ImageMagick import or scrot in PATH");
+    long width = 0, height = 0;
+    if (!display_size(host, width, height)) return failure("failed", "display geometry unavailable");
+    for (const auto& tool : tools) {
+        const Output image = host.grab(tool);
+        if (!image.ok || image.text.compare(0, 2, "\xFF\xD8") != 0) continue;
+        return {true, false,
+                "{\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) +
+                    ",\"scale_factor\":1.0,\"bytes_b64\":\"" + (pixels ? base64(image.text) : "") +
+                    "\",\"content_hash\":\"" + content_hash(image.text) + "\"}"};
+    }
+    return failure("failed", "screen capture failed");
+}
+
+inline std::string joined(const std::vector<std::string>& keys) {
+    std::string out;
+    for (const auto& key : keys) out += (out.empty() ? "" : "+") + key;
+    return out;
+}
+
+inline Reply synthesized(bool ok, const char* detail) {
+    return outcome(ok, "hid_coordinate", ok ? detail : "xdotool failed to send input");
+}
+
+inline bool on_display(const Host& host, int x, int y) {
+    long width = 0, height = 0;
+    return display_size(host, width, height) && x >= 0 && y >= 0 && x < width && y < height;
+}
+
+inline Reply off_display() { return outcome(false, "hid_coordinate", "point is outside the display"); }
+
+inline bool send(const Host& host, const std::vector<std::string>& modifiers, const std::vector<std::string>& steps,
+                 const std::string& button) {
+    const std::string held = joined(modifiers);
+    std::vector<std::string> args{"xdotool"};
+    if (!held.empty()) args.insert(args.end(), {"keydown", held});
+    args.insert(args.end(), steps.begin(), steps.end());
+    if (!held.empty()) args.insert(args.end(), {"keyup", held});
+    if (host.run(args).ok) return true;
+    host.run({"xdotool", "mouseup", button});
+    if (!held.empty()) host.run({"xdotool", "keyup", held});
+    return false;
+}
+
+inline Reply click(const Host& host, const Request& r) {
+    if (!on_display(host, r.x, r.y)) return off_display();
+    return synthesized(send(host, r.modifiers,
+                            {"mousemove", std::to_string(r.x), std::to_string(r.y), "click", "--repeat",
+                             std::to_string(r.clicks), "--delay", "60", r.button},
+                            r.button),
+                       "clicked");
+}
+
+inline bool move(const Host& host, const Request& r) {
+    return host.run({"xdotool", "mousemove", std::to_string(r.x), std::to_string(r.y)}).ok;
+}
+
+inline Reply move_cursor(const Host& host, const Request& r) {
+    return on_display(host, r.x, r.y) ? synthesized(move(host, r), "moved") : off_display();
+}
+
+inline Reply drag(const Host& host, const Request& r) {
+    if (!on_display(host, r.x, r.y) || !on_display(host, r.to_x, r.to_y)) return off_display();
+    std::vector<std::string> steps{"mousemove", std::to_string(r.x), std::to_string(r.y), "mousedown", r.button};
+    constexpr int parts = 5;
+    for (int n = 1; n <= parts; ++n)
+        steps.insert(steps.end(), {"sleep", "0.03", "mousemove", std::to_string(r.x + (r.to_x - r.x) * n / parts),
+                                   std::to_string(r.y + (r.to_y - r.y) * n / parts)});
+    steps.insert(steps.end(), {"sleep", "0.03", "mouseup", r.button});
+    return synthesized(send(host, r.modifiers, steps, r.button), "dragged");
+}
+
+inline Reply scroll(const Host& host, const Request& r) {
+    if (r.has_point && !on_display(host, r.x, r.y)) return off_display();
+    if (r.has_point && !move(host, r)) return synthesized(false, "");
+    const auto axis = [&](int amount, const char* forward, const char* backward) {
+        const std::string button = amount > 0 ? forward : backward;
+        for (int left = (std::abs(amount) + kScrollNotch - 1) / kScrollNotch; left > 0; left -= kScrollBurst)
+            if (!send(host, r.modifiers,
+                      {"click", "--repeat", std::to_string(left < kScrollBurst ? left : kScrollBurst), "--delay", "1", button},
+                      button))
+                return false;
+        return true;
+    };
+    return synthesized(axis(r.dy, "4", "5") && axis(r.dx, "6", "7"), "scrolled");
+}
+
+inline Reply type_text(const Host& host, const Request& r) {
+    const bool brief = r.text.size() <= 1000;
+    const std::size_t limit = brief ? 64 : 512;
+    for (std::size_t start = 0; start < r.text.size();) {
+        std::size_t end = start;
+        for (std::size_t next = start; next < r.text.size() && next - start < limit; end = next)
+            next += utf8_length(r.text, next);
+        if (!host.run({"xdotool", "type", "--delay", brief ? "12" : "1", "--", r.text.substr(start, end - start)}).ok)
+            return synthesized(false, "");
+        start = end;
+    }
+    return synthesized(!r.submit || host.run({"xdotool", "key", "Return"}).ok, "typed");
+}
+
+inline Reply paste(const Host& host, const Request& r) {
+    if (!host.has_tool("xclip")) return failure("unsupported", "paste needs xclip in PATH");
+    if (!host.run_stdin({"xclip", "-selection", "clipboard"}, r.text))
+        return outcome(false, "hid_coordinate", "xclip could not set the clipboard");
+    return synthesized(host.run({"xdotool", "key", "ctrl+v"}).ok, "pasted");
+}
+
+inline Reply key_combo(const Host& host, const Request& r) {
+    std::vector<std::string> keys = r.modifiers;
+    keys.insert(keys.end(), r.keys.begin(), r.keys.end());
+    return synthesized(host.run({"xdotool", "key", joined(keys)}).ok, "keys");
+}
+
+inline Reply input(const Host& host, const Request& r) {
+    if (!x11_reachable(host)) return no_x11();
+    switch (r.op) {
+    case Op::Click: return click(host, r);
+    case Op::MoveCursor: return move_cursor(host, r);
+    case Op::Drag: return drag(host, r);
+    case Op::Scroll: return scroll(host, r);
+    case Op::TypeText: return type_text(host, r);
+    case Op::Paste: return paste(host, r);
+    case Op::KeyCombo: return key_combo(host, r);
+    default:
+        return synthesized(host.run({"xdotool", r.down ? "keydown" : "keyup", joined(r.keys)}).ok,
+                           r.down ? "key held" : "key released");
+    }
+}
+
+inline std::string desktop_name(const std::string& name) {
+    std::string out = lower(name);
+    for (char& c : out)
+        if (c == ' ') c = '-';
+    return out;
+}
+
+inline bool safe_app_name(const std::string& name) {
+    if (name.empty() || name.size() > 128 || name.front() == '-' || name.front() == '.' || name.front() == ' ' ||
+        name.back() == ' ')
+        return false;
+    for (const char c : name) {
+        const auto u = static_cast<unsigned char>(c);
+        const bool word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || u >= 0x80;
+        if (!word && c != ' ' && c != '.' && c != '_' && c != '-' && c != '+') return false;
+    }
+    std::string stem = desktop_name(name);
+    stem = stem.substr(0, stem.find('.'));
+    while (!stem.empty() && (stem.back() == '-' || (stem.back() >= '0' && stem.back() <= '9'))) stem.pop_back();
+    return !detail::one_of(stem, {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "busybox", "python", "perl",
+                                  "ruby", "node", "env", "xargs", "sudo", "su", "doas", "pkexec", "rm", "dd", "mkfs",
+                                  "shutdown", "reboot", "poweroff", "halt"});
+}
+
+inline Reply open_app(const Host& host, const std::string& name) {
+    if (!safe_app_name(name)) return outcome(false, "post_to_pid", "blocked: not an application name");
+    std::vector<std::string> candidates{name};
+    if (desktop_name(name) != name) candidates.push_back(desktop_name(name));
+    const bool desktop = host.has_tool("gtk-launch");
+    bool ok = false;
+    for (const auto& candidate : candidates)
+        ok = ok || (desktop && host.launch({"gtk-launch", candidate}, kDesktopLaunchMs));
+    for (const auto& candidate : candidates)
+        ok = ok || (host.has_tool(candidate) && host.launch({candidate}, kBinaryLaunchMs));
+    return outcome(ok, "post_to_pid", (ok ? "opened " : "application not found: ") + name);
+}
+
 inline Reply run(const Request& request, const Host& host) {
     switch (request.op) {
     case Op::Permissions: return permissions(host);
@@ -326,6 +675,18 @@ inline Reply run(const Request& request, const Host& host) {
     case Op::ElementAt: return element_at(host, request);
     case Op::OpenUrl: return open_url(host, request.url);
     case Op::AudioCaps: return audio_caps(host);
+    case Op::Click:
+    case Op::MoveCursor:
+    case Op::Drag:
+    case Op::Scroll:
+    case Op::TypeText:
+    case Op::Paste:
+    case Op::KeyCombo:
+    case Op::KeyHold: return input(host, request);
+    case Op::OpenApp: return open_app(host, request.app_name);
+    case Op::Capture: return frame(host, true);
+    case Op::FrameHash: return frame(host, false);
+    case Op::ResetInput: return outcome(true, "hid_coordinate", "input reset");
     case Op::Quit: break;
     }
     return {true, true, "{\"ok\":true}"};

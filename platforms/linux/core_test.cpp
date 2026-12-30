@@ -127,7 +127,22 @@ static void test_urls() {
     CHECK(sfl::load_config(env_of({})).url == sfl::kDefaultUrl);
     CHECK(sfl::load_config(env_of({{"STARFALL_HUD_URL", "http://127.0.0.1:5000/"}})).url == "http://127.0.0.1:5000/");
     CHECK(sfl::load_config(env_of({{"STARFALL_HUD_URL", "http://example.com/"}})).url == sfl::kDefaultUrl);
+    const sfl::Env hud = env_of({{"STARFALL_HUD_URL", "http://127.0.0.1:5000/"}});
+    CHECK(sfl::load_config(hud, {"--url", "http://localhost:6000/"}).url == "http://localhost:6000/");
+    CHECK(sfl::load_config(hud, {"--url", "http://example.com/"}).url == "http://127.0.0.1:5000/");
+    CHECK(sfl::load_config(hud, {"--url"}).url == "http://127.0.0.1:5000/");
+    CHECK(sfl::load_config(env_of({}), {"--verbose", "--url", "http://[::1]:7000/"}).url == "http://[::1]:7000/");
     CHECK(sfl::overlay_disabled(env_of({{"STARFALL_NO_OVERLAY", "1"}})) && !sfl::overlay_disabled(env_of({})));
+}
+
+static void test_scripts() {
+    CHECK(sfl::js_string("a\\b'c\nd\re\xE2\x80\xA8" "f\xE2\x80\xA9" "g\xE2\x80\xA6") ==
+          "'a\\\\b\\'c\\nd\\re\\u2028f\\u2029g\xE2\x80\xA6'");
+    CHECK(sfl::event_script(R"({"type":"hide","label":"'});alert(1);//\n"})") ==
+          R"(window.dispatchEvent(new CustomEvent('starfall:overlay',{detail:JSON.parse('{"type":"hide","label":"\'});alert(1);//\\n"}')}));)");
+    const std::string secret = sfl::secret_script("a'b\\", sfl::kDefaultUrl);
+    CHECK(secret.find("{value:'a\\'b\\\\'}") != std::string::npos);
+    CHECK(secret.find("location.origin===new URL('http://127.0.0.1:4317/').origin") != std::string::npos);
 }
 
 static std::vector<std::string> opened;
@@ -144,6 +159,10 @@ static sfl::os::Host fake_host(std::map<std::string, std::string> vars, std::map
         if (out.ok) out.text = it->second;
         return out;
     };
+    host.run_stdin = [](const std::vector<std::string>&, const std::string&) { return false; };
+    host.launch = [](const std::vector<std::string>&, int) { return false; };
+    host.has_tool = [](const std::string&) { return false; };
+    host.grab = [](const std::string&) { return sfl::os::Output(); };
     host.open = [](const std::string& url) {
         opened.push_back(url);
         return true;
@@ -178,11 +197,13 @@ static void test_os_bridge() {
 
     CHECK(json_of(sfl::os::handle(R"({"op":"observe","args":{}})", x11).json, json));
     CHECK(field(json, "app_name") == "editor" && field(json, "app_pid") == "42" && field(json, "timestamp_ms") == "1234");
+    CHECK(json.get("window_id") && json.get("window_id")->type == sfl::Json::Number && field(json, "window_id") == "77");
     CHECK(field(json, "window_title") == "a \"b\" \xef\xbf\xbd\t" && field(json, "content_hash").size() == 16);
     CHECK(json.get("nodes") && json.get("nodes")->items.size() == 1);
     CHECK(sfl::os::handle(R"({"op":"cursor_pos"})", x11).json == R"({"x":5,"y":-6})");
     CHECK(json_of(sfl::os::handle(R"({"op":"element_at","args":{"x":10,"y":20}})", x11).json, json));
     CHECK(field(json, "role") == "window" && field(json, "app_name") == "editor" && field(json, "value").empty());
+    CHECK(json.get("window_id") && json.get("window_id")->type == sfl::Json::Number && field(json, "window_id") == "77");
     CHECK(field(json, "window_title") == field(json, "title") && json.get("bounds") && json.get("secure"));
     for (const char* omitted : {R"({"op":"element_at"})", R"({"op":"element_at","args":{"x":null,"y":null}})"}) {
         CHECK(json_of(sfl::os::handle(omitted, x11).json, json));
@@ -226,7 +247,7 @@ static void test_os_bridge() {
         CHECK(json_of(sfl::os::handle(invalid, x11).json, json));
         CHECK(field(json, "error") == "invalid_request");
     }
-    CHECK(json_of(sfl::os::handle(R"({"op":"click","args":{}})", x11).json, json));
+    CHECK(json_of(sfl::os::handle(R"({"op":"teleport","args":{}})", x11).json, json));
     CHECK(field(json, "error") == "unknown_op");
 
     std::istringstream in("\n{\"op\":\"cursor_pos\"}\r\n" + std::string(sfl::os::kMaxRequest + 10, 'x') +
@@ -240,11 +261,195 @@ static void test_os_bridge() {
     CHECK(lines.size() == 4 && lines[3] == R"({"ok":true})");
 }
 
+static std::string joined(const std::vector<std::string>& args) {
+    std::string out;
+    for (const auto& arg : args) out += (out.empty() ? "" : " ") + arg;
+    return out;
+}
+
+struct Desktop {
+    std::vector<std::string> calls;
+    std::vector<std::string> tools;
+    std::string piped, image;
+    bool works = true;
+    sfl::os::Host host = fake_host({{"DISPLAY", ":0"}}, {});
+
+    Desktop() {
+        host.run = [this](const std::vector<std::string>& args) {
+            sfl::os::Output out;
+            out.ok = true;
+            if (joined(args) == "xdotool getdisplaygeometry") {
+                out.text = "1920 1080\n";
+                return out;
+            }
+            calls.push_back(joined(args));
+            out.ok = works;
+            return out;
+        };
+        host.run_stdin = [this](const std::vector<std::string>& args, const std::string& input) {
+            calls.push_back(joined(args));
+            piped = input;
+            return works;
+        };
+        host.launch = [this](const std::vector<std::string>& args, int) {
+            calls.push_back(joined(args));
+            return works;
+        };
+        host.has_tool = [this](const std::string& name) {
+            for (const auto& tool : tools)
+                if (tool == name) return true;
+            return false;
+        };
+        host.grab = [this](const std::string& tool) {
+            calls.push_back(tool);
+            return sfl::os::Output{!image.empty(), image};
+        };
+    }
+    Desktop(const Desktop&) = delete;
+    Desktop& operator=(const Desktop&) = delete;
+
+    sfl::Json ask(const std::string& op, const std::string& args) {
+        calls.clear();
+        sfl::Json json;
+        CHECK(json_of(sfl::os::handle("{\"op\":\"" + op + "\",\"args\":" + args + "}", host).json, json));
+        return json;
+    }
+
+    bool sends(const std::string& op, const std::string& args, const std::vector<std::string>& expected) {
+        const sfl::Json json = ask(op, args);
+        const bool ok = json.get("ok") && json.get("ok")->flag && calls == expected;
+        if (!ok)
+            for (const auto& call : calls) std::fprintf(stderr, "%s sent: %s\n", op.c_str(), call.c_str());
+        return ok;
+    }
+
+    bool rejects(const std::string& op, const std::string& args) {
+        const sfl::Json json = ask(op, args);
+        return json.get("ok") && !json.get("ok")->flag && json.get("rung") && calls.empty();
+    }
+};
+
+static void test_input() {
+    Desktop d;
+    CHECK(d.sends("click", R"({"x":5,"y":6})", {"xdotool mousemove 5 6 click --repeat 1 --delay 60 1"}));
+    CHECK(d.sends("click", R"({"point":{"x":5,"y":6},"button":"right","clicks":2,"modifiers":["cmd","shift","ctrl"]})",
+                  {"xdotool keydown ctrl+shift mousemove 5 6 click --repeat 2 --delay 60 3 keyup ctrl+shift"}));
+    for (const char* bad : {"{}", R"({"x":1})", R"({"x":1,"y":1,"button":"side"})", R"({"x":1,"y":1,"clicks":4})",
+                            R"({"x":1,"y":1,"clicks":0})", R"({"x":1,"y":1,"modifiers":["a"]})",
+                            R"({"x":1,"y":1,"modifiers":"ctrl"})", R"({"point":[1,2]})", R"({"x":-1,"y":1})",
+                            R"({"x":1920,"y":1})"})
+        CHECK(d.rejects("click", bad));
+
+    CHECK(d.sends("move_cursor", R"({"x":7,"y":8})", {"xdotool mousemove 7 8"}));
+    CHECK(d.rejects("move_cursor", "{}"));
+
+    CHECK(d.sends("drag", R"({"from_x":0,"from_y":10,"to_x":50,"to_y":0,"button":"middle","modifiers":["alt"]})",
+                  {"xdotool keydown alt mousemove 0 10 mousedown 2 sleep 0.03 mousemove 10 8 sleep 0.03 mousemove 20 6 "
+                   "sleep 0.03 mousemove 30 4 sleep 0.03 mousemove 40 2 sleep 0.03 mousemove 50 0 sleep 0.03 mouseup 2 "
+                   "keyup alt"}));
+    CHECK(d.rejects("drag", R"({"from_x":0,"from_y":10,"to_x":50})"));
+    CHECK(d.rejects("drag", R"({"from_x":0,"from_y":10,"to_x":50,"to_y":5000})"));
+
+    CHECK(d.sends("scroll", R"({"dy":-250,"x":1,"y":2,"modifiers":["ctrl"]})",
+                  {"xdotool mousemove 1 2", "xdotool keydown ctrl click --repeat 3 --delay 1 5 keyup ctrl"}));
+    CHECK(d.sends("scroll", R"({"dx":-100,"dy":5100})",
+                  {"xdotool click --repeat 50 --delay 1 4", "xdotool click --repeat 1 --delay 1 4",
+                   "xdotool click --repeat 1 --delay 1 7"}));
+    CHECK(d.sends("scroll", "{}", {}));
+    CHECK(d.rejects("scroll", R"({"dy":100001})") && d.rejects("scroll", R"({"dy":1,"x":1})"));
+
+    CHECK(d.sends("type_text", R"({"text":"-h \uacf5","submit":true})",
+                  {"xdotool type --delay 12 -- -h \xEA\xB3\xB5", "xdotool key Return"}));
+    CHECK(d.sends("type_text", "{\"text\":\"" + std::string(63, 'a') + "\xEA\xB3\xB5z\"}",
+                  {"xdotool type --delay 12 -- " + std::string(63, 'a') + "\xEA\xB3\xB5", "xdotool type --delay 12 -- z"}));
+    CHECK(d.ask("type_text", "{\"text\":\"" + std::string(20000, 'a') + "\"}").get("ok")->flag && d.calls.size() == 40);
+    CHECK(d.rejects("type_text", "{\"text\":\"" + std::string(20001, 'a') + "\"}"));
+    CHECK(d.rejects("type_text", "{}") && d.rejects("type_text", R"({"text":"a\u0000b"})"));
+    CHECK(d.rejects("type_text", R"({"text":"a","submit":1})") && d.rejects("type_text", "{\"text\":\"\xff\"}"));
+
+    CHECK(field(d.ask("paste", R"({"text":"hi"})"), "error") == "unsupported" && d.calls.empty());
+    d.tools = {"xclip"};
+    CHECK(d.sends("paste", R"({"text":"hi\n"})", {"xclip -selection clipboard", "xdotool key ctrl+v"}) && d.piped == "hi\n");
+
+    const std::pair<const char*, const char*> combos[] = {
+        {R"(["cmd","c"])", "ctrl+c"}, {R"(["T","shift","META"])", "shift+ctrl+t"}, {R"(["browser_back"])", "alt+Left"},
+        {R"(["browser_forward"])", "alt+Right"}, {R"(["del"])", "Delete"}, {R"(["enter"])", "Return"},
+        {R"(["esc"])", "Escape"}, {R"(["alt","F4"])", "alt+F4"}, {R"(["f12"])", "F12"}, {R"(["up"])", "Up"},
+        {R"(["XF86AudioRaiseVolume"])", "XF86AudioRaiseVolume"}, {R"(["ctrl","+"])", "ctrl+plus"}};
+    for (const auto& combo : combos)
+        CHECK(d.sends("key_combo", std::string("{\"keys\":") + combo.first + "}", {std::string("xdotool key ") + combo.second}));
+    for (const char* bad : {"{}", R"({"keys":[]})", R"({"keys":["nope"]})", R"({"keys":["f13"]})", R"({"keys":["--help"]})",
+                            R"({"keys":[1]})", R"({"keys":["a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a"]})"})
+        CHECK(d.rejects("key_combo", bad));
+
+    CHECK(d.sends("key_hold", R"({"key":"cmd","down":true})", {"xdotool keydown ctrl"}));
+    CHECK(d.sends("key_hold", R"({"key":"left","down":false})", {"xdotool keyup Left"}));
+    CHECK(d.rejects("key_hold", R"({"key":"a"})") && d.rejects("key_hold", R"({"key":"nope","down":true})"));
+
+    CHECK(d.sends("reset_input", "{}", {}));
+    CHECK(sfl::os::handle(R"({"op":"reset_input"})", d.host).json ==
+          R"({"ok":true,"rung":"hid_coordinate","detail":"input reset"})");
+
+    d.works = false;
+    CHECK(!d.ask("click", R"({"x":1,"y":1,"modifiers":["ctrl"]})").get("ok")->flag);
+    CHECK(d.calls.size() == 3 && d.calls[1] == "xdotool mouseup 1" && d.calls[2] == "xdotool keyup ctrl");
+
+    const sfl::os::Host wayland = fake_host({{"WAYLAND_DISPLAY", "wayland-0"}, {"DISPLAY", ":0"}}, {});
+    sfl::Json json;
+    for (const char* request :
+         {R"({"op":"click","args":{"x":1,"y":1}})", R"({"op":"move_cursor","args":{"x":1,"y":1}})",
+          R"({"op":"drag","args":{"from_x":1,"from_y":1,"to_x":2,"to_y":2}})", R"({"op":"scroll","args":{"dy":1}})",
+          R"({"op":"type_text","args":{"text":"a"}})", R"({"op":"paste","args":{"text":"a"}})",
+          R"({"op":"key_combo","args":{"keys":["a"]}})", R"({"op":"key_hold","args":{"key":"a","down":true}})",
+          R"({"op":"capture"})", R"({"op":"frame_hash"})"}) {
+        CHECK(json_of(sfl::os::handle(request, wayland).json, json));
+        CHECK(field(json, "error") == "unsupported");
+    }
+}
+
+static void test_open_app() {
+    Desktop d;
+    d.tools = {"firefox", "google-chrome", "sh", "python3"};
+    CHECK(d.sends("open_app", R"({"app_name":"firefox"})", {"firefox"}));
+    CHECK(d.sends("open_app", R"({"app_name":"Google Chrome"})", {"google-chrome"}));
+    for (const char* bad : {"", "/bin/ls", "a/b", "a\\\\b", "-h", "..", "a;b", "a$b", "a`b", "a|b", "a&b", "a>b", "a\\nb", "sh", "Bash",
+                            "zsh", "dash", "python", "python3", "python3.11", "perl", "ruby", "node", "sudo", "rm", "dd",
+                            "mkfs", "mkfs.ext4", "shutdown", "reboot"})
+        CHECK(d.rejects("open_app", std::string("{\"app_name\":\"") + bad + "\"}"));
+    CHECK(d.rejects("open_app", "{}") && d.rejects("open_app", R"({"app_name":"missing"})"));
+    d.tools = {"gtk-launch"};
+    CHECK(d.sends("open_app", R"({"app_name":"org.gnome.Calculator"})", {"gtk-launch org.gnome.Calculator"}));
+}
+
+static void test_capture() {
+    Desktop d;
+    CHECK(field(d.ask("capture", "{}"), "error") == "unsupported" && d.calls.empty());
+    CHECK(field(d.ask("frame_hash", "{}"), "error") == "unsupported");
+    CHECK(!d.ask("permissions", "{}").get("screen_recording")->flag);
+    d.tools = {"scrot"};
+    CHECK(d.ask("permissions", "{}").get("screen_recording")->flag);
+    CHECK(field(d.ask("capture", "{}"), "error") == "failed");
+    d.image = "\xFF\xD8\xFF\xE0";
+    const sfl::Json frame = d.ask("capture", "{}");
+    CHECK(field(frame, "width") == "1920" && field(frame, "height") == "1080" && field(frame, "bytes_b64") == "/9j/4A==");
+    CHECK(d.calls == std::vector<std::string>{"scrot"});
+    const sfl::Json hash = d.ask("frame_hash", "{}");
+    CHECK(field(hash, "bytes_b64").empty() && field(hash, "content_hash") == field(frame, "content_hash"));
+    CHECK(field(hash, "content_hash") == sfl::os::content_hash(d.image));
+    CHECK(sfl::os::content_hash("a") == "af63dc4c8601ec8c");
+    CHECK(sfl::os::base64("") == "" && sfl::os::base64("a") == "YQ==" && sfl::os::base64("ab") == "YWI=" &&
+          sfl::os::base64("abc") == "YWJj");
+}
+
 int main() {
     test_commands();
     test_line_buffer();
     test_sessions();
     test_urls();
+    test_scripts();
+    test_input();
+    test_open_app();
+    test_capture();
     test_os_bridge();
     if (failures) return 1;
     std::puts("core_test: ok");

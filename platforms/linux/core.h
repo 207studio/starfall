@@ -478,10 +478,12 @@ struct HudConfig {
     int height = 560;
 };
 
-inline HudConfig load_config(const Env& env) {
+inline HudConfig load_config(const Env& env, const std::vector<std::string>& args = {}) {
     HudConfig config;
     const std::string url = env("STARFALL_HUD_URL");
     if (is_loopback_url(url)) config.url = url;
+    for (std::size_t n = 0; n + 1 < args.size(); ++n)
+        if (args[n] == "--url" && is_loopback_url(args[++n])) config.url = args[n];
     return config;
 }
 
@@ -525,8 +527,34 @@ inline std::string parse_atspi_address(const std::string& reply) {
     return reply.substr(open + 2, close - open - 2);
 }
 
+inline std::string js_string(const std::string& value) {
+    std::string out = "'";
+    for (std::size_t n = 0; n < value.size(); ++n) {
+        const char c = value[n];
+        if (c == '\\' || c == '\'') {
+            out += '\\';
+            out += c;
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (value.compare(n, 3, "\xE2\x80\xA8") == 0 || value.compare(n, 3, "\xE2\x80\xA9") == 0) {
+            out += value[n + 2] == '\xA8' ? "\\u2028" : "\\u2029";
+            n += 2;
+        } else {
+            out += c;
+        }
+    }
+    return out + "'";
+}
+
 inline std::string event_script(const std::string& line) {
-    return "window.dispatchEvent(new CustomEvent('starfall:overlay',{detail:" + line + "}));";
+    return "window.dispatchEvent(new CustomEvent('starfall:overlay',{detail:JSON.parse(" + js_string(line) + ")}));";
+}
+
+inline std::string secret_script(const std::string& secret, const std::string& home) {
+    return "if(location.origin===new URL(" + js_string(home) +
+           ").origin)Object.defineProperty(window,'STARFALL_SECRET',{value:" + js_string(secret) + "});";
 }
 
 }

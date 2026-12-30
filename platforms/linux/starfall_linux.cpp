@@ -9,7 +9,6 @@
 
 #include <cerrno>
 #include <cstdio>
-#include <cstring>
 
 namespace {
 
@@ -48,9 +47,9 @@ std::string atspi_bus_address() {
     return sfl::parse_atspi_address(reply);
 }
 
-int self_test() {
+int self_test(const std::vector<std::string>& args) {
     const sfl::Env env = sfl::process_env();
-    const sfl::HudConfig config = sfl::load_config(env);
+    const sfl::HudConfig config = sfl::load_config(env, args);
     const sfl::Session session = sfl::detect_session(env);
     const bool bus = sfl::atspi_expected(env) && !atspi_bus_address().empty();
     sfl::OverlayCommand command;
@@ -153,7 +152,16 @@ gboolean on_delete(GtkWidget* widget, GdkEvent*, gpointer) {
     return TRUE;
 }
 
-void build(Hud& hud) {
+void share_secret(const Hud& hud, const std::string& secret) {
+    if (secret.empty()) return;
+    WebKitUserScript* script =
+        webkit_user_script_new(sfl::secret_script(secret, hud.config.url).c_str(), WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                               WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
+    webkit_user_content_manager_add_script(webkit_web_view_get_user_content_manager(hud.view), script);
+    webkit_user_script_unref(script);
+}
+
+void build(Hud& hud, const std::string& secret) {
     hud.window = GTK_WINDOW(gtk_window_new(GTK_WINDOW_TOPLEVEL));
     GtkWidget* widget = GTK_WIDGET(hud.window);
     gtk_window_set_title(hud.window, "Starfall");
@@ -175,14 +183,16 @@ void build(Hud& hud) {
     g_signal_connect(hud.view, "load-failed", G_CALLBACK(on_load_failed), &hud);
     g_signal_connect(hud.window, "delete-event", G_CALLBACK(on_delete), nullptr);
     g_signal_connect(hud.window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
+    share_secret(hud, secret);
     webkit_web_view_load_uri(hud.view, hud.config.url.c_str());
 }
 
 }
 
 int main(int argc, char** argv) {
-    for (int n = 1; n < argc; ++n)
-        if (std::strcmp(argv[n], "--self-test") == 0) return self_test();
+    const std::vector<std::string> args(argv + (argc > 0), argv + argc);
+    for (const auto& arg : args)
+        if (arg == "--self-test") return self_test(args);
 
     const sfl::Env env = sfl::process_env();
     if (sfl::overlay_disabled(env)) return 0;
@@ -191,8 +201,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     Hud hud;
-    hud.config = sfl::load_config(env);
-    build(hud);
+    hud.config = sfl::load_config(env, args);
+    build(hud, env("STARFALL_SECRET"));
     if (stdin_is_controlled())
         g_unix_fd_add(STDIN_FILENO, static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR), on_stdin, &hud);
     else

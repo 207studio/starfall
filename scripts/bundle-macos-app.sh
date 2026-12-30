@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DEST="${STARFALL_APP_DEST:-/Applications/Starfall.app}"
 BIN_DIR="${STARFALL_BIN_DIR:-$HOME/.local/bin}"
-VERSION="${STARFALL_VERSION:-0.4.0}"
+VERSION="${STARFALL_VERSION:-0.6.0}"
 SIGN_IDENTITY="${STARFALL_CODESIGN_IDENTITY:--}"
 
 for bin in starfall-hud starfall-overlay starfall-os-macos starfall; do
@@ -24,7 +24,18 @@ cp "$BIN_DIR/starfall-hud" "$APP/Contents/MacOS/starfall-hud"
 cp "$BIN_DIR/starfall-overlay" "$APP/Contents/MacOS/starfall-overlay"
 cp "$BIN_DIR/starfall-os-macos" "$APP/Contents/MacOS/starfall-os-macos"
 cp "$BIN_DIR/starfall" "$APP/Contents/MacOS/starfall"
-chmod 755 "$APP/Contents/MacOS/starfall-hud" "$APP/Contents/MacOS/starfall-overlay" "$APP/Contents/MacOS/starfall-os-macos" "$APP/Contents/MacOS/starfall"
+cp -R "$ROOT/web" "$APP/Contents/Resources/web"
+
+cat > "$APP/Contents/MacOS/starfall-launcher" <<'LAUNCHER'
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RES="$(cd "$DIR/../Resources" && pwd)"
+
+exec "$DIR/starfall" up --web-dir "$RES/web" --bridge-bin "$DIR/starfall-os-macos" --overlay-bin "$DIR/starfall-overlay" --hud-bin "$DIR/starfall-hud"
+LAUNCHER
+chmod 755 "$APP/Contents/MacOS/starfall-launcher" "$APP/Contents/MacOS/starfall-hud" "$APP/Contents/MacOS/starfall-overlay" "$APP/Contents/MacOS/starfall-os-macos" "$APP/Contents/MacOS/starfall"
 
 if [ -f "$ROOT/assets/Starfall.icns" ]; then
   cp "$ROOT/assets/Starfall.icns" "$APP/Contents/Resources/Starfall.icns"
@@ -40,7 +51,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key>
   <string>Starfall</string>
   <key>CFBundleExecutable</key>
-  <string>starfall-hud</string>
+  <string>starfall-launcher</string>
   <key>CFBundleIconFile</key>
   <string>Starfall</string>
   <key>CFBundleIdentifier</key>
@@ -57,6 +68,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
+  <key>LSUIElement</key>
+  <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSPrincipalClass</key>

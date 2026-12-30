@@ -29,10 +29,10 @@ if(WIN32)
 
   add_executable(starfall-hud WIN32 starfall_hud.cpp)
   target_include_directories(starfall-hud SYSTEM PRIVATE "${WEBVIEW2_DIR}/build/native/include")
-  target_link_libraries(starfall-hud PRIVATE user32 gdi32 ole32 oleaut32 uuid dwmapi)
+  target_link_libraries(starfall-hud PRIVATE user32 gdi32 shell32 ole32 oleaut32 uuid dwmapi)
 
   add_executable(starfall-os-windows starfall_os_win.cpp)
-  target_link_libraries(starfall-os-windows PRIVATE gdiplus user32 gdi32 shell32 ole32 uuid advapi32)
+  target_link_libraries(starfall-os-windows PRIVATE gdiplus user32 gdi32 shell32 ole32 oleaut32 uuid advapi32)
 
   foreach(target starfall-overlay starfall-hud starfall-os-windows)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000007)

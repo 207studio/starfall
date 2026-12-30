@@ -41,8 +41,8 @@ fi
 flags="-std=c++17 -Wall -Wextra -Werror -static -DUNICODE -D_UNICODE -DNOMINMAX -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000007"
 run "$mingw" $flags "$here/overlay_core_test.cpp" -o "$work/overlay_core_test.exe"
 run "$mingw" $flags "$here/os_bridge_core_test.cpp" -o "$work/os_bridge_core_test.exe"
-run "$mingw" $flags "$here/starfall_os_win.cpp" -o "$work/starfall-os-windows.exe" -lgdiplus -luser32 -lgdi32 -lshell32 -lole32 -luuid -ladvapi32
+run "$mingw" $flags "$here/starfall_os_win.cpp" -o "$work/starfall-os-windows.exe" -lgdiplus -luser32 -lgdi32 -lshell32 -lole32 -loleaut32 -luuid -ladvapi32
 run "$mingw" $flags "$here/starfall_overlay.cpp" -o "$work/starfall-overlay.exe" -lgdiplus -lgdi32 -luser32 -lshcore
-run "$mingw" $flags -isystem "$sdk/build/native/include" "$here/starfall_hud.cpp" -o "$work/starfall-hud.exe" -mwindows -municode -luser32 -lgdi32 -lole32 -loleaut32 -luuid -ldwmapi
+run "$mingw" $flags -isystem "$sdk/build/native/include" "$here/starfall_hud.cpp" -o "$work/starfall-hud.exe" -mwindows -municode -luser32 -lgdi32 -lshell32 -lole32 -loleaut32 -luuid -ldwmapi
 join
 echo "cross-check: core tests passed; Windows binaries compiled and linked with mingw (not run)"

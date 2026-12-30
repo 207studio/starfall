@@ -44,8 +44,13 @@ void parsing() {
     CHECK(command(R"({"type":"dismiss"})").kind == Kind::Dismiss);
     CHECK(command(R"({"type":"hide"})").kind == Kind::Hide);
     CHECK(command(R"({"type":"quit"})").kind == Kind::Quit);
-    c = command(R"({"type":"voice_state","state":"speaking","audio_level":7})");
-    CHECK(c.voice == Voice::Speaking && c.has_level && c.level == 1);
+    c = command(R"({"type":"voice_state","state":"speaking","audio_level":60})");
+    CHECK(c.voice == Voice::Speaking && c.has_level && std::fabs(c.level - 0.6) < 1e-9);
+    CHECK(command(R"({"type":"voice_state","state":"speaking","audio_level":100})").level == 1);
+    CHECK(command(R"({"type":"voice_state","state":"speaking","audio_level":250})").level == 1);
+    CHECK(command(R"({"type":"voice_state","state":"speaking","audio_level":0.25})").level == 0.25);
+    CHECK(command(R"({"type":"voice_state","state":"speaking","audio_level":0})").level == 0);
+    CHECK(command(R"({"type":"voice_state","state":"muted"})").voice == Voice::Muted);
     c = command(R"({"type":"voice_state","state":"listening","audio_level":-3})");
     CHECK(c.voice == Voice::Listening && c.level == 0);
     CHECK(!command(R"({"type":"voice_state","state":"idle"})").has_level);
@@ -135,7 +140,23 @@ void showing() {
     o.apply(command(head + R"(,"cursor":{"x":50,"y":60},"click_ripple":true,"phase":"error"})"), desk, 1);
     CHECK(o.visible && o.tip(2).x == 50 && o.rippling(1.1) && o.ripple.color == kCoral && !o.rippling(2));
     o.apply(command(head + R"(,"phase":"observing"})"), desk, 3);
-    CHECK(!o.visible);
+    CHECK(o.visible && o.phase == Phase::Observing && o.tip(4).x == 50 && o.tip(4).y == 60);
+    o.apply(command(head + R"(,"target":{"x":100,"y":200,"w":40,"h":20},"click_ripple":true,"phase":"acting"})"), desk, 5);
+    CHECK(o.visible && o.tip(6).x == 120 && o.tip(6).y == 210 && o.ripple.center.x == 120 && o.ripple.center.y == 210);
+    o.apply(command(head + R"(,"cursor":{"x":7,"y":8},"target":{"x":100,"y":200,"w":40,"h":20},"phase":"acting"})"), desk, 7);
+    CHECK(o.tip(8).x == 7 && o.tip(8).y == 8);
+
+    Overlay fresh;
+    fresh.apply(command(head + R"(,"target":{"x":100,"y":200,"w":40,"h":20},"phase":"acting"})"), desk, 1);
+    CHECK(fresh.visible && fresh.tip(1).x == 120 && fresh.tip(1).y == 210);
+    Overlay bare;
+    desk.cursor = {300, 400};
+    bare.apply(command(head + R"(,"phase":"thinking"})"), desk, 1);
+    CHECK(bare.visible && bare.tip(1).x == 300 && bare.tip(1).y == 400);
+    Overlay moved;
+    desk.cursor = {-600, 400};
+    moved.apply(command(head + R"(,"phase":"thinking"})"), desk, 1);
+    CHECK(moved.visible && moved.display.area.x == 0 && moved.display.area.contains(kStarBody.moved(moved.tip(1))));
 }
 
 void voices() {
@@ -166,10 +187,12 @@ void sleeping() {
     CHECK(o.wake(10 + kRestAfter) == kNeverWake);
     o.apply(command(R"({"type":"voice_state","state":"idle"})"), desk, 20);
     CHECK(o.wake(21) == kCalmFrame && o.wake(25) == kNeverWake);
+    o.apply(command(R"({"type":"voice_state","state":"muted"})"), desk, 30);
+    CHECK(o.voice == Voice::Muted && o.wake(35) == kNeverWake);
 }
 
 void guiding() {
-    GuideStep step = command(R"({"type":"guide","display":{"x":0,"y":0,"w":1,"h":1},"step":{"index":1,"total":3,"rect":{"x":0,"y":0,"w":1,"h":1},"title":"공유 버튼을 눌러 주세요","hint":"오른쪽 위에 있는 파란색 버튼이에요. 누르면 함께 볼 사람을 고를 수 있어요.","advance_on":"click_in_rect"}})").step;
+    GuideStep step = command(R"({"type":"guide","display":{"x":0,"y":0,"w":1,"h":1},"step":{"index":0,"total":3,"rect":{"x":0,"y":0,"w":1,"h":1},"title":"공유 버튼을 눌러 주세요","hint":"오른쪽 위에 있는 파란색 버튼이에요. 누르면 함께 볼 사람을 고를 수 있어요.","advance_on":"click_in_rect"}})").step;
     for (const double unit : {1.0, 1.5}) {
         const Display display{{-1920, 0, 1920, 1080}, unit};
         for (const auto& size : {std::pair<std::uint32_t, std::uint32_t>{24, 24}, {160, 36}, {700, 420}, {1300, 60}})
@@ -201,6 +224,12 @@ void guiding() {
     CHECK(o.visible && o.guided && o.guide.has_halo && o.guide.card.progress.text == "1/3" && o.wake(50) == kCalmFrame);
     o.apply(command(R"({"type":"summon"})"), desk, 51);
     CHECK(!o.guided && o.visible);
+    const auto numbered = [&step](std::uint32_t index, std::uint32_t total) {
+        step.index = index;
+        step.total = total;
+        return make_card(step, {600, 400}, ruler).progress.text;
+    };
+    CHECK(numbered(2, 3) == "3/3" && numbered(3, 3).empty() && numbered(0, 1).empty());
 }
 
 void wrapping() {
@@ -237,6 +266,18 @@ void bridge() {
     CHECK(same_origin(o + "/", o) && same_origin(o + "/a?b", o));
     for (const char* bad : {"http://127.0.0.1:43170/", "http://127.0.0.1:4317@evil.example/", "http://127.0.0.1:4317.evil.example/", "about:blank", ""})
         CHECK(!same_origin(bad, o));
+    for (const char* good : {"http://127.0.0.1", "http://127.0.0.1:4317/", "http://localhost:9000/hud?x=1&y=2", "http://localhost/#a",
+                             "http://[::1]:4317/", "http://[::1]", "http://127.0.0.1:65535?q"})
+        CHECK(is_loopback_url(good));
+    for (const char* bad : {"", "https://127.0.0.1/", "http://127.0.0.1.evil.example/", "http://127.0.0.1:4317@evil.example/",
+                            "http://127.0.0.1@evil.example/", "http://localhost.evil.example", "http://evil.example/127.0.0.1",
+                            "http://127.0.0.1:/", "http://127.0.0.1:0/", "http://127.0.0.1:65536/", "http://127.0.0.1:043/",
+                            "http://127.0.0.1:123456/", "http://127.0.0.1\\@evil.example/", "http://127.0.0.1/ x", "http://127.0.0.1/'",
+                            "http://127.0.0.1/<b>", "file:///C:/x", "http://[::2]/"})
+        CHECK(!is_loopback_url(bad));
+    CHECK(origin_of("http://127.0.0.1:4317/a?b") == "http://127.0.0.1:4317" && origin_of("http://[::1]:9/") == "http://[::1]:9");
+    CHECK(origin_of("http://localhost?q") == "http://localhost" && origin_of("http://localhost:80/") == "http://localhost");
+    CHECK(origin_of("http://localhost:8080") == "http://localhost:8080" && origin_of("nope").empty());
     for (const int extent : {1280, 1920, 5760})
         for (const int pixel : {0, 1, extent / 3, extent - 1})
             CHECK(static_cast<long long>(absolute_coordinate(pixel - 1280, -1280, extent)) * extent / 65536 == pixel);

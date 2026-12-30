@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <uiautomation.h>
 #include <functional>
 #include <string>
@@ -14,17 +15,60 @@ namespace {
 
 using sfo::Json;
 
-constexpr char kOrigin[] = "http://127.0.0.1:4317";
-constexpr wchar_t kHome[] = L"http://127.0.0.1:4317/";
-constexpr wchar_t kFallback[] =
-    L"<!doctype html><meta charset=utf-8><body style='font:14px Segoe UI;background:#1b1838;color:#fff;padding:20px'>"
-    L"<p>Starfall is not reachable on 127.0.0.1:4317.</p><p><a style='color:#7b86eb' href='http://127.0.0.1:4317/'>Retry</a></p>";
+std::string g_home = "http://127.0.0.1:4317/";
+std::string g_origin = "http://127.0.0.1:4317";
 constexpr wchar_t kDragScript[] =
     L"addEventListener('mousedown',e=>{if(e.button===0&&e.target.closest('.hud-bar')&&!e.target.closest('input,select,button,a'))"
     L"chrome.webview.postMessage({id:0,method:'window.drag'})});";
 
+constexpr char kBridgeScript[] = R"JS(
+let picked = [], timer = 0, turn = 0;
+const show = (preview) => window.__starfallTargets && window.__starfallTargets(picked.slice(), preview);
+const cancel = () => {
+  if (!timer) return false;
+  clearTimeout(timer);
+  timer = 0;
+  turn += 1;
+  show(false);
+  return true;
+};
+const pick = async (mine) => {
+  try {
+    const res = await fetch('/v1/starfall/cursor-context', { cache: 'no-store' });
+    const data = await res.json();
+    const found = data.context || data;
+    if (mine !== turn) return;
+    if (res.ok && found.bounds && !found.secure) {
+      const { app_name, window_id, window_title, title, role, bounds } = found;
+      picked.push({ kind: 'element', app_name, window_id, window_title, title, role, bounds, observed_at_ms: Date.now() });
+    }
+  } catch {}
+  if (mine !== turn) return;
+  timer = 0;
+  show(false);
+};
+window.webkit = { messageHandlers: { starfallHud: { postMessage(m) {
+  if (m.op === 'pickTarget' || m.op === 'pickRegion') {
+    if (timer) return;
+    show(true);
+    timer = setTimeout(pick, 3000, ++turn);
+    return;
+  }
+  if (m.op === 'constellation' || m.op === 'captureUpload') {
+    setTimeout(() => window.__starfallBridgeReply && window.__starfallBridgeReply(m.id, false, 0, '{}'));
+    return;
+  }
+  if (m.op === 'restoreFocus' && cancel()) return;
+  if (m.op === 'setBusy' && m.busy) cancel();
+  if (m.op === 'removeTarget') picked.splice(m.index, 1);
+  if (m.op === 'clearTargets') picked = [];
+  chrome.webview.postMessage({ id: 0, method: 'hud.bridge', params: m });
+} } } };
+)JS";
+
 constexpr IID kEnvironmentCompleted = {0x4e8a3389, 0xc9d8, 0x4bd2, {0xb6, 0xb5, 0x12, 0x4f, 0xee, 0x6c, 0xc1, 0x4d}};
 constexpr IID kControllerCompleted = {0x6c4819f3, 0xc9b7, 0x4260, {0x81, 0x27, 0xc9, 0xf5, 0xbd, 0xe7, 0xf6, 0x8c}};
+constexpr IID kController2 = {0xc979903e, 0xd4ca, 0x4228, {0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab}};
 constexpr IID kMessageReceived = {0x57213f19, 0x00e6, 0x49fa, {0x8e, 0x07, 0x89, 0x8e, 0xa0, 0x1e, 0xcb, 0xd2}};
 constexpr IID kNavigationStarting = {0x9adbe429, 0xf36d, 0x432b, {0x9d, 0xdc, 0xf8, 0x88, 0x1f, 0xbd, 0x76, 0xe3}};
 constexpr IID kNavigationCompleted = {0xd33a35bf, 0x1c49, 0x4f98, {0x93, 0xab, 0x00, 0x6e, 0x05, 0x33, 0xfe, 0x1c}};
@@ -73,6 +117,7 @@ private:
 };
 
 constexpr UINT kToggleMessage = WM_APP + 7;
+constexpr UINT kInterveneMessage = WM_APP + 8;
 
 HWND g_window = nullptr;
 bool g_chord_latched = false;
@@ -80,6 +125,16 @@ ICoreWebView2Controller* g_controller = nullptr;
 ICoreWebView2* g_view = nullptr;
 const wchar_t* g_notice = L"Loading Starfall\x2026";
 bool g_falling_back = false;
+bool g_agent_running = false;
+bool g_agent_busy = false;
+HHOOK g_mouse_hook = nullptr;
+unsigned long long g_generation = 0;
+
+struct Motion {
+    LONG dx = 0, dy = 0;
+    DWORD last = 0;
+};
+Motion g_motion;
 
 std::string take(LPWSTR text) {
     const std::string out = sfw::narrow(text);
@@ -205,14 +260,68 @@ bool inspect(POINT point, std::string& out) {
     return ok;
 }
 
+bool g_was_visible = false;
+
 void yield_focus() {
+    g_was_visible = IsWindowVisible(g_window) != FALSE;
     if (GetForegroundWindow() != g_window) return;
-    ShowWindow(g_window, SW_MINIMIZE);
+    ShowWindow(g_window, SW_HIDE);
     Sleep(120);
 }
 
 void restore() {
-    if (IsIconic(g_window)) ShowWindow(g_window, SW_SHOWNOACTIVATE);
+    if (g_was_visible && !IsWindowVisible(g_window)) ShowWindow(g_window, SW_SHOWNOACTIVATE);
+}
+
+void intervene() {
+    if (!g_agent_running) return;
+    g_agent_running = false;
+    PostMessageW(g_window, kInterveneMessage, 0, 0);
+}
+
+LRESULT CALLBACK mouse(int code, WPARAM wparam, LPARAM lparam) {
+    if (code == HC_ACTION && g_agent_running) {
+        const MSLLHOOKSTRUCT& info = *reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
+        RECT own{};
+        const bool inside = IsWindowVisible(g_window) && GetWindowRect(g_window, &own) && PtInRect(&own, info.pt);
+        if (!(info.flags & LLMHF_INJECTED) && !inside) {
+            POINT from{};
+            if (wparam != WM_MOUSEMOVE) {
+                intervene();
+            } else if (GetCursorPos(&from)) {
+                if (info.time - g_motion.last >= 300) g_motion = Motion();
+                g_motion.last = info.time;
+                g_motion.dx += info.pt.x - from.x;
+                g_motion.dy += info.pt.y - from.y;
+                if (std::hypot(g_motion.dx, g_motion.dy) >= 40) intervene();
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+void set_running(bool running) {
+    g_agent_running = running;
+    g_motion = Motion();
+    if (running && !g_mouse_hook) g_mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse, GetModuleHandleW(nullptr), 0);
+    if (!running && g_mouse_hook) {
+        UnhookWindowsHookEx(g_mouse_hook);
+        g_mouse_hook = nullptr;
+    }
+}
+
+bool handle_bridge(const Json& params) {
+    std::string op;
+    if (!sfo::read::text(params.get("op"), op)) return false;
+    const auto flag = [&](const char* key) {
+        const Json* v = params.get(key);
+        return v && v->type == Json::Bool && v->boolean;
+    };
+    if (op == "restoreFocus") ShowWindow(g_window, SW_HIDE);
+    else if (op == "setRunning") set_running(flag("running"));
+    else if (op == "setBusy") g_agent_busy = flag("busy");
+    else return op == "cancelBridge" || op == "clearTargets" || op == "removeTarget";
+    return true;
 }
 
 void reply(const std::string& id, bool ok, const std::string& value) {
@@ -244,8 +353,10 @@ void handle_message(const std::string& message) {
         PostMessageW(g_window, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         return;
     } else if (name == "window.hide") {
-        ShowWindow(g_window, SW_MINIMIZE);
+        ShowWindow(g_window, SW_HIDE);
         ok = true;
+    } else if (name == "hud.bridge") {
+        ok = handle_bridge(*params);
     } else if (name == "input.type") {
         yield_focus();
         ok = type_text(text("text"));
@@ -282,21 +393,48 @@ void notice(const wchar_t* text) {
     InvalidateRect(g_window, nullptr, TRUE);
 }
 
+std::string environment(const wchar_t* name) {
+    const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+    if (!size) return std::string();
+    std::wstring value(size, L'\0');
+    const DWORD copied = GetEnvironmentVariableW(name, &value[0], size);
+    return copied < size ? sfw::narrow(value.c_str()) : std::string();
+}
+
+std::wstring bridge_script() {
+    const std::string secret = environment(L"STARFALL_SECRET");
+    std::string script = "if (window.top === window && location.origin === " + sfo::quote_json(g_origin) + ") {\n";
+    if (!secret.empty()) script += "window.STARFALL_SECRET = " + sfo::quote_json(secret) + ";\n";
+    return sfw::widen(script + kBridgeScript + "}");
+}
+
+std::wstring fallback_page() {
+    return sfw::widen("<!doctype html><meta charset=utf-8><body style='font:14px Segoe UI;background:#1b1838;color:#fff;padding:20px'>"
+                      "<p>Starfall is not reachable on " + g_origin.substr(7) +
+                      ".</p><p><a style='color:#7b86eb' href='" + g_home + "'>Retry</a></p>");
+}
+
 void attach(ICoreWebView2Controller* controller) {
     g_controller = controller;
     g_controller->AddRef();
+    ICoreWebView2Controller2* c2 = nullptr;
+    if (SUCCEEDED(g_controller->QueryInterface(kController2, reinterpret_cast<void**>(&c2))) && c2) {
+        c2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{0, 0, 0, 0});
+        c2->Release();
+    }
     if (FAILED(g_controller->get_CoreWebView2(&g_view)) || !g_view) {
         notice(L"WebView2 failed to start.");
         return;
     }
     EventRegistrationToken token{};
     g_view->AddScriptToExecuteOnDocumentCreated(kDragScript, nullptr);
+    g_view->AddScriptToExecuteOnDocumentCreated(bridge_script().c_str(), nullptr);
     g_view->add_WebMessageReceived(
         Callback<ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs*>(
             kMessageReceived,
             [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) {
                 LPWSTR source = nullptr, json = nullptr;
-                if (FAILED(args->get_Source(&source)) || !sfo::same_origin(take(source), kOrigin)) return S_OK;
+                if (FAILED(args->get_Source(&source)) || !sfo::same_origin(take(source), g_origin)) return S_OK;
                 if (SUCCEEDED(args->get_WebMessageAsJson(&json))) handle_message(take(json));
                 return S_OK;
             }),
@@ -309,7 +447,8 @@ void attach(ICoreWebView2Controller* controller) {
                 if (FAILED(args->get_Uri(&uri))) return S_OK;
                 const std::string url = take(uri);
                 const bool fallback = g_falling_back && url.compare(0, 5, "data:") == 0;
-                if (!fallback && !sfo::same_origin(url, kOrigin)) args->put_Cancel(TRUE);
+                if (!fallback && !sfo::same_origin(url, g_origin)) args->put_Cancel(TRUE);
+                else set_running(false);
                 return S_OK;
             }),
         &token);
@@ -327,7 +466,7 @@ void attach(ICoreWebView2Controller* controller) {
                     return S_OK;
                 }
                 g_falling_back = true;
-                view->NavigateToString(kFallback);
+                view->NavigateToString(fallback_page().c_str());
                 return S_OK;
             }),
         &token);
@@ -340,7 +479,7 @@ void attach(ICoreWebView2Controller* controller) {
             }),
         &token);
     fit();
-    g_view->Navigate(kHome);
+    g_view->Navigate(sfw::widen(g_home).c_str());
 }
 
 std::wstring beside_executable(const wchar_t* name) {
@@ -415,6 +554,9 @@ void toggle() {
 LRESULT CALLBACK keyboard(int code, WPARAM wparam, LPARAM lparam) {
     if (code == HC_ACTION) {
         const KBDLLHOOKSTRUCT& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+        if (g_agent_running && !(key.flags & LLKHF_INJECTED) && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN) &&
+            GetForegroundWindow() != g_window)
+            intervene();
         const bool shift = key.vkCode == VK_LSHIFT || key.vkCode == VK_RSHIFT;
         if (shift && !(key.flags & LLKHF_INJECTED) && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN)) {
             const int other = key.vkCode == VK_LSHIFT ? VK_RSHIFT : VK_LSHIFT;
@@ -436,6 +578,13 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         case kToggleMessage:
             toggle();
             return 0;
+        case kInterveneMessage: {
+            set_running(false);
+            const std::string script =
+                "window.__starfallUserIntervened && window.__starfallUserIntervened(" + std::to_string(++g_generation) + ")";
+            if (g_view) g_view->ExecuteScript(sfw::widen(script).c_str(), nullptr);
+            return 0;
+        }
         case WM_SIZE:
             fit();
             return 0;
@@ -461,6 +610,7 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             return 0;
         }
         case WM_DESTROY:
+            set_running(false);
             if (g_controller) g_controller->Close();
             PostQuitMessage(0);
             return 0;
@@ -469,25 +619,48 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     }
 }
 
+bool configure() {
+    int count = 0;
+    wchar_t** args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) return true;
+    bool ok = true;
+    for (int i = 1; i < count; ++i) {
+        if (std::wstring(args[i]) != L"--url") continue;
+        const std::string url = ++i < count ? sfw::narrow(args[i]) : std::string();
+        ok = sfo::is_loopback_url(url);
+        if (!ok) break;
+        g_home = url;
+        g_origin = sfo::origin_of(url);
+    }
+    LocalFree(args);
+    return ok;
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    if (!configure()) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    SetEnvironmentVariableW(L"WEBVIEW2_DEFAULT_BACKGROUND_COLOR", L"0");
     WNDCLASSW type{};
     type.lpfnWndProc = procedure;
     type.hInstance = instance;
     type.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
-    type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    type.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     type.lpszClassName = L"StarfallHud";
     if (!RegisterClassW(&type)) return 1;
-    g_window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_APPWINDOW, type.lpszClassName, L"Starfall", WS_POPUP | WS_CLIPCHILDREN, 0, 0,
+    g_window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, type.lpszClassName, L"Starfall", WS_POPUP | WS_CLIPCHILDREN, 0, 0,
                                560, 220, nullptr, nullptr, instance, nullptr);
     if (!g_window) return 1;
-    const DWORD corners = 2;
+    const MARGINS margins = {-1, -1, -1, -1};
+    DwmExtendFrameIntoClientArea(g_window, &margins);
+    const DWORD corners = 1;
     DwmSetWindowAttribute(g_window, 33, &corners, sizeof(corners));
+    const DWORD border = 0xFFFFFFFE;
+    DwmSetWindowAttribute(g_window, 34, &border, sizeof(border));
     dock();
-    ShowWindow(g_window, show);
+    ShowWindow(g_window, SW_HIDE);
     start_webview();
     const HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard, instance, 0);
     MSG message;

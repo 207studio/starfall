@@ -5,12 +5,12 @@ namespace sfb {
 
 enum class Op {
     Permissions, Observe, Capture, Click, MoveCursor, Drag, Scroll, TypeText, Paste, KeyCombo,
-    OpenApp, OpenUrl, AxAction, AxSetValue, AudioCaps, CursorPos, ElementAt, Quit
+    OpenApp, OpenUrl, AxAction, AxSetValue, AudioCaps, CursorPos, ElementAt, Quit, FrameHash, KeyHold, ResetInput
 };
 
 static const char* const kOps[] = {"permissions", "observe", "capture", "click", "move_cursor", "drag", "scroll", "type_text",
                                    "paste", "key_combo", "open_app", "open_url", "ax_action", "ax_set_value", "audio_caps",
-                                   "cursor_pos", "element_at", "quit"};
+                                   "cursor_pos", "element_at", "quit", "frame_hash", "key_hold", "reset_input"};
 
 enum class Button { Left, Right, Middle };
 
@@ -25,9 +25,9 @@ struct Request {
     Button button = Button::Left;
     std::uint32_t clicks = 1;
     std::int32_t dx = 0, dy = 0;
-    bool submit = false;
-    std::string text, app_name, url, node_id, action, value;
-    std::vector<std::string> keys;
+    bool submit = false, down = false;
+    std::string text, app_name, url, node_id, action, value, key;
+    std::vector<std::string> keys, modifiers;
 };
 
 constexpr std::size_t kMaxRequest = 1u << 20;
@@ -65,6 +65,8 @@ inline bool optional_point(const sfo::Json& args, Point& out, bool& has, std::st
     return has;
 }
 
+inline bool is_modifier(const std::string& name);
+
 inline bool build_request(const std::string& op, const sfo::Json& args, Request& out, std::string& error) {
     out = Request();
     std::size_t index = 0;
@@ -84,6 +86,23 @@ inline bool build_request(const std::string& op, const sfo::Json& args, Request&
         error = std::string("missing string: ") + key;
         return false;
     };
+    const auto button = [&] {
+        static const char* const buttons[] = {"left", "right", "middle"};
+        if (!present(args, "button") || sfo::read::name(args.get("button"), buttons, out.button)) return true;
+        error = "button must be left, right or middle";
+        return false;
+    };
+    const auto modifiers = [&] {
+        if (!present(args, "modifiers")) return true;
+        const sfo::Json& list = *args.get("modifiers");
+        bool ok = list.type == sfo::Json::Array && list.items.size() <= 8;
+        for (const auto& item : list.items) {
+            ok = ok && item.type == sfo::Json::String && is_modifier(item.text);
+            if (ok) out.modifiers.push_back(item.text);
+        }
+        if (!ok) error = "modifiers must be a list of modifier key names";
+        return ok;
+    };
     switch (out.op) {
     case Op::Permissions:
     case Op::Observe:
@@ -91,20 +110,28 @@ inline bool build_request(const std::string& op, const sfo::Json& args, Request&
     case Op::AudioCaps:
     case Op::CursorPos:
     case Op::Quit:
+    case Op::FrameHash:
+    case Op::ResetInput:
         return true;
+    case Op::KeyHold: {
+        const sfo::Json* down = args.get("down");
+        if (!text("key", out.key)) return false;
+        if (!down || down->type != sfo::Json::Bool) {
+            error = "down must be a boolean";
+            return false;
+        }
+        out.down = down->boolean;
+        return true;
+    }
     case Op::ElementAt:
         return optional_point(args, out.point, out.has_point, error);
     case Op::Click: {
-        static const char* const buttons[] = {"left", "right", "middle"};
         if (!optional_point(args, out.point, out.has_point, error)) return false;
         if (!out.has_point) {
             error = "click requires x and y";
             return false;
         }
-        if (present(args, "button") && !sfo::read::name(args.get("button"), buttons, out.button)) {
-            error = "button must be left, right or middle";
-            return false;
-        }
+        if (!button() || !modifiers()) return false;
         double clicks = 1;
         if (present(args, "clicks") && !sfo::read::integer(args.get("clicks"), 1, 3, clicks)) {
             error = "clicks must be 1 to 3";
@@ -118,7 +145,7 @@ inline bool build_request(const std::string& op, const sfo::Json& args, Request&
         if (!out.has_point) error = "move_cursor requires x and y";
         return out.has_point;
     case Op::Drag:
-        if (point_fields(args, "from_x", "from_y", out.from) && point_fields(args, "to_x", "to_y", out.to)) return true;
+        if (point_fields(args, "from_x", "from_y", out.from) && point_fields(args, "to_x", "to_y", out.to)) return button() && modifiers();
         error = "drag requires from_x, from_y, to_x, to_y";
         return false;
     case Op::Scroll:
@@ -127,7 +154,7 @@ inline bool build_request(const std::string& op, const sfo::Json& args, Request&
             error = "dx and dy must be numbers within 100000";
             return false;
         }
-        return optional_point(args, out.point, out.has_point, error);
+        return modifiers() && optional_point(args, out.point, out.has_point, error);
     case Op::TypeText:
         if (present(args, "submit")) {
             const sfo::Json* submit = args.get("submit");
@@ -212,6 +239,10 @@ inline bool safe_app_name(const std::string& name) {
         const std::size_t n = std::strlen(extension);
         if (held.size() >= n && held.compare(held.size() - n, n, extension) == 0) return false;
     }
+    const std::size_t dot = held.size() > 4 && held.compare(held.size() - 4, 4, ".exe") == 0 ? held.size() - 4 : held.size();
+    for (const char* blocked : {"cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "reg", "regedit", "diskpart", "format",
+                                "shutdown", "rundll32", "msiexec", "bcdedit", "certutil", "bitsadmin"})
+        if (held.compare(0, dot, blocked) == 0) return false;
     return true;
 }
 
@@ -234,7 +265,7 @@ inline bool map_key(const std::string& source, Key& out) {
         {"win", 0x5B, true, true}, {"super", 0x5B, true, true},
         {"enter", 0x0D, false, false}, {"return", 0x0D, false, false}, {"tab", 0x09, false, false},
         {"escape", 0x1B, false, false}, {"esc", 0x1B, false, false}, {"backspace", 0x08, false, false},
-        {"delete", 0x2E, true, false}, {"insert", 0x2D, true, false}, {"space", 0x20, false, false},
+        {"delete", 0x2E, true, false}, {"del", 0x2E, true, false}, {"insert", 0x2D, true, false}, {"space", 0x20, false, false},
         {"left", 0x25, true, false}, {"up", 0x26, true, false}, {"right", 0x27, true, false}, {"down", 0x28, true, false},
         {"home", 0x24, true, false}, {"end", 0x23, true, false}, {"pageup", 0x21, true, false}, {"pagedown", 0x22, true, false},
         {";", 0xBA, false, false}, {"=", 0xBB, false, false}, {",", 0xBC, false, false}, {"-", 0xBD, false, false},
@@ -262,6 +293,11 @@ inline bool map_key(const std::string& source, Key& out) {
         }
     }
     return false;
+}
+
+inline bool is_modifier(const std::string& name) {
+    Key key;
+    return map_key(name, key) && key.modifier;
 }
 
 struct Stroke {
@@ -326,6 +362,56 @@ inline Control classify(const std::string& class_name, std::uint32_t style) {
     return {"unknown", false, false};
 }
 
+inline const char* uia_role(int control_type) {
+    switch (control_type) {
+    case 50000: case 50031: case 50035: return "button";
+    case 50002: return "check_box";
+    case 50003: return "combo_box";
+    case 50004: case 50016: return "text_field";
+    case 50005: return "link";
+    case 50006: return "image";
+    case 50007: case 50024: case 50029: return "list_item";
+    case 50008: case 50023: case 50028: case 50036: return "list";
+    case 50011: return "menu_item";
+    case 50013: return "radio_button";
+    case 50014: return "scroll_area";
+    case 50019: return "tab";
+    case 50020: case 50022: return "static_text";
+    case 50021: case 50040: return "toolbar";
+    case 50032: return "window";
+    case 50001: case 50009: case 50010: case 50017: case 50018: case 50026: case 50030: case 50033: case 50034: case 50037:
+    case 50039: return "group";
+    default: return "unknown";
+    }
+}
+
+inline bool interactive(const std::string& role) {
+    for (const char* name : {"button", "text_field", "text_area", "link", "menu_item", "tab", "check_box", "radio_button", "combo_box",
+                             "list_item"})
+        if (role == name) return true;
+    return false;
+}
+
+struct NodeRef {
+    std::uint64_t window = 0;
+    std::string runtime;
+};
+
+inline bool parse_node_id(const std::string& id, NodeRef& out) {
+    out = NodeRef();
+    const bool uia = id.compare(0, 4, "uia:") == 0;
+    if (!uia && id.compare(0, 5, "hwnd:") != 0) return false;
+    std::size_t at = uia ? 4 : 5;
+    const std::size_t first = at;
+    for (; at < id.size() && at - first < 20 && id[at] >= '0' && id[at] <= '9'; ++at)
+        out.window = out.window * 10 + static_cast<std::uint64_t>(id[at] - '0');
+    if (at == first || out.window == 0) return false;
+    if (!uia) return at == id.size();
+    if (at + 1 >= id.size() || id[at] != ':') return false;
+    out.runtime = id.substr(at + 1);
+    return out.runtime.find_first_not_of("-.0123456789") == std::string::npos;
+}
+
 struct Bounds {
     std::int32_t x = 0, y = 0;
     std::uint32_t w = 0, h = 0;
@@ -346,6 +432,7 @@ struct Snapshot {
     std::int64_t timestamp_ms = 0;
     std::string app_name, window_title;
     std::uint32_t app_pid = 0;
+    std::uint64_t window_id = 0;
     Bounds window;
     Display display;
     std::vector<Node> nodes;
@@ -390,7 +477,8 @@ inline std::string snapshot_json(const Snapshot& s) {
     const std::string seed = s.app_name + '\n' + s.window_title + '\n' + bounds_json(s.window) + nodes;
     const std::string w = std::to_string(s.display.width), h = std::to_string(s.display.height);
     return "{\"seq\":0,\"timestamp_ms\":" + std::to_string(s.timestamp_ms) + ",\"app_name\":" + sfo::quote_json(s.app_name) +
-           ",\"app_pid\":" + std::to_string(s.app_pid) + ",\"window_title\":" + sfo::quote_json(s.window_title) +
+           ",\"app_pid\":" + std::to_string(s.app_pid) + ",\"window_id\":" + std::to_string(s.window_id) +
+           ",\"window_title\":" + sfo::quote_json(s.window_title) +
            ",\"window_bounds\":" + bounds_json(s.window) + ",\"display\":{\"id\":0,\"width_px\":" + w + ",\"height_px\":" + h +
            ",\"width_pt\":" + w + ".0,\"height_pt\":" + h + ".0,\"scale_factor\":1.0,\"origin_x\":0,\"origin_y\":0},\"nodes\":" +
            nodes + ",\"content_hash\":\"" + hex64(fnv1a(seed.data(), seed.size())) + "\"}";
@@ -398,6 +486,7 @@ inline std::string snapshot_json(const Snapshot& s) {
 
 struct Element {
     std::string app_name, window_title, role, title, value;
+    std::uint64_t window_id = 0;
     Bounds bounds;
     bool secure = false;
 };
@@ -408,7 +497,8 @@ inline std::string cursor_json(Point p) { return "{\"x\":" + std::to_string(p.x)
 
 inline std::string element_json(const Element& e) {
     const std::string hidden;
-    return "{\"app_name\":" + sfo::quote_json(e.app_name) + ",\"window_title\":" + sfo::quote_json(e.window_title) +
+    return "{\"app_name\":" + sfo::quote_json(e.app_name) + ",\"window_id\":" + std::to_string(e.window_id) +
+           ",\"window_title\":" + sfo::quote_json(e.window_title) +
            ",\"role\":" + sfo::quote_json(e.role) + ",\"title\":" + sfo::quote_json(e.secure ? hidden : e.title) +
            ",\"value\":" + sfo::quote_json(e.secure ? hidden : e.value) + ",\"bounds\":" + bounds_json(e.bounds) +
            ",\"secure\":" + boolean(e.secure) + "}";
@@ -444,10 +534,23 @@ inline std::string base64(const unsigned char* data, std::size_t size) {
     return out;
 }
 
-inline std::string frame_json(std::uint32_t width, std::uint32_t height, double scale, const std::vector<unsigned char>& jpeg) {
+inline std::string frame_json(std::uint32_t width, std::uint32_t height, double scale, const std::string& bytes,
+                              const std::string& hash) {
     return "{\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) +
-           ",\"scale_factor\":" + std::to_string(scale) + ",\"bytes_b64\":\"" + base64(jpeg.data(), jpeg.size()) +
-           "\",\"content_hash\":\"" + hex64(fnv1a(jpeg.data(), jpeg.size())) + "\"}";
+           ",\"scale_factor\":" + std::to_string(scale) + ",\"bytes_b64\":\"" + bytes + "\",\"content_hash\":\"" + hash + "\"}";
+}
+
+inline std::string frame_json(std::uint32_t width, std::uint32_t height, double scale, const std::vector<unsigned char>& jpeg) {
+    return frame_json(width, height, scale, base64(jpeg.data(), jpeg.size()), hex64(fnv1a(jpeg.data(), jpeg.size())));
+}
+
+constexpr int kHashWidth = 48, kHashHeight = 30;
+
+inline std::string gray_hash(const unsigned char* bgra, std::size_t pixels) {
+    std::vector<unsigned char> gray(pixels);
+    for (std::size_t i = 0; i < pixels; ++i, bgra += 4)
+        gray[i] = static_cast<unsigned char>((bgra[0] * 29 + bgra[1] * 150 + bgra[2] * 77) >> 8);
+    return hex64(fnv1a(gray.data(), gray.size()));
 }
 
 inline std::string outcome_json(bool ok, const char* rung, const std::string& detail) {

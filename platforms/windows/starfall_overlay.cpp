@@ -196,7 +196,7 @@ void paint_star(Gdiplus::Graphics& g, Vec2 tip, const Look& look, double unit) {
     const Vec2 center = tip + kStarCenter * unit;
     const double breath = std::sin(look.time * kPi * 2 / 2.4);
     const bool working = look.phase == Phase::Thinking || look.phase == Phase::Acting || look.phase == Phase::SkillReplay;
-    if (look.voice != Voice::Idle && !(look.voice == Voice::Guiding && look.guided)) {
+    if (sfo::lively(look.voice) && !(look.voice == Voice::Guiding && look.guided)) {
         const double reach = (34 + 2 * breath + 10 * look.level) * unit;
         Gdiplus::SolidBrush glow(color(kPeriwinkle, 0.035));
         for (int i = 8; i > 0; --i) {
@@ -418,7 +418,7 @@ struct Panes {
         const Vec2 tip = o.tip(now);
         const Vec2 center = tip + kStarCenter * unit;
         const bool working = o.phase == Phase::Thinking || o.phase == Phase::Acting || o.phase == Phase::SkillReplay;
-        const bool animated = o.voice != Voice::Idle || working;
+        const bool animated = sfo::lively(o.voice) || working;
         const Look look{o.phase, o.voice, o.has_level ? o.level : o.voice == Voice::Speaking ? 0.35 : 0.0,
                         unit * (0.82 + 0.18 * o.grown(now)), now, o.guided};
         const std::string key = std::to_string(int(o.phase)) + ':' + std::to_string(int(o.voice)) + ':' + std::to_string(int(o.guided)) +

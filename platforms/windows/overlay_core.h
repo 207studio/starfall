@@ -288,7 +288,8 @@ inline Star star_outline() {
 }
 
 enum class Phase { Observing, Thinking, Acting, SkillReplay, Confirming, Done, Error };
-enum class Voice { Idle, Listening, Thinking, Speaking, Guiding };
+enum class Voice { Idle, Listening, Thinking, Speaking, Guiding, Muted };
+inline bool lively(Voice v) { return v != Voice::Idle && v != Voice::Muted; }
 enum class Advance { ClickInRect, TreeChanged, ManualNext };
 enum class Kind { Show, Summon, Dismiss, VoiceState, Guide, Hide, Quit };
 
@@ -367,7 +368,7 @@ bool name(const Json* j, const char* const (&names)[N], E& out) {
 inline bool parse_command(const std::string& line, Command& out) {
     static const char* const kinds[] = {"show", "summon", "dismiss", "voice_state", "guide", "hide", "quit"};
     static const char* const phases[] = {"observing", "thinking", "acting", "skill_replay", "confirming", "done", "error"};
-    static const char* const voices[] = {"idle", "listening", "thinking", "speaking", "guiding"};
+    static const char* const voices[] = {"idle", "listening", "thinking", "speaking", "guiding", "muted"};
     static const char* const advances[] = {"click_in_rect", "tree_changed", "manual_next"};
     Json j;
     out = Command();
@@ -402,7 +403,7 @@ inline bool parse_command(const std::string& line, Command& out) {
             out.has_level = level && level->type != Json::Null;
             if (out.has_level) {
                 if (level->type != Json::Number) return false;
-                out.level = std::min(std::max(level->number, 0.0), 1.0);
+                out.level = std::min(std::max(level->number > 1.0 ? level->number / 100.0 : level->number, 0.0), 1.0);
             }
             return true;
         }
@@ -573,8 +574,8 @@ inline Card make_card(const GuideStep& step, Vec2 room, const Measure& measure) 
     }
     if (title.empty()) return card;
     double aside = 0;
-    if (step.total > 1 && step.index >= 1 && step.index <= step.total) {
-        card.progress.text = std::to_string(step.index) + "/" + std::to_string(step.total);
+    if (step.total > 1 && step.index < step.total) {
+        card.progress.text = std::to_string(step.index + 1) + "/" + std::to_string(step.total);
         card.progress.width = measure(card.progress.text, Font::Progress);
         aside = card.progress.width + kCardAsideGap;
     }
@@ -735,7 +736,7 @@ public:
         if (now - glide_began < kGlideTime || now - since < kAppearTime || rippling(now)) return kFastFrame;
         if (voice == Voice::Listening || voice == Voice::Thinking || voice == Voice::Speaking) return kVoiceFrame;
         const bool working = phase == Phase::Thinking || phase == Phase::Acting || phase == Phase::SkillReplay;
-        if (working || guided || voice != Voice::Idle) return kCalmFrame;
+        if (working || guided || lively(voice)) return kCalmFrame;
         const double left = kRestAfter - (now - roused);
         return left > 0 ? std::min(kCalmFrame, left) : kNeverWake;
     }
@@ -789,15 +790,14 @@ private:
             silence();
         }
         phase = c.phase;
-        if (!c.has_cursor) {
-            if (!summoned) hide();
-            return;
-        }
-        appear(resolve(true, c.display, host, c.cursor), c.cursor, now);
+        Vec2 goal = c.has_cursor ? c.cursor : c.has_target ? c.target.area().center() : visible ? tip(now) : host.pointer();
+        const Display on = resolve(true, c.display, host, goal);
+        if (!c.has_cursor && !c.has_target && !(visible && display == on)) goal = held_tip(on, goal);
+        appear(on, goal, now);
         if (c.click_ripple) {
             const std::uint32_t color = c.phase == Phase::Confirming || c.phase == Phase::Error ? kCoral
                                         : c.phase == Phase::Done ? kSage : kPeriwinkle;
-            ripple = {c.cursor, color, now, kRippleTime, 0.28, 2.1};
+            ripple = {goal, color, now, kRippleTime, 0.28, 2.1};
         }
     }
     void summon(const Command& c, Host& host, double now) {
@@ -831,6 +831,34 @@ inline bool same_origin(const std::string& url, const std::string& origin) {
     if (url.size() == origin.size()) return true;
     const char next = url[origin.size()];
     return next == '/' || next == '?' || next == '#';
+}
+
+inline std::string origin_of(const std::string& url) {
+    const std::size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return std::string();
+    std::string origin = url.substr(0, url.find_first_of("/?#", scheme + 3));
+    if (origin.compare(0, 7, "http://") == 0 && origin.size() > 10 && origin.compare(origin.size() - 3, 3, ":80") == 0)
+        origin.resize(origin.size() - 3);
+    return origin;
+}
+
+inline bool is_loopback_url(const std::string& url) {
+    for (const char c : url)
+        if (static_cast<unsigned char>(c) <= 0x20 || static_cast<unsigned char>(c) >= 0x7F ||
+            std::strchr("\"'<>\\`", c))
+            return false;
+    for (const char* host : {"http://127.0.0.1", "http://localhost", "http://[::1]"}) {
+        std::size_t at = std::strlen(host);
+        if (url.compare(0, at, host) != 0) continue;
+        if (at < url.size() && url[at] == ':') {
+            const std::size_t first = ++at;
+            long port = 0;
+            while (at < url.size() && at - first < 5 && url[at] >= '0' && url[at] <= '9') port = port * 10 + (url[at++] - '0');
+            if (at == first || url[first] == '0' || port > 65535) return false;
+        }
+        return at == url.size() || url[at] == '/' || url[at] == '?' || url[at] == '#';
+    }
+    return false;
 }
 
 inline int absolute_coordinate(int pixel, int origin, int extent) {

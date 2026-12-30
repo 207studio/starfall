@@ -75,7 +75,12 @@ priv fn mock_state() -> std.sync.Shared<std.sync.Mutex<execution.MockOsState>> {
 }
 
 priv fn clicks(state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>) -> Vec<str> {
-    state.with_mutex { mut g => g.log.clone() }
+    let out: Vec<str> = []
+    let log = state.with_mutex { mut g => g.log.clone() }
+    for line in log {
+        if line != "reset_input" { out.push(line.clone()) }
+    }
+    out
 }
 
 priv fn rpc(id: u32, method: str, params: str) -> str {
@@ -87,11 +92,16 @@ priv fn call(id: u32, arguments: str) -> str {
 }
 
 priv fn mcp(line: str, state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>, kill: safety.KillSwitch) -> Option<str> {
+    let session = Session.new()
+    defer { Session.close(move session) }
+    mcp_in(session, line, state, kill, [])
+}
+
+priv fn mcp_in(session: Session, line: str, state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>, kill: safety.KillSwitch, steps: Vec<protocol.ActionCommand>) -> Option<str> {
     let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
     defer { std.sync.Shared.release_mutex(move events) }
     let locks = execution.DisplayLockTable.new()
     defer { execution.DisplayLockTable.close(move locks) }
-    let cache = runtime.SkillCache.new(4)
     provide {
         execution.MockOsBackend(state),
         execution.AllowAllSurfacePolicy(),
@@ -99,14 +109,15 @@ priv fn mcp(line: str, state: std.sync.Shared<std.sync.Mutex<execution.MockOsSta
         execution.MemoryReceiptSink(),
         execution.DenyAllSecretFiller(),
         execution.NoopBrowserExecutor(),
-        execution.NoopShellExecutor(),
+        LogShell(state),
         execution.NoopAudioBridge(),
         EchoPeerBus(),
-        engine.ScriptedPlanner([]),
+        engine.ScriptedPlanner(steps),
         runtime.MemoryEventSink(events),
         std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
     } {
-        handle_mcp_line(line, locks, kill, mut cache)
+        handle_mcp_line(line, session, ServerConfig {}, locks, kill)
     }
 }
 
@@ -127,6 +138,9 @@ test "only loopback hosts are accepted" {
     assert authority_host("127.0.0.1:4317") == "127.0.0.1"
     assert authority_host("[::1]:4317") == "::1"
     assert authority_host("localhost") == "localhost"
+    assert authority_host("LOCALHOST:4317") == "localhost"
+    assert is_loopback_host("LocalHost")
+    assert !is_ipv4_loopback_host("::1")
     for authority in ["evil.test", "localhost.evil.test:80", "127.0.0.1:80@evil.test", "127.0.0.1.evil.test", "[::1].evil.test"] {
         assert authority_host(authority).is_empty()
     }
@@ -199,7 +213,7 @@ test "mcp initialize and tools list" {
     assert init.contains(r#""protocolVersion":"2025-03-26""#)
     assert init.contains(r#""name":"starfall""#)
     let tools = answered(rpc(2, "tools/list", "{}"))
-    for action in ["observe", "run", "guide", "doctor", "stop", "peers", "listen"] {
+    for action in ["observe", "run", "guide", "doctor", "stop", "peers", "listen", "approve", "respond", "capture", "test", "run_id", "scripted_actions", "non_interactive", "vision", "answer"] {
         assert tools.contains("\"${action}\"")
     }
     let _ = std.json.Value.parse(tools)?
@@ -257,12 +271,15 @@ test "mcp guide requires steps and never clicks" {
 }
 
 test "mcp stdio frames split lines and writes one reply per request" {
+    let stamp = provide { std.sys.Clock.Fixed } { std.sys.Clock.now() }
     let request = rpc(9, "ping", "{}")
     let cut = request.len() / 2
     let input: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new(std.sync.Mutex.new([
         request[0..cut].clone(),
         "${request[cut..request.len()]}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":",
         "\"2.0\",\"id\":10,\"method\":\"ping\"}\n",
+        "${call(12, r#"{"action":"run","goal":"ask me","scripted_actions":[{"action":"ask_user","prompt":"which file?"}]}"#)}\n",
+        "${call(13, "{\"action\":\"respond\",\"run_id\":\"mcp-${stamp}-1\",\"answer\":\"notes\"}")}\n",
         rpc(11, "ping", "{}"),
     ]))
     defer { std.sync.Shared.release_mutex(move input) }
@@ -296,7 +313,9 @@ test "mcp stdio frames split lines and writes one reply per request" {
         run_mcp_stdio(ServerConfig {}, locks, kill, events)?
     }
     let written = output.with_mutex { mut g => g.clone() }
-    assert std.text.split(written.trim(), "\n").len() == 3
+    assert std.text.split(written.trim(), "\n").len() == 5
+    assert written.contains("waiting_human_input")
+    assert written.contains("script completed")
     assert written.contains(r#""id":9"#)
     assert written.contains(r#""id":10"#)
     assert written.contains(r#""id":11"#)
@@ -388,7 +407,9 @@ test "http refuses foreign hosts, origins and non-loopback configs without actin
         assert http.call_exchange(http.TestReq.post("/run").body_json(body).header("Origin", "null")).status == 403
         assert http.call_exchange(http.TestReq.get("/health").host("evil.test")).status == 403
         assert http.call_exchange(http.TestReq.get("/health").header("Origin", "http://localhost")).status == 200
+        assert http.call_exchange(http.TestReq.get("/health").host("LOCALHOST:4317").header("Origin", "HTTP://localhost:4317")).status == 200
         assert http.call_exchange(http.TestReq.get("/observe")).status == 403
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/capture")).status == 403
         assert clicks(state).is_empty()
     }
     let other_events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
@@ -425,6 +446,18 @@ test "http refuses foreign hosts, origins and non-loopback configs without actin
             _ => "route",
         }
         assert refused == "0.0.0.0"
+        let v6_locks = execution.DisplayLockTable.new()
+        let v6_kill = safety.KillSwitch.new()
+        let v6 = try {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+                serve_starfall(ServerConfig { host: "::1" }, move v6_locks, move v6_kill, other_events)?
+            }
+            ""
+        } catch {
+            ServeError.UnsupportedHost { host } => host.clone(),
+            _ => "other",
+        }
+        assert v6 == "::1"
     }
 }
 
@@ -548,9 +581,10 @@ test "confirmed actions queue until approved, rejected or stopped" {
         assert clicks(state).len() == 1
 
         let third = run_goal("dry_run")
-        let planned = status_of(decide(third.run_id, true))
-        assert planned.mode == protocol.InputMode.DryRun
-        assert planned.summary.contains("dry run")
+        assert third.mode == protocol.InputMode.DryRun
+        assert third.state == protocol.RunState.Completed
+        assert fetched(http.TestReq.get("/v1/starfall/approvals")) == "[]"
+        assert decide(third.run_id, true).status == 404
         assert clicks(state).len() == 1
 
         let fourth = run_goal("drive")
@@ -956,15 +990,15 @@ test "ask includes all targets in drive and guide goals without overriding named
 }
 
 test "ask text picks question, guide or drive" {
-    for text in ["너무 비싼가?", "이게 뭐야", "설명해줘", "explain this", "Is it safe?"] {
+    for text in ["너무 비싼가?", "이게 뭐야", "설명해줘", "설명해줘?", "explain this", "Is it safe?", "이게 뭔지 알려줘", "이게 무엇인지 알려줘", "무슨 뜻이야", "저장 버튼 알려줘", "Can you explain this?"] {
         assert is_screen_question(text)
         assert classify_auto_mode(text) == protocol.InputMode.DryRun
     }
-    for text in ["어디서 켜?", "어떻게 저장해", "저장 버튼 알려줘", "where is save", "How do I export?", "show me how"] {
+    for text in ["어디서 켜?", "어떻게 저장해", "저장 버튼 어디 있는지 알려줘", "저장 위치 보여줘", "어느 버튼 눌러?", "where is save", "How do I export?", "show me how"] {
         assert !is_screen_question(text)
         assert classify_auto_mode(text) == protocol.InputMode.Guide
     }
-    for text in ["scroll down", "설명 버튼 눌러줘", "click Explain", "저장해"] {
+    for text in ["scroll down", "설명 버튼 눌러줘", "click Explain", "저장해", "설정 열어줘?", "크롬 열어줄래?", "저장 버튼 클릭해줘?", "클릭해줄래?", "눌러줄래?", "저장해줄래?", "해줘?", "설정 보여줄래?", "다운로드 위치 열어줘", "Can you click Save?", "could you please open Safari?", "please click Save"] {
         assert !is_screen_question(text)
         assert classify_auto_mode(text) == protocol.InputMode.Drive
     }
@@ -1086,4 +1120,379 @@ test "control_secret blocks unauthorized approve and respond requests" {
     assert !control_secret_matches("local-hidden-key", .Some("wrong-key"))
     assert control_secret_matches("local-hidden-key", .Some("local-hidden-key"))
     assert control_secret_matches("", .None)
+}
+
+priv layer HistoryPlanner(steps: Vec<protocol.ActionCommand>, asks: std.sync.Shared<std.sync.Mutex<Vec<Vec<str>>>>): engine.Planner {
+    fn status() -> Vec<protocol.EngineStatus> {
+        []
+    }
+
+    fn plan_step(_goal: str, _packet: protocol.PerceptionPacket, history: Vec<str>) -> protocol.ActionCommand fails { engine.EngineError } {
+        let index = asks.with_mutex { mut g =>
+            g.push(history.clone())
+            g.len() - 1
+        }
+        steps.get_cloned(index) ?? protocol.ActionCommand.Done { summary: "all done" }
+    }
+}
+
+priv layer RivalPlanner(session: std.sync.Shared<Session>): engine.Planner {
+    fn status() -> Vec<protocol.EngineStatus> {
+        []
+    }
+
+    fn plan_step(_goal: str, _packet: protocol.PerceptionPacket, history: Vec<str>) -> protocol.ActionCommand fails { engine.EngineError } {
+        if !history.is_empty() { return protocol.ActionCommand.Done { summary: "done" } }
+        session.with { s =>
+            s.state.with { mut g => g.cache.promote("Finder", "rival goal", [protocol.ActionCommand.Wait { ms: 1 }]) }
+        }
+        protocol.ActionCommand.Click { target_ref: .Some("n1") }
+    }
+}
+
+priv layer QueryPeerBus(): execution.PeerAgentBus {
+    fn list(app: Option<str>) -> Vec<protocol.PeerSessionSummary> fails { execution.OsError } {
+        [protocol.PeerSessionSummary { app: (app ?? "everyone").clone(), session_id: "s1", title: "listed", state: .Idle }]
+    }
+
+    fn read(app: str, session_id: str, limit: u64) -> Vec<protocol.PeerMessage> fails { execution.OsError } {
+        [protocol.PeerMessage { role: "peer", text: "${app}|${session_id}|${limit}" }]
+    }
+
+    fn send(_app: str, _session_id: Option<str>, text: str, _wait_reply: bool) -> protocol.PeerMessage fails { execution.OsError } {
+        protocol.PeerMessage { role: "owner", text: text.clone() }
+    }
+}
+
+priv fn finished_runs(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>) -> u64 {
+    let seen = events.with_mutex { mut g => g.clone() }
+    let count: u64 = 0
+    for event in seen {
+        if event is .RunFinished { .. } { count = count + 1 }
+    }
+    count
+}
+
+priv fn joined(asks: std.sync.Shared<std.sync.Mutex<Vec<Vec<str>>>>, index: u64) -> str {
+    let all = asks.with_mutex { mut g => g.clone() }
+    std.text.join(all.get_cloned(index) ?? [], "\n")
+}
+
+test "a configured secret guards every mutating route and leaves reads open" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        EchoPeerBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig { control_secret: "k3y" }, move locks, move kill, events),
+    } {
+        for path in ["/run", "/stop", "/mode", "/v1/starfall/run", "/v1/starfall/ask", "/v1/starfall/stop", "/v1/starfall/mode", "/v1/starfall/peers/send", "/v1/starfall/approve", "/v1/starfall/respond", "/v1/starfall/overlay", "/v1/starfall/audio", "/v1/starfall/shield", "/v1/starfall/test"] {
+            let bare = posted(path, "{}")
+            assert bare.status == 403
+            assert body_of(bare).contains("auth_required")
+            assert http.call_exchange(http.TestReq.post(path).body_json("{}").header("X-Starfall-Secret", "wrong")).status == 403
+        }
+        for path in ["/health", "/doctor", "/observe", "/events", "/v1/starfall/peers", "/v1/starfall/audio", "/v1/starfall/approvals", "/v1/starfall/cursor-context", "/v1/starfall/summon", "/v1/starfall/capture"] {
+            assert http.call_exchange(http.TestReq.get(path)).status == 200
+        }
+        assert clicks(state).is_empty()
+        let run = http.call_exchange(http.TestReq.post("/run").body_json(r#"{"goal":"click Save"}"#).header("X-Starfall-Secret", "k3y"))
+        assert run.status == 200
+        assert clicks(state).len() == 1
+    }
+}
+
+test "approving a one step reflex finishes without planning another step" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let asks: std.sync.Shared<std.sync.Mutex<Vec<Vec<str>>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move asks) }
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        EchoPeerBus(),
+        HistoryPlanner([], asks),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        let waiting = status_of(posted("/run", r#"{"goal":"paste"}"#))
+        assert waiting.state == protocol.RunState.WaitingConfirmation
+        let approved = status_of(decide(waiting.run_id, true))
+        assert approved.state == protocol.RunState.Completed
+        assert approved.steps_taken == 1
+        assert clicks(state).len() == 1
+        assert asks.with_mutex { mut g => g.len() } == 0
+        assert finished_runs(events) == 2
+    }
+}
+
+test "answers and approvals resume with the full earlier history" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let asks: std.sync.Shared<std.sync.Mutex<Vec<Vec<str>>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move asks) }
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        EchoPeerBus(),
+        HistoryPlanner([
+            protocol.ActionCommand.Click { target_ref: .Some("n1") },
+            protocol.ActionCommand.AskUser { prompt: "which file?" },
+            protocol.ActionCommand.RunShell { command: "one" },
+        ], asks),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        let asked = run_goal("drive")
+        assert asked.state == protocol.RunState.WaitingHumanInput
+        let reply = body_of(posted("/v1/starfall/respond", "{\"run_id\":\"${asked.run_id}\",\"answer\":\"notes.txt\"}"))
+        assert reply.contains("waiting_confirmation")
+        assert joined(asks, 2).contains("#0 Finder planner click [Save]")
+        assert joined(asks, 2).contains("User answered: notes.txt")
+        let done = status_of(decide(asked.run_id, true))
+        assert done.state == protocol.RunState.Completed
+        assert joined(asks, 3).contains("#0 Finder planner click [Save]")
+        assert joined(asks, 3).contains("User answered: notes.txt")
+        assert joined(asks, 3).contains("#2 approved run_shell")
+        assert clicks(state).len() == 2
+    }
+}
+
+test "a skill promoted during another run survives in memory and on disk" {
+    let path = "/tmp/starfall-server-skills-test.json"
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    defer { execution.DisplayLockTable.close(move locks) }
+    let session = std.sync.Shared.new(Session.new())
+    defer { std.sync.Shared.release_with(move session) { move s => Session.close(move s) } }
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        EchoPeerBus(),
+        RivalPlanner(session),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+    } {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        let config = ServerConfig { skill_cache_path: path.clone() }
+        let status = session.with { s => start_run(s, protocol.TaskRunRequest { goal: "tidy things up" }, "run", config, locks, kill) }
+        assert status.state == protocol.RunState.Completed
+        let held = session.with { s => cache_snapshot(s, config) }
+        let stored = runtime.SkillCache.load(path, SKILL_CACHE_ENTRIES)
+        for goal in ["rival goal", "tidy things up"] {
+            assert held.lookup("Finder", goal).is_some()
+            assert stored.lookup("Finder", goal).is_some()
+        }
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "guide targets resolve korean aliases and skip unusable nodes" {
+    let tree = execution.MockOsState.for_platform(.Macos).tree
+    tree.nodes.push(protocol.UiNode { id: "n3", role: .Button, title: "이", bounds: protocol.Rect.new(0, 0, 0, 0), enabled: false })
+    tree.nodes.push(protocol.UiNode { id: "n4", role: .Button, title: "가", bounds: protocol.Rect.new(1, 1, 9, 9) })
+    tree.nodes.push(protocol.UiNode { id: "n5", role: .Button, title: "Export", bounds: protocol.Rect.new(1, 1, 9, 9), enabled: false })
+    for text in ["저장 버튼 어디 있어?", "저장 버튼이 어디야", "저장 위치 알려줘", "어떻게 저장해", "where is the save button?"] {
+        let steps = guide_target(text, tree)
+        assert steps.len() == 1
+        assert steps[0].title == "Save"
+    }
+    for text in ["이거 어디 있어?", "가격은 어디 있어?", "where is export?"] {
+        assert guide_target(text, tree).is_empty()
+    }
+}
+
+test "capture, shield, scripted tests and peer queries answer over http" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        QueryPeerBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        let frame = http.call_exchange(http.TestReq.get("/v1/starfall/capture"))
+        assert frame.status == 200
+        assert body_of(frame).contains("frame-1")
+        state.with_mutex { mut g => g.permissions.screen_recording = false }
+        let blocked = http.call_exchange(http.TestReq.get("/v1/starfall/capture"))
+        assert blocked.status == 403
+        assert body_of(blocked).contains("screen_recording")
+
+        assert posted("/v1/starfall/shield", "{}").status == 400
+        assert posted("/v1/starfall/shield", r#"{"rects":[{"x":90,"y":90,"w":120,"h":60}]}"#).status == 200
+        let shielded = status_of(posted("/run", r#"{"goal":"click Save"}"#))
+        assert shielded.stop_reason == .Some(.SafetyDenied)
+        assert clicks(state).is_empty()
+        assert posted("/v1/starfall/shield", r#"{"rects":[]}"#).status == 200
+        assert status_of(posted("/run", r#"{"goal":"click Save"}"#)).state == protocol.RunState.Completed
+        assert clicks(state).len() == 1
+
+        let passed = status_of(posted("/v1/starfall/test", r#"{"scripted_actions":[{"action":"assert","contains_text":"Save"}]}"#))
+        assert passed.state == protocol.RunState.Completed
+        assert passed.summary == "script completed"
+        assert passed.receipts[0].outcome == .Verified
+        let failed = status_of(posted("/v1/starfall/test", r#"{"goal":"check","scripted_actions":[{"action":"assert","contains_text":"Missing"}]}"#))
+        assert failed.state == protocol.RunState.Failed
+        assert failed.summary == "assertion failed"
+        let unattended = status_of(posted("/v1/starfall/test", r#"{"non_interactive":false,"scripted_actions":[{"action":"ask_user","prompt":"ok?"}]}"#))
+        assert unattended.state == protocol.RunState.Failed
+        assert unattended.stop_reason == .Some(.NeedsHumanInput)
+        assert posted("/v1/starfall/test", r#"{"goal":" "}"#).status == 400
+        assert posted("/v1/starfall/test", "{").status == 400
+
+        assert fetched(http.TestReq.get("/v1/starfall/peers")).contains("everyone")
+        assert fetched(http.TestReq.get("/v1/starfall/peers?app=antigravity")).contains("antigravity")
+        assert fetched(http.TestReq.get("/v1/starfall/peers?app=antigravity&session_id=a%20b&limit=3")).contains("antigravity|a b|3")
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/peers?session_id=s1")).status == 400
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/peers?app=codex&limit=x")).status == 400
+    }
+}
+
+test "mcp completes approvals and questions across lines and runs scripted tests" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let kill = safety.KillSwitch.new()
+    let session = Session.new()
+    defer { Session.close(move session) }
+    let shell: Vec<protocol.ActionCommand> = [protocol.ActionCommand.RunShell { command: "one" }]
+    let run = call(1, r#"{"action":"run","goal":"tidy things up"}"#)
+    assert (mcp_in(session, run, state, kill, shell) ?? "").contains("waiting_confirmation")
+    let approval = session.approvals.list()[0].run_id.clone()
+    let approved = mcp_in(session, call(2, "{\"action\":\"approve\",\"run_id\":\"${approval}\",\"approve\":true}"), state, kill, []) ?? ""
+    assert approved.contains("completed") && approved.contains(r#""isError":false"#)
+    assert clicks(state) == ["shell:one"]
+    assert (mcp_in(session, call(3, "{\"action\":\"approve\",\"run_id\":\"${approval}\",\"approve\":true}"), state, kill, []) ?? "").contains("not_found")
+
+    let asked = mcp_in(session, run, state, kill, [protocol.ActionCommand.AskUser { prompt: "which file?" }]) ?? ""
+    assert asked.contains("waiting_human_input")
+    let question = std.text.split(std.text.split(asked, "\\\"run_id\\\":\\\"")[1], "\\\"")[0].clone()
+    let resumed = mcp_in(session, call(4, "{\"action\":\"respond\",\"run_id\":\"${question}\",\"answer\":\"notes\"}"), state, kill, []) ?? ""
+    assert resumed.contains("completed") && resumed.contains(r#""isError":false"#)
+
+    let _ = mcp_in(session, run, state, kill, shell)
+    let _ = mcp_in(session, call(5, r#"{"action":"stop"}"#), state, kill, [])
+    assert session.approvals.list().is_empty()
+
+    assert answered(call(6, r#"{"action":"capture"}"#)).contains("frame-1")
+    assert answered(call(7, r#"{"action":"test","scripted_actions":[{"action":"assert","contains_text":"Save"}]}"#)).contains("script completed")
+    assert answered(call(8, r#"{"action":"test","goal":"click Save"}"#)).contains("scripted_actions")
+    assert answered(call(9, r#"{"action":"run","goal":"save","mode":"guide"}"#)).contains("guide needs guide_steps")
+    assert answered(call(10, r#"{"action":"approve"}"#)).contains(r#""isError":true"#)
+    assert answered(call(11, r#"{"action":"respond","run_id":"x"}"#)).contains(r#""isError":true"#)
+}
+
+test "mcp approve requires control_secret when configured while reject stays open" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    defer { execution.DisplayLockTable.close(move locks) }
+    let kill = safety.KillSwitch.new()
+    let session = Session.new()
+    defer { Session.close(move session) }
+    let cfg = ServerConfig { control_secret: "mcp-key" }
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        LogShell(state),
+        execution.NoopAudioBridge(),
+        EchoPeerBus(),
+        engine.ScriptedPlanner([protocol.ActionCommand.RunShell { command: "one" }, protocol.ActionCommand.Done { summary: "done" }, protocol.ActionCommand.RunShell { command: "two" }]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.Fs.Empty,
+    } {
+        let _ = handle_mcp_line(call(1, r#"{"action":"run","goal":"tidy things up"}"#), session, cfg, locks, kill)
+        let first = session.approvals.list()[0].run_id.clone()
+        let bare = handle_mcp_line(call(2, "{\"action\":\"approve\",\"run_id\":\"${first}\",\"approve\":true}"), session, cfg, locks, kill) ?? ""
+        assert bare.contains("auth_required") && bare.contains(r#""isError":true"#)
+        let wrong = handle_mcp_line(call(3, "{\"action\":\"approve\",\"run_id\":\"${first}\",\"approve\":true,\"secret\":\"bad\"}"), session, cfg, locks, kill) ?? ""
+        assert wrong.contains("auth_required") && clicks(state).is_empty()
+        let right = handle_mcp_line(call(4, "{\"action\":\"approve\",\"run_id\":\"${first}\",\"approve\":true,\"secret\":\"mcp-key\"}"), session, cfg, locks, kill) ?? ""
+        assert right.contains("completed") && right.contains(r#""isError":false"#) && clicks(state) == ["shell:one"]
+        let _ = handle_mcp_line(call(5, r#"{"action":"run","goal":"tidy things up"}"#), session, cfg, locks, kill)
+        let second = session.approvals.list()[0].run_id.clone()
+        let rejected = handle_mcp_line(call(6, "{\"action\":\"approve\",\"run_id\":\"${second}\",\"approve\":false}"), session, cfg, locks, kill) ?? ""
+        assert rejected.contains("cancelled") && clicks(state) == ["shell:one"]
+    }
 }

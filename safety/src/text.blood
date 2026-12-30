@@ -44,7 +44,7 @@ fn fields(text: str) -> Vec<str> {
 pub fn is_irreversible_label(text: str) -> bool {
     let tokens = words(text)
     let spaced = " ${std.text.join(tokens, " ")} "
-    for term in ["send", "submit", "confirm", "delete", "permanently delete", "remove account", "purge", "transfer", "wire", "pay", "purchase", "checkout", "buy now", "place order", "send money", "format disk", "factory reset"] {
+    for term in ["send", "submit", "confirm", "delete", "permanently delete", "remove account", "purge", "transfer", "wire", "pay", "purchase", "checkout", "buy now", "place order", "send money", "format disk", "factory reset", "order", "unsubscribe", "cancel subscription", "revoke", "publish", "deploy", "close account", "deactivate", "withdraw", "pay now", "approve"] {
         for suffix in ["", "s", "d", "ed", "ing", "ment", "ments"] {
             if spaced.contains(" ${term}${suffix} ") {
                 return true
@@ -52,7 +52,7 @@ pub fn is_irreversible_label(text: str) -> bool {
         }
     }
     let joined = std.text.join(tokens, "")
-    for term in ["전송", "제출", "삭제", "영구삭제", "계정삭제", "송금", "결제", "구매", "주문확정", "초기화", "포맷"] {
+    for term in ["전송", "제출", "삭제", "영구삭제", "계정삭제", "송금", "결제", "구매", "주문확정", "초기화", "포맷", "주문", "이체", "출금", "보내기", "구독", "탈퇴", "해지", "예매", "예약", "발송", "승인", "차단", "신고", "배포", "발행"] {
         if joined.contains(term) {
             return true
         }

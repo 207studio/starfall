@@ -10,6 +10,8 @@ pub struct StackOptions {
     pub endpoint: str = "",
     pub model: str = "",
     pub cli_bin: str = "",
+    pub api_key: str = "",
+    pub cdp_endpoint: str = "",
 }
 
 @derive(std.Eq, std.Show)
@@ -22,8 +24,12 @@ pub enum CliCommand {
         goal: str,
         mode: protocol.InputMode,
         allow_reflex: bool,
+        vision: bool = false,
+        non_interactive: bool = false,
         stack: StackOptions,
     },
+    Capture { json: bool, out_path: str, stack: StackOptions },
+    Test { spec_path: str, stack: StackOptions },
     Serve {
         host: str,
         port: u16,
@@ -70,7 +76,16 @@ pub fn parse_mode(text: str) -> Option<protocol.InputMode> {
 }
 
 priv fn is_value_flag(arg: str) -> bool {
-    arg == "--bridge-bin" || arg == "--hud-bin" || arg == "--endpoint" || arg == "--model" || arg == "--cli-bin"
+    arg == "--bridge-bin" || arg == "--hud-bin" || arg == "--endpoint" || arg == "--model" || arg == "--cli-bin" || arg == "--api-key" || arg == "--cdp"
+}
+
+priv fn missing_value(arg: str) -> CliCommand {
+    .Invalid { message: "missing value for ${arg}" }
+}
+
+priv fn rejected(arg: str) -> CliCommand {
+    if is_value_flag(arg) { return missing_value(arg) }
+    .Invalid { message: "unknown option: ${arg}" }
 }
 
 priv fn take_stack_flag(args: Vec<str>, i: u64, mut stack: StackOptions) -> u64 {
@@ -89,6 +104,10 @@ priv fn take_stack_flag(args: Vec<str>, i: u64, mut stack: StackOptions) -> u64 
         stack.endpoint = value
     } else if arg == "--model" {
         stack.model = value
+    } else if arg == "--api-key" {
+        stack.api_key = value
+    } else if arg == "--cdp" {
+        stack.cdp_endpoint = value
     } else {
         stack.cli_bin = value
     }
@@ -105,10 +124,8 @@ priv fn parse_report(args: Vec<str>, doctor: bool) -> CliCommand {
             i = i + used
             continue
         }
-        if is_value_flag(args[i]) {
-            return .Invalid { message: "missing value for ${args[i]}" }
-        }
-        if args[i] == "--json" { json = true }
+        if args[i] != "--json" { return rejected(args[i]) }
+        json = true
         i = i + 1
     }
     if doctor {
@@ -119,10 +136,9 @@ priv fn parse_report(args: Vec<str>, doctor: bool) -> CliCommand {
 }
 
 priv fn parse_server(args: Vec<str>, up: bool) -> CliCommand {
-    let name = args[0]
     let host = "127.0.0.1"
     let port: u16 = 4317
-    let web_dir = "web"
+    let web_dir = ""
     let overlay_bin = ""
     let stack = StackOptions {}
     let i: u64 = 1
@@ -133,37 +149,114 @@ priv fn parse_server(args: Vec<str>, up: bool) -> CliCommand {
             continue
         }
         let arg = args[i]
-        if arg == "--host" && i + 1 < args.len() {
-            host = args[i + 1].clone()
-            i = i + 2
-            continue
+        if arg != "--host" && arg != "--port" && arg != "--web-dir" && arg != "--overlay-bin" { return rejected(arg) }
+        let .Some(value) = args.get_cloned(i + 1) else { return missing_value(arg) }
+        if arg == "--host" {
+            host = value
+        } else if arg == "--web-dir" {
+            web_dir = value
+        } else if arg == "--overlay-bin" {
+            overlay_bin = value
+        } else {
+            let .Some(parsed) = parse_u16(value) else { return .Invalid { message: "invalid port: ${value}" } }
+            port = parsed
         }
-        if arg == "--port" && i + 1 < args.len() {
-            if parse_u16(args[i + 1]) is .Some(p) {
-                port = p
-            } else {
-                return .Invalid { message: "invalid port: ${args[i + 1]}" }
-            }
-            i = i + 2
-            continue
-        }
-        if arg == "--web-dir" && i + 1 < args.len() {
-            web_dir = args[i + 1].clone()
-            i = i + 2
-            continue
-        }
-        if arg == "--overlay-bin" && i + 1 < args.len() {
-            overlay_bin = args[i + 1].clone()
-            i = i + 2
-            continue
-        }
-        return .Invalid { message: "unknown ${name} option: ${arg}" }
+        i = i + 2
     }
     if up {
+        if port == 0 { return .Invalid { message: "up requires a non-zero port" } }
         .Up { host: host, port: port, web_dir: web_dir, overlay_bin: overlay_bin, stack: stack }
     } else {
         .Serve { host: host, port: port, web_dir: web_dir, overlay_bin: overlay_bin, stack: stack }
     }
+}
+
+priv fn parse_run(args: Vec<str>) -> CliCommand {
+    let goal = ""
+    let mode = protocol.InputMode.Drive
+    let allow_reflex = true
+    let vision = false
+    let non_interactive = false
+    let literal = false
+    let stack = StackOptions {}
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if literal || !arg.starts_with("--") {
+            if !goal.is_empty() { goal.push(" ") }
+            goal.push(arg)
+            i = i + 1
+            continue
+        }
+        let used = take_stack_flag(args, i, mut stack)
+        if used > 0 {
+            i = i + used
+            continue
+        }
+        if arg == "--mode" {
+            let .Some(value) = args.get_cloned(i + 1) else { return missing_value(arg) }
+            let .Some(parsed) = parse_mode(value) else { return .Invalid { message: "unknown mode: ${value}" } }
+            mode = parsed
+            i = i + 2
+            continue
+        }
+        if arg == "--" {
+            literal = true
+        } else if arg == "--no-reflex" {
+            allow_reflex = false
+        } else if arg == "--vision" {
+            vision = true
+        } else if arg == "--non-interactive" {
+            non_interactive = true
+        } else {
+            return rejected(arg)
+        }
+        i = i + 1
+    }
+    if goal.is_empty() { return .Invalid { message: "run requires a goal" } }
+    .Run { goal: goal, mode: mode, allow_reflex: allow_reflex, vision: vision, non_interactive: non_interactive, stack: stack }
+}
+
+priv fn parse_capture(args: Vec<str>) -> CliCommand {
+    let json = false
+    let out_path = ""
+    let stack = StackOptions {}
+    let i: u64 = 1
+    while i < args.len() {
+        let used = take_stack_flag(args, i, mut stack)
+        if used > 0 {
+            i = i + used
+            continue
+        }
+        if args[i] == "--out" {
+            let .Some(value) = args.get_cloned(i + 1) else { return missing_value(args[i]) }
+            out_path = value
+            i = i + 2
+            continue
+        }
+        if args[i] != "--json" { return rejected(args[i]) }
+        json = true
+        i = i + 1
+    }
+    .Capture { json: json, out_path: out_path, stack: stack }
+}
+
+priv fn parse_test(args: Vec<str>) -> CliCommand {
+    let spec_path = ""
+    let stack = StackOptions {}
+    let i: u64 = 1
+    while i < args.len() {
+        let used = take_stack_flag(args, i, mut stack)
+        if used > 0 {
+            i = i + used
+            continue
+        }
+        if args[i].starts_with("-") || !spec_path.is_empty() { return rejected(args[i]) }
+        spec_path = args[i].clone()
+        i = i + 1
+    }
+    if spec_path.is_empty() { return .Invalid { message: "test requires a spec path" } }
+    .Test { spec_path: spec_path, stack: stack }
 }
 
 pub fn parse_args(args: Vec<str>) -> CliCommand {
@@ -185,43 +278,13 @@ pub fn parse_args(args: Vec<str>) -> CliCommand {
         return parse_report(args, false)
     }
     if cmd == "run" {
-        let goal = ""
-        let mode = protocol.InputMode.Drive
-        let allow_reflex = true
-        let stack = StackOptions {}
-        let i: u64 = 1
-        while i < args.len() {
-            let used = take_stack_flag(args, i, mut stack)
-            if used > 0 {
-                i = i + used
-                continue
-            }
-            let arg = args[i]
-            if is_value_flag(arg) {
-                return .Invalid { message: "missing value for ${arg}" }
-            }
-            if arg == "--mode" && i + 1 < args.len() {
-                if parse_mode(args[i + 1]) is .Some(m) {
-                    mode = m
-                } else {
-                    return .Invalid { message: "unknown mode: ${args[i + 1]}" }
-                }
-                i = i + 2
-                continue
-            }
-            if arg == "--no-reflex" {
-                allow_reflex = false
-                i = i + 1
-                continue
-            }
-            if !goal.is_empty() { goal.push(" ") }
-            goal.push(arg)
-            i = i + 1
-        }
-        if goal.is_empty() {
-            return .Invalid { message: "run requires a goal" }
-        }
-        return .Run { goal: goal, mode: mode, allow_reflex: allow_reflex, stack: stack }
+        return parse_run(args)
+    }
+    if cmd == "capture" {
+        return parse_capture(args)
+    }
+    if cmd == "test" {
+        return parse_test(args)
     }
     if cmd == "serve" {
         return parse_server(args, false)
@@ -239,12 +302,10 @@ pub fn parse_args(args: Vec<str>) -> CliCommand {
                 i = i + used
                 continue
             }
-            if args[i] == "--overlay-bin" && i + 1 < args.len() {
-                overlay_bin = args[i + 1].clone()
-                i = i + 2
-                continue
-            }
-            return .Invalid { message: "unknown mcp option: ${args[i]}" }
+            if args[i] != "--overlay-bin" { return rejected(args[i]) }
+            let .Some(value) = args.get_cloned(i + 1) else { return missing_value(args[i]) }
+            overlay_bin = value
+            i = i + 2
         }
         return .Mcp { overlay_bin: overlay_bin, stack: stack }
     }
@@ -252,5 +313,5 @@ pub fn parse_args(args: Vec<str>) -> CliCommand {
 }
 
 pub fn usage_text() -> str {
-    "starfall ${VERSION} (blood 0.0.22)\n\nUsage:\n  starfall version\n  starfall doctor [--json] [stack]\n  starfall observe [--json] [stack]\n  starfall run <goal> [--mode drive|background|guide|dry_run] [--no-reflex] [stack]\n  starfall serve [--host 127.0.0.1] [--port 4317] [--web-dir web] [--overlay-bin PATH] [stack]\n  starfall up [--host 127.0.0.1] [--port 4317] [--web-dir web] [--overlay-bin PATH] [stack]\n  starfall mcp [--overlay-bin PATH] [stack]\n  starfall overlay-test\n\nStack options:\n  [--mock] [--bridge-bin PATH] [--hud-bin PATH] [--endpoint URL] [--model NAME] [--cli-bin PATH]\n"
+    "starfall ${VERSION} (blood 0.0.22)\n\nUsage:\n  starfall version\n  starfall doctor [--json] [stack]\n  starfall observe [--json] [stack]\n  starfall run <goal> [--mode drive|background|guide|dry_run] [--no-reflex] [--vision] [--non-interactive] [stack]\n  starfall capture [--out PATH] [--json] [stack]\n  starfall test <spec.json> [stack]\n  starfall serve [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall up [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall mcp [--overlay-bin PATH] [stack]\n  starfall overlay-test\n\nStack options:\n  [--mock] [--bridge-bin PATH] [--hud-bin PATH] [--endpoint URL] [--model NAME] [--cli-bin PATH]\n  [--api-key KEY] [--cdp URL]\n"
 }

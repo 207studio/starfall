@@ -78,13 +78,15 @@ pub shareable service OsBackend {
     fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError }
     fn frame_hash() -> str fails { OsError }
     fn capture_frame() -> RawFrame fails { OsError }
-    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32) -> ExecOutcome fails { OsError }
+    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> ExecOutcome fails { OsError }
     fn move_cursor(point: protocol.Point) -> ExecOutcome fails { OsError }
-    fn drag(from: protocol.Point, to: protocol.Point) -> ExecOutcome fails { OsError }
-    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>) -> ExecOutcome fails { OsError }
+    fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> ExecOutcome fails { OsError }
+    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>, modifiers: Vec<str>) -> ExecOutcome fails { OsError }
     fn type_text(text: str, submit: bool) -> ExecOutcome fails { OsError }
     fn paste(text: str) -> ExecOutcome fails { OsError }
     fn key_combo(keys: Vec<str>) -> ExecOutcome fails { OsError }
+    fn key_hold(key: str, down: bool) -> ExecOutcome fails { OsError }
+    fn reset_input() -> ExecOutcome fails { OsError }
     fn open_app(app_name: str) -> ExecOutcome fails { OsError }
     fn open_url(url: str) -> ExecOutcome fails { OsError }
     fn ax_action(node_id: str, action: str) -> ExecOutcome fails { OsError }

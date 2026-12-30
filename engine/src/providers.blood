@@ -58,7 +58,7 @@ priv fn endpoint_host(endpoint: str) -> str {
 }
 
 pub fn is_loopback_endpoint(endpoint: str) -> bool {
-    let host = endpoint_host(endpoint)
+    let host = std.text.lower(endpoint_host(endpoint))
     host == "127.0.0.1" || host == "localhost" || host == "[::1]"
 }
 
@@ -69,7 +69,7 @@ pub fn build_local_health(endpoint: str, active_model: Option<str>, context_wind
         context_window: context_window,
         context_ok: (context_window ?? 0) >= 32768,
         supports_vision: supports_vision,
-        remote_lan_unencrypted: endpoint.starts_with("http://") && !is_loopback_endpoint(endpoint),
+        remote_lan_unencrypted: std.text.lower(endpoint).starts_with("http://") && !is_loopback_endpoint(endpoint),
     }
 }
 

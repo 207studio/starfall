@@ -55,3 +55,114 @@ test "local model health and peer messages roundtrip" {
     let msg = PeerMessage { role: "peer", text: "[From Starfall, acting on owner's behalf]\nstatus?", at_ms: 1234, sender: .Some("starfall") }
     assert std.json.decode<PeerMessage>(std.json.encode(msg))? == msg
 }
+
+test "display bounds use logical points with pixel fallback" {
+    let retina = DisplayInfo {
+        width_px: 2880,
+        height_px: 1800,
+        width_pt: 1440.0,
+        height_pt: 900.0,
+        scale_factor: 2.0,
+        origin_x: -1440,
+        origin_y: 25,
+    }
+    assert retina.bounds() == Rect { x: -1440, y: 25, w: 1440, h: 900 }
+
+    let no_points = DisplayInfo { width_px: 2880, height_px: 1800, width_pt: 0.0, height_pt: 900.0 }
+    assert no_points.bounds() == Rect.new(0, 0, 2880, 1800)
+}
+
+test "legacy action json decodes with extension defaults" {
+    let click = std.json.decode<ActionCommand>(r#"{"action":"click","target_ref":"@b1"}"#)?
+    assert click == ActionCommand.Click { target_ref: .Some("@b1"), point: .None, button: .Left, clicks: 1, modifiers: [] }
+
+    let drag = std.json.decode<ActionCommand>(r#"{"action":"drag","from":{"x":1,"y":2},"to":{"x":3,"y":4}}"#)?
+    assert drag == ActionCommand.Drag { from: Point { x: 1, y: 2 }, to: Point { x: 3, y: 4 }, button: .Left, modifiers: [] }
+
+    let scroll = std.json.decode<ActionCommand>(r#"{"action":"scroll","dy":-3}"#)?
+    assert scroll == ActionCommand.Scroll { dx: 0, dy: -3, point: .None, modifiers: [] }
+
+    let typed = std.json.decode<ActionCommand>(r#"{"action":"type_text","text":"hi"}"#)?
+    assert typed == ActionCommand.TypeText { text: "hi", target_ref: .None, submit: false, clear: false }
+
+    let check = std.json.decode<ActionCommand>(r#"{"action":"assert"}"#)?
+    assert check == ActionCommand.Assert { target_ref: .None, contains_text: .None, expected_value: .None, exists: true }
+}
+
+test "extended actions roundtrip" {
+    let click = ActionCommand.Click { target_ref: .None, point: .Some(Point { x: 5, y: 6 }), button: .Right, clicks: 2, modifiers: ["shift", "cmd"] }
+    let click_wire = std.json.encode(click)
+    assert click_wire.contains(r#""modifiers":["shift","cmd"]"#)
+    assert std.json.decode<ActionCommand>(click_wire)? == click
+
+    let drag = ActionCommand.Drag { from: Point { x: 1, y: 2 }, to: Point { x: 3, y: 4 }, button: .Middle, modifiers: ["shift"] }
+    let drag_wire = std.json.encode(drag)
+    assert drag_wire.contains(r#""button":"middle""#)
+    assert std.json.decode<ActionCommand>(drag_wire)? == drag
+
+    let scroll = ActionCommand.Scroll { dx: 1, dy: -2, point: .None, modifiers: ["ctrl"] }
+    assert std.json.decode<ActionCommand>(std.json.encode(scroll))? == scroll
+
+    let typed = ActionCommand.TypeText { text: "hi", target_ref: .Some("@f1"), submit: true, clear: true }
+    let typed_wire = std.json.encode(typed)
+    assert typed_wire.contains(r#""clear":true"#)
+    assert std.json.decode<ActionCommand>(typed_wire)? == typed
+
+    let hold = ActionCommand.KeyHold { key: "space", down: true }
+    let hold_wire = std.json.encode(hold)
+    assert hold_wire.contains(r#""action":"key_hold""#)
+    assert std.json.decode<ActionCommand>(hold_wire)? == hold
+
+    let check = ActionCommand.Assert { target_ref: .Some("@f1"), contains_text: .Some("Saved"), expected_value: .None, exists: false }
+    let check_wire = std.json.encode(check)
+    assert check_wire.contains(r#""action":"assert""#)
+    assert !check_wire.contains("expected_value")
+    assert std.json.decode<ActionCommand>(check_wire)? == check
+}
+
+test "task run request extensions default and roundtrip" {
+    let legacy = std.json.decode<TaskRunRequest>(r#"{"goal":"scroll down"}"#)?
+    assert !legacy.vision
+    assert !legacy.non_interactive
+    assert legacy.scripted_actions.is_empty()
+
+    let req = TaskRunRequest {
+        goal: "submit form",
+        vision: true,
+        non_interactive: true,
+        scripted_actions: [
+            ActionCommand.KeyHold { key: "shift", down: true },
+            ActionCommand.TypeText { text: "hi", target_ref: .None, submit: false, clear: true },
+        ],
+    }
+    assert std.json.decode<TaskRunRequest>(std.json.encode(req))? == req
+}
+
+test "step receipt screenshot path is optional on the wire" {
+    let legacy = std.json.decode<StepReceipt>(r#"{"step_index":1,"action":"click","target_app":"Blender","target_window_id":7,"pre_hash":"a","post_hash":"b","outcome":"verified","reason":""}"#)?
+    assert legacy.screenshot_path == .None
+    assert !std.json.encode(legacy).contains("screenshot_path")
+
+    let receipt = StepReceipt {
+        step_index: 1,
+        action: "click",
+        target_app: "Blender",
+        target_window_id: 7,
+        pre_hash: "a",
+        post_hash: "b",
+        outcome: .Verified,
+        reason: "",
+        screenshot_path: .Some("/tmp/step-1.png"),
+    }
+    let wire = std.json.encode(receipt)
+    assert wire.contains("screenshot_path")
+    assert std.json.decode<StepReceipt>(wire)? == receipt
+}
+
+test "drive state changed event roundtrips" {
+    let event = SessionEvent.DriveStateChanged { run_id: "r1", driving: true }
+    let wire = std.json.encode(event)
+    assert wire.contains(r#""event":"drive_state_changed""#)
+    assert wire.contains(r#""driving":true"#)
+    assert std.json.decode<SessionEvent>(wire)? == event
+}

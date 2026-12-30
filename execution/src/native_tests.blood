@@ -102,7 +102,7 @@ test "native os backend speaks the bridge rpc protocol" {
             assert frame.width == 4
             assert frame.bytes_b64 == "aGk="
 
-            let clicked = OsBackend.click(protocol.Point { x: 3, y: 4 }, .Right, 2)?
+            let clicked = OsBackend.click(protocol.Point { x: 3, y: 4 }, .Right, 2, [])?
             assert clicked.ok
             assert clicked.rung == .HidCoordinate
 
@@ -110,7 +110,7 @@ test "native os backend speaks the bridge rpc protocol" {
             assert opened.ok
             assert opened.rung == .PostToPid
 
-            assert OsBackend.scroll(0, -5, .None)?.ok
+            assert OsBackend.scroll(0, -5, .None, [])?.ok
 
             assert error_of(try OsBackend.paste("x")) == OsError.PermissionDenied { what: "accessibility permission required" }
             assert error_of(try OsBackend.ax_action("n9", "AXPress")) == OsError.Failed { message: "OS bridge: node not found: n9" }
@@ -151,18 +151,18 @@ test "daemon bridge serves sequential calls from one process and recovers" {
         let bin = install_script("daemon", DAEMON_BRIDGE)?
         provide { NativeOsBackend(bin, .Linux) } {
             let first = OsBackend.observe_tree()?.app_name.clone()
-            assert OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1)?.detail == first
+            assert OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1, [])?.detail == first
             assert OsBackend.open_app("Notes")?.detail == first
             assert OsBackend.permissions().note == first
             assert std.sys.Fs.read_text("${bin}.spawns")? == "${first}\n"
             assert error_of(try OsBackend.ax_action("n9", "AXPress")) == OsError.Failed { message: "OS bridge: node not found: n9" }
 
-            assert OsBackend.drag(protocol.Point { x: 1, y: 1 }, protocol.Point { x: 2, y: 2 })?.ok
+            assert OsBackend.drag(protocol.Point { x: 1, y: 1 }, protocol.Point { x: 2, y: 2 }, .Left, [])?.ok
             let second = OsBackend.observe_tree()?.app_name.clone()
             assert second != first
 
             assert error_of(try OsBackend.key_combo(["cmd", "a"])) == OsError.Failed { message: "OS bridge exited or timed out before replying to key_combo" }
-            let third = OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1)?.detail.clone()
+            let third = OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1, [])?.detail.clone()
             assert third != second
             assert std.sys.Fs.read_text("${bin}.spawns")? == "${first}\n${second}\n${third}\n"
         }
@@ -177,7 +177,7 @@ test "bridge without daemon mode falls back to one-shot rpc and probes once" {
     provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
         let bin = install_script("usage", USAGE_BRIDGE)?
         provide { NativeOsBackend(bin, .Macos) } {
-            assert OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1)?.detail == "one-shot"
+            assert OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1, [])?.detail == "one-shot"
             assert OsBackend.open_app("Notes")?.detail == "one-shot"
         }
         assert std.sys.Fs.read_text("${bin}.spawns")? == "--daemon\n"
@@ -214,7 +214,7 @@ test "parse bridge outcome accepts outcomes and rejects garbage" {
 }
 
 test "local shell executor reports exit status, output and cwd" {
-    provide { std.sys.SystemProcess() } {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
         provide { LocalShellExecutor() } {
             let good = ShellExecutor.run("echo ok", .None)?
             assert good.ok
@@ -250,7 +250,7 @@ priv fn empty_ring() -> std.sync.Shared<std.sync.Mutex<AudioRingState>> {
 test "local audio bridge is opt-in and keeps a bounded rolling window" {
     let state = empty_ring()
     defer { std.sync.Shared.release_mutex(move state) }
-    provide { LocalAudioBridge(state, protocol.AudioCapabilities { mic_available: true, loopback_available: true }) } {
+    provide { LocalAudioBridge(state, protocol.AudioCapabilities { mic_available: true, loopback_available: true }), std.sys.Clock.Fixed } {
         assert !AudioBridge.is_enabled(.Mic)
         assert !AudioBridge.is_enabled(.SystemLoopback)
         push_audio_segment(state, segment(.Mic, 1_000, "ignored"), 3)
@@ -281,7 +281,7 @@ test "local audio bridge is opt-in and keeps a bounded rolling window" {
 test "local audio bridge refuses unavailable sources" {
     let state = empty_ring()
     defer { std.sync.Shared.release_mutex(move state) }
-    provide { LocalAudioBridge(state, protocol.AudioCapabilities { mic_available: true }) } {
+    provide { LocalAudioBridge(state, protocol.AudioCapabilities { mic_available: true }), std.sys.Clock.Fixed } {
         let refused = try {
             AudioBridge.set_enabled(.SystemLoopback, true)?
             false
@@ -366,7 +366,7 @@ test "daemon never repeats interrupted clicks or submissions" {
     provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
         let bin = install_script("interrupted-input", INTERRUPTED_BRIDGE)?
         provide { NativeOsBackend(bin, .Linux) } {
-            assert error_of(try OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1)) is .Failed { .. }
+            assert error_of(try OsBackend.click(protocol.Point { x: 1, y: 2 }, .Left, 1, [])) is .Failed { .. }
             assert error_of(try OsBackend.type_text("hello", true)) is .Failed { .. }
         }
         assert std.sys.Fs.read_text("${bin}.log")? == "click\nsubmit\n"
@@ -403,6 +403,167 @@ if read -r request; then echo input >> "$0.log"; fi
             assert error_of(try OsBackend.type_text("hello", true)) == OsError.PermissionDenied { what: "accessibility denied" }
         }
         assert !std.sys.Fs.exists("${bin}.log")?
+        remove_script(bin)?
+    }
+}
+
+priv const INPUT_BRIDGE: str = r#"#!/bin/sh
+request=$(cat)
+printf '%s\n' "$request" >> "$0.log"
+case "$request" in
+  *'"op":"reset_input"'*)
+    if [ -e "$0.denied" ]; then echo '{"ok":false,"error":"permission_denied","detail":"locked"}'; exit 1; fi
+    echo '{"ok":false,"error":"unknown_op","detail":"reset_input"}'; exit 1 ;;
+  *'"op":"frame_hash"'*)
+    if [ -e "$0.denied" ]; then echo '{"ok":false,"error":"permission_denied","detail":"locked"}'; exit 1; fi
+    if [ -e "$0.old" ]; then echo '{"ok":false,"error":"unsupported","detail":"frame_hash"}'; exit 1; fi
+    echo '{"width":48,"height":30,"content_hash":"f1"}' ;;
+  *) echo '{"ok":true,"rung":"hid_coordinate","detail":"done"}' ;;
+esac
+"#
+
+test "native input forwards buttons, modifiers and holds" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("input", INPUT_BRIDGE)?
+        let a = protocol.Point { x: 1, y: 2 }
+        provide { NativeOsBackend(bin, .Windows) } {
+            assert OsBackend.click(a, .Left, 1, ["shift", "cmd"])?.ok
+            assert OsBackend.drag(a, protocol.Point { x: 3, y: 4 }, .Middle, ["alt"])?.ok
+            assert OsBackend.scroll(0, 2, .Some(a), ["ctrl"])?.ok
+            assert OsBackend.key_hold("w", true)?.ok
+            assert OsBackend.reset_input()?.ok
+            std.sys.write_text("${bin}.denied", "")?
+            assert error_of(try OsBackend.reset_input()) == OsError.PermissionDenied { what: "locked" }
+        }
+        let log = std.sys.Fs.read_text("${bin}.log")?
+        assert log.contains(r#"{"op":"click","args":{"x":1,"y":2,"button":"left","clicks":1,"modifiers":["shift","cmd"]}}"#)
+        assert log.contains(r#"{"op":"drag","args":{"from_x":1,"from_y":2,"to_x":3,"to_y":4,"button":"middle","modifiers":["alt"]}}"#)
+        assert log.contains(r#"{"op":"scroll","args":{"dx":0,"dy":2,"x":1,"y":2,"modifiers":["ctrl"]}}"#)
+        assert log.contains(r#"{"op":"key_hold","args":{"key":"w","down":true}}"#)
+        assert log.contains(r#"{"op":"reset_input","args":{}}"#)
+        remove_script(bin)?
+    }
+}
+
+test "frame hash works on every platform and is empty only when unsupported" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        for plat in [protocol.Platform.Windows, protocol.Platform.Linux] {
+            let bin = install_script("hash", INPUT_BRIDGE)?
+            provide { NativeOsBackend(bin, plat) } {
+                assert OsBackend.frame_hash()? == "f1"
+                std.sys.write_text("${bin}.old", "")?
+                assert OsBackend.frame_hash()? == ""
+                std.sys.write_text("${bin}.denied", "")?
+                assert (try OsBackend.frame_hash()) == Result.Err(OsError.PermissionDenied { what: "locked" })
+            }
+            remove_script(bin)?
+        }
+    }
+}
+
+test "shell command follows the host shell" {
+    let posix = shell_command("echo a", "/tmp", true)
+    assert posix.program == "/bin/sh" && posix.args == ["-c", "echo a"]
+    assert posix.raw_win_args.is_none()
+    let windows = shell_command("echo \"a b\"", "", false)
+    assert windows.program == "cmd.exe" && windows.args == ["/C", "echo \"a b\""]
+    assert windows.raw_win_args == .Some("/d /s /c \"echo \"a b\"\"")
+}
+
+test "audio window is measured per source" {
+    let state = empty_ring()
+    defer { std.sync.Shared.release_mutex(move state) }
+    provide { LocalAudioBridge(state, protocol.AudioCapabilities { mic_available: true, loopback_available: true }), std.sys.Clock.Fixed } {
+        AudioBridge.set_enabled(.Mic, true)?
+        AudioBridge.set_enabled(.SystemLoopback, true)?
+        push_audio_segment(state, segment(.Mic, 10_000, "mic"), 8)
+        push_audio_segment(state, segment(.SystemLoopback, 500_000, "loop"), 8)
+        assert texts(AudioBridge.recent_transcript(.Some(.Mic), 30)) == "mic"
+        assert texts(AudioBridge.recent_transcript(.Some(.SystemLoopback), 30)) == "loop"
+        assert texts(AudioBridge.recent_transcript(.None, 30)) == "loop"
+    }
+}
+
+test "audio with real timestamps expires against the wall clock" {
+    let state = empty_ring()
+    defer { std.sync.Shared.release_mutex(move state) }
+    provide { std.sys.Clock.Test } {
+        provide { LocalAudioBridge(state, protocol.AudioCapabilities { mic_available: true }) } {
+            AudioBridge.set_enabled(.Mic, true)?
+            let said_at: i64 = 1_800_000_000_000
+            push_audio_segment(state, segment(.Mic, said_at, "hello"), 8)
+            assert texts(AudioBridge.recent_transcript(.Some(.Mic), 60)) == "hello"
+            std.sys.Clock.sleep(std.time.Duration { ns: (said_at + 30_000) * 1_000_000 })
+            assert texts(AudioBridge.recent_transcript(.Some(.Mic), 60)) == "hello"
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_800_000_000_000 })
+            assert AudioBridge.recent_transcript(.Some(.Mic), 60).is_empty()
+        }
+    }
+}
+
+test "antigravity endpoints cover both home variables" {
+    assert default_antigravity_endpoints(.None, .Some("")).is_empty()
+    assert default_antigravity_endpoints(.Some("/h"), .Some("/h")) == ["antigravity:/h/.gemini/antigravity/brain"]
+    let endpoints = default_antigravity_endpoints(.Some("/h"), .Some("C:/Users/u"))
+    assert endpoints.len() == 2
+    provide { std.sys.MemFs } {
+        assert antigravity_brain_dir(endpoints) == .Some("/h/.gemini/antigravity/brain")
+        std.sys.Fs.make_dir_all("C:/Users/u/.gemini/antigravity/brain")?
+        assert antigravity_brain_dir(endpoints) == .Some("C:/Users/u/.gemini/antigravity/brain")
+    }
+}
+
+test "antigravity transcripts are read from a bounded tail" {
+    provide { std.sys.MemFs } {
+        for id in ["big", "."] {
+            std.sys.Fs.make_dir_all("/brain/${id}/.system_generated/logs")?
+        }
+        let filler = "\u{AC00}"
+        while filler.len() < 4_300_000 { filler = "${filler}${filler}" }
+        let old = "{\"type\":\"USER_INPUT\",\"content\":\"${filler}\"}"
+        let recent = r#"{"type":"USER_INPUT","content":"newest ask"}"#
+        std.sys.Fs.write("/brain/big/.system_generated/logs/transcript.jsonl", std.bytes.of_str("${old}\n${recent}\n"))?
+        std.sys.Fs.write("/brain/.system_generated/logs/transcript.jsonl", std.bytes.of_str("${recent}\n"))?
+        let sessions = antigravity_list_sessions("/brain")
+        assert sessions.len() == 1
+        assert sessions[0].title == "newest ask"
+        let messages = antigravity_read_messages("/brain", "big", 10)
+        assert messages.len() == 1
+        assert messages[0].text == "newest ask"
+        assert antigravity_read_messages("/brain", ".", 10).is_empty()
+    }
+}
+
+priv const DRIVER_STUB: str = r#"#!/bin/sh
+for endpoint; do :; done
+request=$(cat)
+printf '%s %s\n' "$endpoint" "$request" >> "$0.log"
+case "$request" in
+  *'"kind":"read_text"'*) echo '{"ok":true,"rung":"browser","detail":"hello"}' ;;
+  *'"kind":"click_selector"'*) echo '{"ok":false,"error":"target_not_found","detail":".go"}'; exit 1 ;;
+  *) echo '{"ok":true,"rung":"browser","detail":"done"}' ;;
+esac
+"#
+
+test "cdp browser executor maps driver replies and stays on loopback" {
+    assert is_local_cdp_endpoint("http://127.0.0.1:9222") && is_local_cdp_endpoint("http://[::1]:9222")
+    for bad in ["http://example.com:9222", "http://127.0.0.1:80@example.com", "http://localhost:0", "https://localhost:9222"] {
+        assert !is_local_cdp_endpoint(bad)
+    }
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("cdp", DRIVER_STUB)?
+        provide { LocalCdpBrowserExecutor(bin, "http://127.0.0.1:9222") } {
+            assert BrowserExecutor.execute(.ReadText { selector: "h1" })? == ExecOutcome { ok: true, rung: .Browser, detail: "hello" }
+            assert BrowserExecutor.execute(.TypeSelector { selector: "input", text: "a\"b" })?.ok
+            assert error_of(try BrowserExecutor.execute(.ClickSelector { selector: ".go" })) == OsError.TargetNotFound { target: ".go" }
+            assert error_of(try BrowserExecutor.execute(.Navigate { url: "file:///etc/passwd" })) is .Unsupported { .. }
+        }
+        provide { LocalCdpBrowserExecutor(bin, "http://example.com:9222") } {
+            assert error_of(try BrowserExecutor.execute(.ReadText { selector: "h1" })) is .Unsupported { .. }
+        }
+        let log = std.sys.Fs.read_text("${bin}.log")?
+        assert log.split("\n").len() == 4
+        assert log.contains(r#"http://127.0.0.1:9222 {"kind":"type_selector","selector":"input","text":"a\"b"}"#)
         remove_script(bin)?
     }
 }

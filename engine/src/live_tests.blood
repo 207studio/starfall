@@ -68,7 +68,7 @@ test "every action shape offered in the prompt parses" {
             names.push(line.clone())
         }
     }
-    assert names.len() == 11
+    assert names.len() == 15
 }
 
 test "planner prompt truncates an oversized tree" {
@@ -177,7 +177,7 @@ test "CLI planners run without write access" {
 test "Korean list goal carries progress and minimal click rules" {
     let goal = "사이드바 항목을 하나씩 읽고 요약해 줘"
     let prompt = build_planner_prompt(goal, view(), ["서울: 완료", "부산: 확인 중"])
-    for part in [goal, "서울: 완료", "부산: 확인 중", "one by one", "completed vs remaining", "Scroll", "per-item findings", "ask_user only", r#""submit":true"#] {
+    for part in [goal, "서울: 완료", "부산: 확인 중", "one by one", "completed vs remaining", "Scroll", "per-item findings", "ask_user only", "submit:true"] {
         assert prompt.contains(part)
     }
 }
@@ -219,4 +219,57 @@ test "long traversal retains earlier findings and selected row position" {
     let prompt = build_planner_prompt("Check each city", protocol.PerceptionPacket { compact_tree: tree.clone() }, history)
     assert prompt.contains("인천: 3건")
     assert prompt.contains(tree)
+}
+
+test "marked controls survive static text that mentions controls" {
+    let tree = ""
+    for i in 0..300 {
+        tree.push("[text \"Focused item link ${i}\" (0,${i},400,20)]\n")
+        tree.push("[text @e${i} \"Visible button ${i}\" (0,${i},400,20)]\n")
+        tree.push("[text @ocr_${i} \"Menu item ${i}\" (0,${i},400,20)]\n")
+    }
+    assert tree.len() > PROMPT_TREE_LIMIT
+    let controls = ["[btn @m2 \"Save\" (1,2,3,4)]", "[input @m3 \"Name\" (1,2,3,4)]", "[check @m4 \"Agree\" (1,2,3,4)]"]
+    for row in controls { tree.push("${row}\n") }
+    let ui = compact_ui(tree)
+    assert ui.len() <= PROMPT_TREE_LIMIT
+    for part in ["Focused item link 0", "@e0", "@ocr_0"] { assert ui.contains(part) }
+    for row in controls { assert ui.contains(row) }
+}
+
+test "vision chat request body is OpenAI multimodal JSON" {
+    let body = build_vision_chat_request_body("qwen-vl", "s\"ys", "line\n\"quoted\"", "/9j/AA==")
+    assert body == r#"{"model":"qwen-vl","messages":[{"role":"system","content":"s\"ys"},{"role":"user","content":[{"type":"text","text":"line\n\"quoted\""},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/AA=="}}]}],"temperature":0,"stream":false}"#
+}
+
+test "live planner sends an image only when the packet carries one" {
+    let url = "http://gpu.lan/v1/chat/completions"
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FakeProcess("", 1) } {
+        http.ClientStubCtrl.on(.Post, http.StubMatch.Url { url: url }, 200, ABORT_COMPLETION)
+        provide { LivePlanner(LivePlannerConfig { endpoint: "http://gpu.lan/v1", model: "vl" }) } {
+            for image in ["", "/9j/AA=="] {
+                http.ClientStubCtrl.clear_requests()
+                let packet = view()
+                packet.image_b64 = .Some(image.clone())
+                let action = Planner.plan_step("goal", packet, [])?
+                assert action == stop()
+                let prompt = build_planner_prompt("goal", packet, [])
+                let body = if image.is_empty() {
+                    build_chat_request_body("vl", PLANNER_SYSTEM_PROMPT, prompt)
+                } else {
+                    build_vision_chat_request_body("vl", PLANNER_SYSTEM_PROMPT, prompt, image)
+                }
+                assert http.ClientStubCtrl.requests()[0].body == http.ClientBody.Json { data: body }
+            }
+        }
+    }
+}
+
+test "CLI planners are recognized from Windows paths" {
+    for pair in [("C:\\Users\\me\\claude.exe", "claude"), ("C:\\bin\\codex.exe", "codex"), ("C:\\bin\\aether.exe", "aether"), ("C:\\bin\\Claude.EXE", "claude")] {
+        let command = cli_command(pair.0, "p")
+        assert command.program == pair.0
+        assert command.args == cli_command(pair.1, "p").args
+        assert command.args.len() > 1
+    }
 }

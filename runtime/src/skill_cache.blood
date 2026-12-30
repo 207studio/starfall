@@ -7,6 +7,7 @@ pub struct SkillEntry {
     pub goal: str,
     pub actions: Vec<protocol.ActionCommand>,
     pub hits: u64 = 1,
+    pub signatures: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -44,7 +45,16 @@ priv fn keep_newest(mut cache: SkillCache) {
     }
 }
 
+fn node_signature(node: Option<protocol.UiNode>) -> str {
+    let .Some(found) = node else { return "" }
+    "${found.role.short_tag()}:${std.text.lower(found.title.trim())}"
+}
+
 pub fn SkillCache.promote(mut cache: SkillCache, app_name: str, goal: str, actions: Vec<protocol.ActionCommand>) {
+    cache.promote_signed(app_name, goal, actions, [])
+}
+
+pub fn SkillCache.promote_signed(mut cache: SkillCache, app_name: str, goal: str, actions: Vec<protocol.ActionCommand>, signatures: Vec<str>) {
     let key = skill_key(app_name, goal)
     let hits: u64 = 1
     let kept: Vec<SkillEntry> = []
@@ -61,6 +71,7 @@ pub fn SkillCache.promote(mut cache: SkillCache, app_name: str, goal: str, actio
         goal: goal.clone(),
         actions: actions.clone(),
         hits: hits,
+        signatures: signatures.clone(),
     })
     cache.entries = kept
     keep_newest(mut cache)

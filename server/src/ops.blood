@@ -14,6 +14,13 @@ struct PeerSendRequest {
     wait_reply: bool = false,
 }
 
+@derive(std.Json)
+struct PeerQuery {
+    app: Option<str> = Option.None,
+    session_id: Option<str> = Option.None,
+    limit: u64 = 20,
+}
+
 struct Answer {
     status: u16,
     body: str,
@@ -49,15 +56,32 @@ priv fn doctor_answer(overlay_ready: bool) -> Answer needs { execution.OsBackend
     answer(std.json.encode(runtime.run_doctor(engine.Planner.status(), overlay_ready)))
 }
 
-priv fn run_status(
-    req: protocol.TaskRunRequest,
-    run_id: str,
-    locks: execution.DisplayLockTable,
-    kill_switch: safety.KillSwitch,
-    mut cache: runtime.SkillCache,
-) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
-    kill_switch.reset()
-    runtime.run_task(req, run_id, locks, kill_switch, runtime.DispatchShield.new(), mut cache)
+priv fn capture_answer() -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+    if permission_refusal(false, true) is .Some(denied) { return denied }
+    try {
+        let tree = execution.OsBackend.observe_tree()?
+        if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+            refusal_coded(403, "surface_denied", "surface denied by policy")
+        } else {
+            answer(std.json.encode(execution.OsBackend.capture_frame()?))
+        }
+    } catch {
+        e => refusal(500, "capture failed: $e"),
+    }
+}
+
+priv fn test_request(body: std.json.Value) -> Option<protocol.TaskRunRequest> {
+    let text = body.encode()
+    if body.is_object() && body.len() > 0 && body.get_view("goal").is_none() {
+        text = "{\"goal\":\"\",${text[1..text.len()]}"
+    }
+    try {
+        let request = std.json.decode<protocol.TaskRunRequest>(text)?
+        request.non_interactive = true
+        .Some(request)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
 }
 
 priv fn peers_answer(app: Option<str>) -> Answer needs { execution.PeerAgentBus } {
@@ -74,6 +98,14 @@ priv fn peer_read_answer(app: str, session_id: str, limit: u64) -> Answer needs 
     } catch {
         e => refusal(502, "peer read failed: $e"),
     }
+}
+
+priv fn peer_query_answer(query: PeerQuery) -> Answer needs { execution.PeerAgentBus } {
+    if query.session_id is .Some(session) {
+        let .Some(app) = query.app else { return refusal(400, "app is required with session_id") }
+        return peer_read_answer(app, session, query.limit)
+    }
+    peers_answer(query.app)
 }
 
 priv fn peer_send_answer(request: PeerSendRequest) -> Answer needs { execution.PeerAgentBus } {

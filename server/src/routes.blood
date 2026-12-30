@@ -12,6 +12,9 @@ priv const BOTFACE_ROUTE: u32 = 19
 priv const CURSOR_ROUTE: u32 = 20
 priv const ASK_ROUTE: u32 = 21
 priv const SUMMON_ROUTE: u32 = 22
+priv const SHIELD_ROUTE: u32 = 23
+priv const CAPTURE_ROUTE: u32 = 24
+priv const TEST_ROUTE: u32 = 25
 
 priv const VERSIONED: u32 = 100
 
@@ -32,27 +35,6 @@ priv const JS_ROUTE: u32 = 13
 @derive(std.Json)
 struct ModeBody {
     mode: Option<protocol.InputMode> = Option.None,
-}
-
-struct RouteState {
-    cache: runtime.SkillCache,
-    loaded: bool,
-    mode: protocol.InputMode,
-    runs: u64,
-}
-
-priv fn load_cache(path: str) -> runtime.SkillCache needs { std.sys.Fs } {
-    if path.is_empty() { return runtime.SkillCache.new(SKILL_CACHE_ENTRIES) }
-    runtime.SkillCache.load(path, SKILL_CACHE_ENTRIES)
-}
-
-priv fn save_cache(cache: runtime.SkillCache, path: str) needs { std.sys.Fs } {
-    if path.is_empty() { return }
-    try {
-        cache.save_atomic(path)?
-    } catch {
-        std.sys.IoError { .. } => {},
-    }
 }
 
 priv fn overlay_ready(bin: str) -> bool needs { std.sys.Fs } {
@@ -76,7 +58,7 @@ priv fn request_allowed(req: http.Request, config: ServerConfig) -> bool {
     let authority = req.header("host") ?? ""
     if authority_host(authority).is_empty() { return false }
     if req.header("origin") is .Some(origin) {
-        if origin != "http://${authority}" { return false }
+        if std.text.lower(origin) != "http://${std.text.lower(authority)}" { return false }
     }
     true
 }
@@ -120,6 +102,43 @@ priv fn peer_request(req: http.Request) -> Option<PeerSendRequest> {
     }
 }
 
+priv fn test_body(req: http.Request, fallback: protocol.InputMode) -> Option<protocol.TaskRunRequest> {
+    let .Some(probe) = mode_of(req) else { return .None }
+    let body: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(value) = body else { return .None }
+    let .Some(request) = test_request(value) else { return .None }
+    if probe.mode.is_none() { request.mode = fallback }
+    .Some(request)
+}
+
+priv fn query_value(query: str, key: str) -> Option<str> fails { std.Malformed } {
+    try {
+        .Some(std.url.query_param(query, key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+        _ => ?,
+    }
+}
+
+priv fn peer_query(req: http.Request) -> Option<PeerQuery> {
+    try {
+        let query = std.text.from_utf8_slice(req.query())?
+        let limit = query_value(query, "limit")?
+        .Some(PeerQuery {
+            app: query_value(query, "app")?,
+            session_id: query_value(query, "session_id")?,
+            limit: if limit is .Some(text) { std.text.parse_u64(text)? } else { 20 },
+        })
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
 priv fn trim_events(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>) {
     events.with_mutex { mut g =>
         let count = g.len()
@@ -148,38 +167,9 @@ priv fn launch(
     driver: std.sync.Shared<OverlayDriver>,
     muted: bool,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    let first = session.state.with { mut g =>
-        let was: bool = g.loaded
-        g.loaded = true
-        !was
-    }
-    if first {
-        let stored = load_cache(config.skill_cache_path)
-        session.state.with { mut g => g.cache = stored }
-    }
-    let cache = session.state.with { mut g => std.mem.replace(mut g.cache, runtime.SkillCache.new(SKILL_CACHE_ENTRIES)) }
-    let number = session.state.with { mut g =>
-        g.runs = g.runs + 1
-        g.runs
-    }
-    let stamp = std.sys.Clock.now()
-    let run_id = "run-${stamp}-${number}"
-    let status = provide { OverlayForwarder(driver, muted) } {
-        kill_switch.reset()
-        runtime.run_task_with_approvals(req, run_id, locks, kill_switch, runtime.DispatchShield.new(), mut cache, session.approvals, session.broker)
-    }
-    if status.state == protocol.RunState.WaitingConfirmation {
-        session.modes.with { mut g => g.insert(run_id.clone(), status.mode) }
-        save_suspended(session, run_id, runtime.RunContinuation { req: req.clone(), next_step: status.steps_taken, history: [], receipts: status.receipts.clone() })
-    } else if status.state == protocol.RunState.WaitingHumanInput {
-        save_suspended(session, run_id, runtime.RunContinuation { req: req.clone(), next_step: status.steps_taken, history: [], receipts: status.receipts.clone() })
-    }
-    if req.allow_skill_cache && status.state == .Completed && req.mode != .Guide && req.mode != .DryRun {
-        save_cache(cache, config.skill_cache_path)
-    }
-    session.state.with { mut g => g.cache = cache }
+    let status = provide { OverlayForwarder(driver, muted) } { start_run(session, req, "run", config, locks, kill_switch) }
     trim_events(events)
-    localized_status(status)
+    status
 }
 
 priv fn control_secret_matches(expected: str, provided: Option<str>) -> bool {
@@ -189,6 +179,13 @@ priv fn control_secret_matches(expected: str, provided: Option<str>) -> bool {
 
 priv fn control_authorized(req: http.Request, config: ServerConfig) -> bool {
     control_secret_matches(config.control_secret, req.header("x-starfall-secret"))
+}
+
+priv fn mutates(route: u32) -> bool {
+    match route {
+        RUN_ROUTE | ASK_ROUTE | STOP_ROUTE | MODE_ROUTE | PEER_SEND_ROUTE | APPROVE_ROUTE | RESPOND_ROUTE | OVERLAY_ROUTE | AUDIO_SET_ROUTE | SHIELD_ROUTE | TEST_ROUTE => true,
+        _ => false,
+    }
 }
 
 priv fn dispatch(
@@ -208,6 +205,9 @@ priv fn dispatch(
         return http.Outcome.Reply(response)
     }
     let route = req.route_id() % VERSIONED
+    if mutates(route) && !control_authorized(req, config) {
+        return http.Outcome.Reply(reply_json(refusal_coded(403, "auth_required", "제어 권한이 없는 요청이에요.")))
+    }
     if route == OBSERVE_ROUTE || route == CURSOR_ROUTE {
         if permission_refusal(false, false) is .Some(denied) {
             return http.Outcome.Reply(reply_json(denied))
@@ -230,7 +230,7 @@ priv fn dispatch(
                     return http.Outcome.Reply(reply_json(denied))
                 }
                 let status = launch(request, config, session, locks, kill_switch, events, driver, muted)
-                reply_json(answer(std.json.encode(status)))
+                reply_json(answer(std.json.encode(localized_status(status))))
             } else {
                 reply_json(refusal(400, "실행 요청 형식을 확인해 주세요."))
             }
@@ -252,7 +252,35 @@ priv fn dispatch(
             }
         },
         EVENTS_ROUTE => reply_json(answer(recent_events(events))),
-        PEERS_ROUTE => reply_json(peers_answer(Option.None)),
+        PEERS_ROUTE => {
+            if peer_query(req) is .Some(query) {
+                reply_json(peer_query_answer(query))
+            } else {
+                reply_json(refusal(400, "invalid peers query"))
+            }
+        },
+        CAPTURE_ROUTE => reply_json(capture_answer()),
+        SHIELD_ROUTE => {
+            if shield_body(req) is .Some(body) {
+                reply_json(shield_answer(session, body))
+            } else {
+                reply_json(refusal(400, "rects are required"))
+            }
+        },
+        TEST_ROUTE => {
+            let fallback = session.state.with { mut g => g.mode }
+            if test_body(req, fallback) is .Some(request) {
+                if request.goal.trim().is_empty() && request.scripted_actions.is_empty() {
+                    return http.Outcome.Reply(reply_json(refusal(400, "scripted_actions or goal is required")))
+                }
+                if permission_refusal(request.mode == .Drive || request.mode == .Background, false) is .Some(denied) {
+                    return http.Outcome.Reply(reply_json(denied))
+                }
+                reply_json(answer(std.json.encode(launch(request, config, session, locks, kill_switch, events, driver, muted))))
+            } else {
+                reply_json(refusal(400, "invalid test request"))
+            }
+        },
         PEER_SEND_ROUTE => {
             if peer_request(req) is .Some(request) {
                 reply_json(peer_send_answer(request))
@@ -262,9 +290,7 @@ priv fn dispatch(
         },
         APPROVALS_ROUTE => reply_json(answer(std.json.encode(session.approvals.list()))),
         APPROVE_ROUTE => {
-            if !control_authorized(req, config) {
-                reply_json(refusal_coded(403, "auth_required", "승인 권한이 없는 요청이에요."))
-            } else if approve_body(req) is .Some(body) {
+            if approve_body(req) is .Some(body) {
                 let out = approve_answer(session, body, config, locks, kill_switch, driver, muted)
                 trim_events(events)
                 reply_json(out)
@@ -273,9 +299,7 @@ priv fn dispatch(
             }
         },
         RESPOND_ROUTE => {
-            if !control_authorized(req, config) {
-                reply_json(refusal_coded(403, "auth_required", "응답 권한이 없는 요청이에요."))
-            } else if respond_body(req) is .Some(body) {
+            if respond_body(req) is .Some(body) {
                 let out = respond_answer(session, body, config, locks, kill_switch, driver, muted)
                 trim_events(events)
                 reply_json(out)
@@ -321,7 +345,7 @@ priv fn dispatch(
                     match ask_request(text, body.r#region, body.targets) {
                         .Ok(request) => {
                             let status = launch(request, config, session, locks, kill_switch, events, driver, muted)
-                            reply_json(answer(std.json.encode(guide_summary(status, request.guide_steps))))
+                            reply_json(answer(std.json.encode(guide_summary(localized_status(status), request.guide_steps))))
                         },
                         .Err(refused) => reply_json(refused),
                     }
@@ -364,6 +388,9 @@ priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/botface.js", BOTFACE_ROUTE)?
     b.add(.Get, "/v1/starfall/cursor-context", CURSOR_ROUTE)?
     b.add(.Post, "/v1/starfall/ask", ASK_ROUTE)?
+    b.add(.Post, "/v1/starfall/shield", SHIELD_ROUTE)?
+    b.add(.Get, "/v1/starfall/capture", CAPTURE_ROUTE)?
+    b.add(.Post, "/v1/starfall/test", TEST_ROUTE)?
     b.add(.Get, "/v1/starfall/summon", SUMMON_ROUTE)?
 }
 
@@ -434,6 +461,9 @@ priv fn register_worker(mut b: http.RouterBuilder) fails { http.RouteConflict } 
     b.add(.Get, "/botface.js", BOTFACE_ROUTE)?
     b.add_with_plan(.Get, "/v1/starfall/cursor-context", CURSOR_ROUTE, worker)?
     b.add_with_plan(.Post, "/v1/starfall/ask", ASK_ROUTE, worker)?
+    b.add(.Post, "/v1/starfall/shield", SHIELD_ROUTE)?
+    b.add_with_plan(.Get, "/v1/starfall/capture", CAPTURE_ROUTE, worker)?
+    b.add_with_plan(.Post, "/v1/starfall/test", TEST_ROUTE, worker)?
     b.add(.Get, "/v1/starfall/summon", SUMMON_ROUTE)?
 }
 
@@ -487,9 +517,9 @@ pub fn serve_starfall(
     move kill_switch: safety.KillSwitch,
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
 ) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { ServeError, std.sys.IoError, http.RouteConflict } {
-    if !is_loopback_host(config.host) {
+    if unservable_host(config.host) is .Some(refused) {
         execution.DisplayLockTable.close(move locks)
-        fail ServeError.NotLoopback { host: config.host.clone() }
+        fail refused.clone()
     }
     let muted = overlay_disabled()
     let driver: std.sync.Shared<OverlayDriver> = config_driver(config)
@@ -528,9 +558,7 @@ pub fn serve_starfall(
 }
 
 pub fn serve_http(config: ServerConfig) needs { http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ServeError, std.sys.IoError, http.RouteConflict } {
-    if !is_loopback_host(config.host) {
-        fail ServeError.NotLoopback { host: config.host.clone() }
-    }
+    if unservable_host(config.host) is .Some(refused) { fail refused.clone() }
     provide { http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         http.serve_exchange(config.port, http.ServeOptions { addr: http.LOOPBACK })?
     }

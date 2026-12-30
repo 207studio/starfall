@@ -109,7 +109,10 @@ pub fn compute_tree_hash(snap: protocol.UiTreeSnapshot) -> str {
 
 priv fn redacted(n: protocol.UiNode) -> protocol.UiNode {
     let out = n.clone()
-    if out.secure { out.value = Option.None }
+    if out.secure {
+        out.value = Option.None
+        out.title = "[redacted]"
+    }
     out
 }
 
@@ -239,17 +242,38 @@ priv fn screen_safe(s: str) -> str {
     out
 }
 
+priv fn clipped(s: str, limit: u64) -> str {
+    let t = s.trim()
+    screen_safe(t[0..t.floor_char_boundary(limit)])
+}
+
+priv fn node_state(n: protocol.UiNode) -> str {
+    let out = ""
+    if n.secure { return out }
+    if n.value is .Some(v) {
+        if !v.trim().is_empty() { out.push(" val=\"${clipped(v, 80)}\"") }
+    }
+    if n.placeholder is .Some(p) {
+        if !p.trim().is_empty() && p.trim() != n.title.trim() { out.push(" ph=\"${clipped(p, 60)}\"") }
+    }
+    if n.focused { out.push(" focused=true") }
+    if !n.enabled { out.push(" disabled") }
+    out
+}
+
 pub fn format_compact_tree(snap: protocol.UiTreeSnapshot) -> str {
     let lines: Vec<str> = []
     for n in snap.nodes {
         let mark = if n.som_mark is .Some(m) {
             " ${m}"
+        } else if n.id.starts_with("@") {
+            " ${n.id}"
         } else {
             ""
         }
-        let title = screen_safe(n.title)
+        let title = if n.secure { "[redacted]" } else { screen_safe(n.title) }
         let b = n.bounds
-        lines.push("[${n.role.short_tag()}${mark} \"${title}\" (${b.x},${b.y},${b.w},${b.h})]")
+        lines.push("[${n.role.short_tag()}${mark} \"${title}\" (${b.x},${b.y},${b.w},${b.h})${node_state(n)}]")
     }
     std.text.join(lines, "\n")
 }

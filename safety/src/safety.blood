@@ -29,6 +29,8 @@ pub fn classify_effect(cmd: protocol.ActionCommand, target: Option<protocol.UiNo
         .Click { .. } => if targets_irreversible(target) { .Irreversible } else { .ReversibleUi },
         .Drag { .. } => if targets_irreversible(target) { .Irreversible } else { .ReversibleUi },
         .KeyCombo { keys } => combo_effect(keys, target),
+        .KeyHold { key, down } => if !down { .ReversibleUi } else if is_secure(target) { .CredentialAccess } else if targets_irreversible(target) { .Irreversible } else if is_privileged_hold_key(key) { .StateMutating } else { .ReversibleUi },
+        .Assert { .. } => .ReadOnly,
         .OpenUrl { .. } => .ExternalSideEffect,
         .AgentMessage { .. } => .ExternalSideEffect,
         .OpenApp { .. } => .ReversibleUi,
@@ -78,6 +80,20 @@ pub fn evaluate(cmd: protocol.ActionCommand, target: Option<protocol.UiNode>, ki
             }
         },
         .KeyCombo { keys } => evaluate_combo(effect, keys, target),
+        .KeyHold { key, down } => {
+            if !down {
+                allow(effect, "key_release", "Key release")
+            } else if is_secure(target) {
+                deny(effect, "secure_field_input", "Key hold aimed at a secure field is blocked")
+            } else if targets_irreversible(target) {
+                irreversible()
+            } else if is_privileged_hold_key(key) {
+                confirm(effect, "key_hold_privileged", "Confirm holding a privileged or submit key")
+            } else {
+                allow(effect, "key_hold", "Key hold")
+            }
+        },
+        .Assert { .. } => allow(effect, "read_only", "Assert screen state"),
         .OpenUrl { url } => evaluate_url(effect, url),
         .FillSecret { request } => {
             if request.domain.trim().is_empty() || request.target_ref.trim().is_empty() {
@@ -125,6 +141,13 @@ fn deny(effect: protocol.EffectClass, rule_id: str, reason: str) -> protocol.Saf
 
 fn irreversible() -> protocol.SafetyVerdict {
     confirm(.Irreversible, "irreversible_ui", "Confirm an irreversible UI action")
+}
+
+fn is_privileged_hold_key(raw: str) -> bool {
+    match lower(raw.trim()) {
+        "cmd" | "command" | "meta" | "super" | "win" | "ctrl" | "control" | "enter" | "return" | "delete" | "backspace" | "del" => true,
+        _ => false,
+    }
 }
 
 fn is_secure(target: Option<protocol.UiNode>) -> bool {
@@ -239,7 +262,7 @@ fn combo_kind(keys: Vec<str>) -> Combo {
     }
     let key: view str = main[0]
     let erases = key == "delete" || key == "backspace" || key == "del"
-    if command && (erases || key == "q") || alt && key == "f4" {
+    if command && (erases || key == "q" || key == "enter" || key == "return") || alt && key == "f4" {
         return .System
     }
     if command && key == "v" || shift && key == "insert" {
@@ -251,8 +274,11 @@ fn combo_kind(keys: Vec<str>) -> Combo {
     if command && !alt && (key == "c" || key == "a" || key == "f" || key == "z" || key == "s" || key == "t" || key == "r" || key == "m" || key == "[" || key == "]") {
         return .Benign
     }
-    if !command && !alt && !shift && (key == "mute" || key == "volume_up" || key == "volume_down" || key == "play_pause" || key == "media_next" || key == "media_previous") {
+    if !command && !alt && !shift && (key == "mute" || key == "volume_up" || key == "volume_down" || key == "play_pause" || key == "media_next" || key == "media_previous" || key == "browser_refresh" || key == "new_tab") {
         return .Benign
+    }
+    if !command && !alt && !shift && (key == "browser_back" || key == "browser_forward") {
+        return .Navigation
     }
     let moves = key == "tab" || key == "escape" || key == "esc" || key == "up" || key == "down" || key == "left" || key == "right" || key == "home" || key == "end" || key == "pageup" || key == "pagedown"
     if moves && !alt && (!command || key == "tab") { .Navigation } else { .Other }
@@ -297,7 +323,7 @@ fn evaluate_combo(effect: protocol.EffectClass, keys: Vec<str>, target: Option<p
 }
 
 fn evaluate_url(effect: protocol.EffectClass, url: str) -> protocol.SafetyVerdict {
-    let address = lower(url.trim())
+    let address = lower(url.replace("\r", "").replace("\n", "").replace("\t", "")).trim()
     if address.starts_with("http://") || address.starts_with("https://") {
         allow(effect, "open_url", "Open web address")
     } else if address.starts_with("javascript:") || address.starts_with("data:") || address.starts_with("file:") || address.starts_with("vbscript:") {
@@ -314,6 +340,10 @@ pub fn high_impact(action: protocol.ActionCommand, node: Option<protocol.UiNode>
             let label = lower(key)
             if label == "enter" || label == "return" || is_irreversible_label(label) { return true }
         }
+    }
+    if action is .KeyHold { key, .. } {
+        let label = lower(key)
+        if label == "enter" || label == "return" || is_irreversible_label(label) { return true }
     }
     let effect = classify_effect(action, node)
     targets_irreversible(node) || effect == .Irreversible || effect == .ExternalSideEffect

@@ -25,6 +25,7 @@ priv layer RecordingPeers(state: std.sync.Shared<std.sync.Mutex<execution.MockOs
 enum Decision {
     Leave,
     Approve,
+    ApproveTwice,
     Reject,
 }
 
@@ -35,6 +36,35 @@ struct Flow {
     prompt: Option<str>,
     log: Vec<str>,
     receipts: Vec<execution.AuditReceipt>,
+    raw_log: Vec<str> = [],
+    drives: Vec<bool> = [],
+    holder: Option<str> = Option.None,
+}
+
+fn without_resets(log: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in log {
+        if line != "reset_input" { out.push(line.clone()) }
+    }
+    out
+}
+
+fn drive_flags(events: Vec<protocol.SessionEvent>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for event in events {
+        if event is .DriveStateChanged { driving, .. } { out.push(driving) }
+    }
+    out
+}
+
+fn hold_display(locks: execution.DisplayLockTable, owner: str) {
+    let taken = try {
+        let _ = locks.acquire(0, owner, 1)?
+        true
+    } catch {
+        execution.LeaseError.Conflict { .. } => false
+    }
+    assert taken
 }
 
 priv fn drive_request(goal: str) -> protocol.TaskRunRequest {
@@ -42,6 +72,10 @@ priv fn drive_request(goal: str) -> protocol.TaskRunRequest {
 }
 
 priv fn run_flow(req: protocol.TaskRunRequest, steps: Vec<protocol.ActionCommand>, decision: Decision) -> Flow {
+    run_flow_held(req, steps, decision, .None)
+}
+
+priv fn run_flow_held(req: protocol.TaskRunRequest, steps: Vec<protocol.ActionCommand>, decision: Decision, held_by: Option<str>) -> Flow {
     let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
     defer { std.sync.Shared.release_mutex(move state) }
     let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
@@ -74,11 +108,18 @@ priv fn run_flow(req: protocol.TaskRunRequest, steps: Vec<protocol.ActionCommand
         let status = run_task_with_approvals(req, "run-a", locks, kill, DispatchShield.new(), mut cache, approvals, broker)
         queued = approvals.list().len()
         prompt = broker.pending_prompt("run-a")
+        if held_by is .Some(owner) { hold_display(locks, owner) }
         match decision {
             .Leave => {},
             .Approve => {
                 if approvals.take("run-a") is .Some(pending) {
-                    second = .Some(execute_approved(pending, req.mode, kill, DispatchShield.new()))
+                    second = .Some(execute_approved(pending, req.mode, locks, kill, DispatchShield.new()))
+                }
+            },
+            .ApproveTwice => {
+                if approvals.take("run-a") is .Some(pending) {
+                    let _ = execute_approved(pending, req.mode, locks, kill, DispatchShield.new())
+                    second = .Some(execute_approved(pending, req.mode, locks, kill, DispatchShield.new()))
                 }
             },
             .Reject => {
@@ -90,13 +131,19 @@ priv fn run_flow(req: protocol.TaskRunRequest, steps: Vec<protocol.ActionCommand
         receipts = execution.ReceiptSink.recent(20)
         status
     }
+    let raw = state.with_mutex { mut g => g.log.clone() }
+    let holder: Option<str> = .None
+    if locks.holder(0) is .Some(owner) { holder = .Some(owner.holder_id.clone()) }
     Flow {
         first: first,
         second: second,
         queued: queued,
         prompt: prompt,
-        log: state.with_mutex { mut g => g.log.clone() },
+        log: without_resets(raw),
         receipts: receipts,
+        raw_log: raw.clone(),
+        drives: drive_flags(events.with_mutex { mut g => g.clone() }),
+        holder: holder,
     }
 }
 
@@ -105,6 +152,8 @@ priv fn approve_forged(action: protocol.ActionCommand, verdict: protocol.SafetyV
     defer { std.sync.Shared.release_mutex(move state) }
     let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
     defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    defer { execution.DisplayLockTable.close(move locks) }
     let kill = safety.KillSwitch.new()
     if tripped { kill.trip() }
     let pending = PendingApproval { run_id: "run-a", step_index: 0, action: action.clone(), verdict: verdict.clone(), prompt: "go?" }
@@ -112,14 +161,16 @@ priv fn approve_forged(action: protocol.ActionCommand, verdict: protocol.SafetyV
     let status = provide {
         execution.MockOsBackend(state),
         execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
         execution.MemoryReceiptSink(),
         execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
         RecordingShell(state),
         RecordingPeers(state),
         MemoryEventSink(events),
         std.sys.Clock.Fixed,
     } {
-        let result = execute_approved(pending, .Drive, kill, DispatchShield.new())
+        let result = execute_approved(pending, .Drive, locks, kill, DispatchShield.new())
         receipts = execution.ReceiptSink.recent(20)
         result
     }
@@ -128,7 +179,7 @@ priv fn approve_forged(action: protocol.ActionCommand, verdict: protocol.SafetyV
         second: .None,
         queued: 0,
         prompt: .None,
-        log: state.with_mutex { mut g => g.log.clone() },
+        log: without_resets(state.with_mutex { mut g => g.log.clone() }),
         receipts: receipts,
     }
 }
@@ -226,4 +277,54 @@ test "unknown engine id fails closed" {
     assert flow.first.state == .Failed
     assert flow.log.is_empty()
     assert flow.queued == 0
+}
+
+test "approved drive action clears takeover, brackets driving and releases the display" {
+    let steps: Vec<protocol.ActionCommand> = [protocol.ActionCommand.RunShell { command: "ls" }]
+    let flow = run_flow(drive_request("list the files here"), steps, .Approve)
+    assert flow.raw_log == ["reset_input", "reset_input", "shell:ls"]
+    assert flow.drives == [true, false]
+    assert flow.holder.is_none()
+}
+
+test "approved background action needs no lease, reset or driving state" {
+    let req = drive_request("list the files here")
+    req.mode = .Background
+    let flow = run_flow_held(req, [protocol.ActionCommand.RunShell { command: "ls" }], .Approve, .Some("other-run"))
+    let .Some(done) = flow.second else {
+        assert false
+        return
+    }
+    assert done.state == .Completed
+    assert flow.raw_log == ["shell:ls"]
+    assert flow.drives.is_empty()
+    assert flow.holder == .Some("other-run")
+}
+
+test "approval refuses to act while another run holds the display" {
+    let steps: Vec<protocol.ActionCommand> = [protocol.ActionCommand.RunShell { command: "ls" }]
+    let flow = run_flow_held(drive_request("list the files here"), steps, .Approve, .Some("other-run"))
+    let .Some(done) = flow.second else {
+        assert false
+        return
+    }
+    assert done.state == .Failed
+    assert done.summary == "display lease held by other-run"
+    assert flow.log.is_empty()
+    assert flow.drives.is_empty()
+    assert flow.holder == .Some("other-run")
+}
+
+test "the same approval never executes twice" {
+    let steps: Vec<protocol.ActionCommand> = [protocol.ActionCommand.RunShell { command: "ls" }]
+    let flow = run_flow(drive_request("list the files here"), steps, .ApproveTwice)
+    let .Some(again) = flow.second else {
+        assert false
+        return
+    }
+    assert again.state == .Failed
+    assert again.stop_reason == .Some(.SafetyDenied)
+    assert again.summary == DUPLICATE_ACTION
+    assert flow.log == ["shell:ls"]
+    assert flow.holder.is_none()
 }

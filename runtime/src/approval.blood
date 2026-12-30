@@ -19,6 +19,7 @@ pub struct PendingApproval {
     pub action_summary: str = "",
     pub reversible: bool = false,
     pub receipts: Vec<protocol.StepReceipt> = [],
+    pub terminal: bool = false,
 }
 
 pub struct ApprovalQueue {
@@ -119,7 +120,7 @@ priv fn run_approved(
     mode: protocol.InputMode,
     kill_switch: safety.KillSwitch,
     shield: DispatchShield,
-) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
+) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
     let step = approval.step_index
     if kill_switch.is_tripped() { return block(approval, move killed(step), "kill_switch") }
     match approval.verdict.action {
@@ -173,10 +174,18 @@ priv fn run_approved(
         record(approval.run_id, step, .Planned, "$name via approval")
         return ending(.Completed, .Completed, "dry run planned $name", step + 1)
     }
+    if mode == protocol.InputMode.Drive { clear_takeover() }
     if kill_switch.is_tripped() { return block(approval, move killed(step), "kill_switch") }
+    if !admit_once(approval.run_id, step, name, approval.window_id, fresh.effect) {
+        return refuse(approval, DUPLICATE_ACTION, "duplicate_action")
+    }
 
+    let driving = mode == protocol.InputMode.Drive && performs_input(action)
+    if driving { EventSink.emit(protocol.SessionEvent.DriveStateChanged { run_id: approval.run_id.clone(), driving: true }) }
     let exec_ns = std.sys.Clock.now()
     let outcome = verify.checked_step(step, action, node, tree, mode, kill_switch, mut approval.receipts)
+    let exec_us = micros_since(exec_ns)
+    if driving { EventSink.emit(protocol.SessionEvent.DriveStateChanged { run_id: approval.run_id.clone(), driving: false }) }
     if outcome.detail == verify.STALE_TARGET { return refuse(approval, STALE_APPROVAL, "target_changed") }
     EventSink.emit(protocol.SessionEvent.StepExecuted {
         run_id: approval.run_id.clone(),
@@ -184,7 +193,7 @@ priv fn run_approved(
             step_index: step,
             via: "approval",
             rung: outcome.rung,
-            exec_us: micros_since(exec_ns),
+            exec_us: exec_us,
             ok: outcome.ok,
         },
         detail: outcome.detail.clone(),
@@ -197,15 +206,38 @@ priv fn run_approved(
     ending(.Completed, .Completed, outcome.detail, step + 1)
 }
 
+priv fn run_approved_leased(
+    mut approval: PendingApproval,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
+    let step = approval.step_index
+    if kill_switch.is_tripped() { return block(approval, move killed(step), "kill_switch") }
+    let observed: Option<u32> = try { .Some(execution.OsBackend.observe_tree()?.display.id) } catch { _ => .None }
+    let .Some(display_id) = observed else { return invalidate(mut approval, "") }
+    if lease_conflict(locks, display_id, approval.run_id) is .Some(message) {
+        return block(approval, failed(message, step), "display_lease")
+    }
+    let result = run_approved(mut approval, .Drive, kill_switch, shield)
+    let _ = locks.release(display_id, approval.run_id)
+    result
+}
+
 pub fn execute_approved(
     approval: PendingApproval,
     mode: protocol.InputMode,
+    locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
     shield: DispatchShield,
-) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.ReceiptSink, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
     let started_ns = std.sys.Clock.now()
     let pending = approval.clone()
-    let result = run_approved(mut pending, mode, kill_switch, shield)
+    let result = if execution.DisplayLockTable.requires_lease(mode) {
+        run_approved_leased(mut pending, locks, kill_switch, shield)
+    } else {
+        run_approved(mut pending, mode, kill_switch, shield)
+    }
     finish(pending, mode, result, started_ns)
 }
 

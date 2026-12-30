@@ -82,7 +82,7 @@ fn is_command_only(program: str) -> bool {
 }
 
 fn is_interpreter(program: str) -> bool {
-    for name in ["sh", "bash", "zsh", "dash", "ksh", "fish", "powershell", "pwsh", "iex"] {
+    for name in ["sh", "bash", "zsh", "dash", "ksh", "fish", "powershell", "pwsh", "iex", "python", "python3", "perl", "ruby", "node"] {
         if program == name {
             return true
         }
@@ -135,7 +135,7 @@ fn denies_anywhere(program: str, args: Vec<str>, start: u64) -> bool {
             pushes = pushes || arg == "push"
             resets = resets || arg == "reset"
         } else if program == "dd" {
-            if arg.starts_with("if=") {
+            if arg.starts_with("if=") || arg.starts_with("of=") {
                 return true
             }
         } else if program == "chmod" {
@@ -151,11 +151,17 @@ fn denies_anywhere(program: str, args: Vec<str>, start: u64) -> bool {
                 return true
             }
         } else if program == "diskutil" {
-            return arg.starts_with("erase")
+            if arg.starts_with("erase") {
+                return true
+            }
         } else if program == "csrutil" {
-            return arg == "disable"
+            if arg == "disable" {
+                return true
+            }
         } else if program == "reg" {
-            return arg == "delete"
+            if arg == "delete" {
+                return true
+            }
         }
     }
     false

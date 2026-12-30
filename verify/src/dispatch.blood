@@ -10,9 +10,10 @@ pub fn done_outcome(detail: str) -> execution.ExecOutcome {
 
 priv fn semantic(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> execution.ExecOutcome needs { execution.OsBackend } fails { execution.OsError } {
     match action {
-        .Click { button, clicks, .. } => {
+        .Click { button, clicks, modifiers, .. } => {
             let .Some(found) = node else { return refused("background click needs a resolved node") }
             if clicks != 1 { return refused("background mode has no multi-click rung") }
+            if !modifiers.is_empty() { return refused("background mode has no modifier rung") }
             match button {
                 .Left => execution.OsBackend.ax_action(found.id, "AXPress")?,
                 .Right => execution.OsBackend.ax_action(found.id, "AXShowMenu")?,
@@ -33,16 +34,17 @@ priv fn semantic(action: protocol.ActionCommand, node: Option<protocol.UiNode>) 
 
 priv fn hid(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> execution.ExecOutcome needs { execution.OsBackend } fails { execution.OsError } {
     match action {
-        .Click { point, button, clicks, .. } => {
+        .Click { point, button, clicks, modifiers, .. } => {
             let .Some(p) = click_point(point, node) else { return refused("click has no point") }
-            execution.OsBackend.click(p, button, clicks)?
+            execution.OsBackend.click(p, button, clicks, modifiers)?
         },
         .Move { point } => execution.OsBackend.move_cursor(point)?,
-        .Drag { from, to } => execution.OsBackend.drag(from, to)?,
-        .Scroll { dx, dy, point } => execution.OsBackend.scroll(dx, dy, point)?,
+        .Drag { from, to, button, modifiers } => execution.OsBackend.drag(from, to, button, modifiers)?,
+        .Scroll { dx, dy, point, modifiers } => execution.OsBackend.scroll(dx, dy, point, modifiers)?,
         .TypeText { text, .. } => execution.OsBackend.type_text(text, false)?,
         .Paste { text, .. } => execution.OsBackend.paste(text)?,
         .KeyCombo { keys } => execution.OsBackend.key_combo(keys)?,
+        .KeyHold { key, down } => execution.OsBackend.key_hold(key, down)?,
         _ => refused("unsupported input action"),
     }
 }
@@ -51,10 +53,15 @@ pub fn perform(
     action: protocol.ActionCommand,
     node: Option<protocol.UiNode>,
     mode: protocol.InputMode,
-) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } fails { execution.OsError } {
+) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } fails { execution.OsError } {
     match action {
         .OpenApp { app_name } => execution.OsBackend.open_app(app_name)?,
-        .OpenUrl { url } => execution.OsBackend.open_url(url)?,
+        .OpenUrl { url } => try {
+            execution.BrowserExecutor.execute(.Navigate { url: url.clone() })?
+        } catch {
+            execution.OsError.Unsupported { .. } => execution.OsBackend.open_url(url)?,
+            e => fail e,
+        },
         .RunShell { command, cwd } => execution.ShellExecutor.run(command, cwd)?,
         .FillSecret { request } => {
             let receipt = execution.SecretFiller.fill(request)
@@ -73,6 +80,7 @@ pub fn perform(
             done_outcome("untrusted peer reply: ${reply.text}")
         },
         .Wait { .. } => refused("wait requires observation"),
+        .Assert { .. } => refused("assert requires observation"),
         .Done { summary } => done_outcome(summary),
         .AskUser { prompt, .. } => done_outcome(prompt),
         .Abort { reason } => refused(reason),
@@ -89,6 +97,8 @@ pub fn action_name(action: protocol.ActionCommand) -> str {
         .TypeText { .. } => "type_text",
         .Paste { .. } => "paste",
         .KeyCombo { .. } => "key_combo",
+        .KeyHold { .. } => "key_hold",
+        .Assert { .. } => "assert",
         .OpenApp { .. } => "open_app",
         .OpenUrl { .. } => "open_url",
         .Wait { .. } => "wait",
@@ -104,7 +114,7 @@ pub fn action_name(action: protocol.ActionCommand) -> str {
 
 pub fn is_replayable(action: protocol.ActionCommand) -> bool {
     match action {
-        .Click { .. } | .Move { .. } | .Drag { .. } | .Scroll { .. } | .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .OpenApp { .. } | .OpenUrl { .. } | .Wait { .. } => true,
-        .RunShell { .. } | .FillSecret { .. } | .AskUser { .. } | .AgentStatus { .. } | .AgentMessage { .. } | .Done { .. } | .Abort { .. } => false,
+        .Click { .. } | .Move { .. } | .Drag { .. } | .Scroll { .. } | .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .KeyHold { .. } | .OpenApp { .. } | .OpenUrl { .. } | .Wait { .. } => true,
+        .Assert { .. } | .RunShell { .. } | .FillSecret { .. } | .AskUser { .. } | .AgentStatus { .. } | .AgentMessage { .. } | .Done { .. } | .Abort { .. } => false,
     }
 }

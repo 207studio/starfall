@@ -136,3 +136,29 @@ test "scripted planner replays steps then completes" {
         }
     }
 }
+
+test "loopback detection ignores scheme and host case" {
+    assert is_loopback_endpoint("http://LOCALHOST:11434/v1")
+    assert !build_local_health("HTTP://LocalHost:11434/v1", .None, .None, false).remote_lan_unencrypted
+    assert build_local_health("HTTP://192.168.1.5:8080/v1", .None, .None, false).remote_lan_unencrypted
+}
+
+test "action parsing survives fence case, trailing fences and braces in prose" {
+    let json = abort_json()
+    let want = Option.Some(abort_action())
+    assert parsed("```JSON\n${json}\n```") == want
+    assert parsed("```jsonc\n${json}\n```\nState:\n```json\n{\"note\":1}\n```") == want
+    assert parsed(r#"I'll click {Save}: {"action":"click","target_ref":"@m1"}"#) == Option.Some(protocol.ActionCommand.Click { target_ref: .Some("@m1") })
+    assert parsed(r#"Use {Save: {"action":"done","summary":"a } \" { b"} ok {x}"#) == Option.Some(protocol.ActionCommand.Done { summary: "a } \" { b" })
+    assert parsed("first {\"action\":\"done\",\"summary\":\"x\"} then ${json}.") == want
+    assert parsed("Example: {\"example\":${json}} only") == Option.None
+}
+
+test "visual change expectations cover holds, assertions and browser navigation" {
+    assert expects_change(protocol.ActionCommand.KeyHold { key: "z", down: true })
+    assert !expects_change(protocol.ActionCommand.Assert { contains_text: .Some("Saved") })
+    for key in ["browser_back", "browser_forward"] {
+        assert expects_change(protocol.ActionCommand.KeyCombo { keys: [key.clone()] })
+    }
+    assert !expects_change(protocol.ActionCommand.KeyCombo { keys: ["cmd", "c"] })
+}

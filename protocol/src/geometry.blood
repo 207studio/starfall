@@ -73,5 +73,8 @@ pub fn DisplayInfo.default_display() -> DisplayInfo {
 }
 
 pub fn DisplayInfo.bounds(d: DisplayInfo) -> Rect {
+    if d.width_pt > 0.0 && d.height_pt > 0.0 {
+        return Rect { x: d.origin_x, y: d.origin_y, w: d.width_pt.round().to_u32(), h: d.height_pt.round().to_u32() }
+    }
     Rect { x: d.origin_x, y: d.origin_y, w: d.width_px, h: d.height_px }
 }

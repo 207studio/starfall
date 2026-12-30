@@ -8,7 +8,7 @@ test "mock os backend works across all 3 platforms" {
             assert OsBackend.platform() == plat
             let tree = OsBackend.observe_tree()?
             assert tree.nodes.len() == 2
-            let click_out = OsBackend.click(protocol.Point { x: 140, y: 116 }, .Left, 1)?
+            let click_out = OsBackend.click(protocol.Point { x: 140, y: 116 }, .Left, 1, [])?
             assert click_out.ok
             let app_out = OsBackend.open_app("Notes")?
             assert app_out.ok
@@ -56,4 +56,27 @@ test "peer message framing is idempotent" {
     let framed = frame_peer_message("hello")
     assert framed.starts_with("[From Starfall, acting on owner's behalf]\n")
     assert frame_peer_message(framed) == framed
+}
+
+test "mock input records buttons, modifiers and holds" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let a = protocol.Point { x: 1, y: 2 }
+    let b = protocol.Point { x: 3, y: 4 }
+    provide { MockOsBackend(state) } {
+        assert OsBackend.click(a, .Right, 1, [])?.ok
+        assert OsBackend.click(a, .Left, 2, ["shift", "cmd"])?.ok
+        assert OsBackend.click(a, .Right, 1, ["alt"])?.ok
+        assert OsBackend.drag(a, b, .Left, [])?.ok
+        assert OsBackend.drag(a, b, .Middle, [])?.ok
+        assert OsBackend.drag(a, b, .Middle, ["shift"])?.ok
+        assert OsBackend.scroll(0, -5, .None, [])?.ok
+        assert OsBackend.scroll(0, -5, .Some(a), ["ctrl"])?.ok
+        assert OsBackend.key_hold("w", true)?.ok
+        let held = OsBackend.frame_hash()?
+        assert OsBackend.reset_input()? == ExecOutcome { ok: true, rung: .HidCoordinate, detail: "input reset" }
+        assert OsBackend.frame_hash()? == held
+    }
+    let log = state.with_mutex { mut g => std.text.join(g.log, " ") }
+    assert log == "click:1,2:1 click:1,2:2:shift+cmd click:1,2:1:right:alt drag:1,2->3,4 drag:1,2->3,4:middle drag:1,2->3,4:middle:shift scroll:0,-5 scroll:0,-5:ctrl key_hold:w:true reset_input"
 }

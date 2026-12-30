@@ -1,5 +1,8 @@
 namespace execution
 
+priv const LIST_TAIL_BYTES: u64 = 262_144
+priv const READ_TAIL_BYTES: u64 = 4_194_304
+
 @derive(std.Eq, std.Show, std.Json)
 priv struct TranscriptLine {
     pub source: str = "",
@@ -9,7 +12,7 @@ priv struct TranscriptLine {
 }
 
 priv fn safe_session_id(id: str) -> bool {
-    if id.is_empty() || id.contains("/") || id.contains("\\") || id.contains("..") {
+    if id.is_empty() || id == "." || id.contains("/") || id.contains("\\") || id.contains("..") {
         return false
     }
     true
@@ -50,14 +53,39 @@ priv fn extract_messages(raw: str) -> Vec<protocol.PeerMessage> {
     out
 }
 
-pub fn antigravity_brain_dir(endpoints: Vec<str>) -> Option<str> {
+pub fn antigravity_brain_dir(endpoints: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     let prefix = "antigravity:"
+    let first: Option<str> = .None
     for ep in endpoints {
-        if ep.starts_with(prefix) && ep.len() > prefix.len() {
-            return .Some(ep[prefix.len()..ep.len()].clone())
-        }
+        if !ep.starts_with(prefix) || ep.len() == prefix.len() { continue }
+        let dir = ep[prefix.len()..ep.len()].clone()
+        if try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false } { return .Some(dir) }
+        if first.is_none() { first = .Some(dir) }
     }
-    .None
+    first
+}
+
+priv fn read_tail(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let buf = std.bytes.Bytes.new()
+    let start = try {
+        let size = std.sys.Fs.size(fd)?
+        let from = if size > max_bytes { size - max_bytes } else { 0 }
+        std.sys.Fs.read_at(fd, from, max_bytes, mut buf)?
+        from
+    } catch {
+        e => {
+            std.sys.Fs.close(move fd)?
+            fail e
+        },
+    }
+    std.sys.Fs.close(move fd)?
+    let bytes = buf.view_of()
+    let skip: u64 = 0
+    if start > 0 {
+        while skip < bytes.len() && bytes[skip] != 10u8 { skip = skip + 1 }
+    }
+    std.bytes.to_str(bytes[skip..bytes.len()])?
 }
 
 pub fn antigravity_list_sessions(brain_dir: str) -> Vec<protocol.PeerSessionSummary> needs { std.sys.Fs } {
@@ -67,9 +95,7 @@ pub fn antigravity_list_sessions(brain_dir: str) -> Vec<protocol.PeerSessionSumm
         if out.len() >= 25 { break }
         if !safe_session_id(entry.name) { continue }
         let log_path = "${brain_dir}/${entry.name}/.system_generated/logs/transcript.jsonl"
-        let has_log = try { std.sys.Fs.exists(log_path)? } catch { std.sys.IoError { .. } => false }
-        if !has_log { continue }
-        let text = try { std.sys.Fs.read_text(log_path)? } catch { _ => continue }
+        let text = try { read_tail(log_path, LIST_TAIL_BYTES)? } catch { _ => continue }
         let msgs = extract_messages(text)
         let title = entry.name.clone()
         let i: u64 = msgs.len()
@@ -94,7 +120,7 @@ pub fn antigravity_list_sessions(brain_dir: str) -> Vec<protocol.PeerSessionSumm
 pub fn antigravity_read_messages(brain_dir: str, session_id: str, limit: u64) -> Vec<protocol.PeerMessage> needs { std.sys.Fs } {
     if !safe_session_id(session_id) || limit == 0 { return [] }
     let log_path = "${brain_dir}/${session_id}/.system_generated/logs/transcript.jsonl"
-    let text = try { std.sys.Fs.read_text(log_path)? } catch { _ => return [] }
+    let text = try { read_tail(log_path, READ_TAIL_BYTES)? } catch { _ => return [] }
     let msgs = extract_messages(text)
     let n = msgs.len()
     let start = if n > limit { n - limit } else { 0 }

@@ -2,7 +2,7 @@ namespace server
 
 priv const PROTOCOL_LATEST: str = "2025-06-18"
 priv const MCP_LINE_MAX: u64 = 4194304
-priv const ACTIONS: str = r#""observe","run","guide","doctor","stop","peers","listen""#
+priv const ACTIONS: str = r#""observe","run","guide","doctor","stop","peers","listen","approve","respond","capture","test""#
 
 @derive(std.Json)
 struct RpcReply {
@@ -48,13 +48,6 @@ struct ListenReport {
     transcript: Vec<protocol.AudioTranscriptSegment>,
 }
 
-@derive(std.Json)
-struct PeerQuery {
-    app: Option<str> = Option.None,
-    session_id: Option<str> = Option.None,
-    limit: u64 = 20,
-}
-
 priv fn null_value() -> std.json.Value {
     parsed("null")
 }
@@ -98,32 +91,80 @@ priv fn initialize_result(params: std.json.Value) -> str {
 
 priv fn tools_result() -> str {
     let head = r#"{"tools":[{"name":"starfall","description":"Observe and drive the local desktop through Starfall.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["#
-    let tail = r#"]},"goal":{"type":"string"},"mode":{"type":"string","enum":["dry_run","background","drive","guide"]},"max_steps":{"type":"integer","minimum":1},"allow_reflex":{"type":"boolean"},"allow_skill_cache":{"type":"boolean"},"target_app":{"type":"string"},"engine_id":{"type":"string"},"guide_steps":{"type":"array","items":{"type":"object"}},"app":{"type":"string"},"session_id":{"type":"string"},"limit":{"type":"integer","minimum":1},"source":{"type":"string","enum":["mic","system_loopback"]},"window_sec":{"type":"integer","minimum":1}},"required":["action"]}}]}"#
+    let tail = r#"]},"goal":{"type":"string"},"mode":{"type":"string","enum":["dry_run","background","drive","guide"]},"max_steps":{"type":"integer","minimum":1},"allow_reflex":{"type":"boolean"},"allow_skill_cache":{"type":"boolean"},"target_app":{"type":"string"},"engine_id":{"type":"string"},"guide_steps":{"type":"array","items":{"type":"object"}},"scripted_actions":{"type":"array","items":{"type":"object"}},"vision":{"type":"boolean"},"non_interactive":{"type":"boolean"},"run_id":{"type":"string"},"approve":{"type":"boolean"},"secret":{"type":"string"},"answer":{"type":"string"},"app":{"type":"string"},"session_id":{"type":"string"},"limit":{"type":"integer","minimum":1},"source":{"type":"string","enum":["mic","system_loopback"]},"window_sec":{"type":"integer","minimum":1}},"required":["action"]}}]}"#
     "${head}${ACTIONS}${tail}"
 }
 
+priv fn status_answer(status: protocol.TaskRunStatus) -> (Answer, bool) {
+    (answer(std.json.encode(status)), status.state == .Failed || status.state == .Cancelled)
+}
+
 priv fn task_answer(
+    action: str,
     arguments: std.json.Value,
-    guided: bool,
+    session: Session,
+    config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-    mut cache: runtime.SkillCache,
-) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
-    let decoded: Option<protocol.TaskRunRequest> = try {
-        .Some(std.json.decode<protocol.TaskRunRequest>(arguments.encode())?)
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    let testing = action == "test"
+    let decoded: Option<protocol.TaskRunRequest> = if testing {
+        test_request(arguments)
+    } else {
+        try {
+            .Some(std.json.decode<protocol.TaskRunRequest>(arguments.encode())?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+    }
+    let .Some(request) = decoded else { return (refusal(400, "invalid ${action} arguments"), true) }
+    if action == "guide" { request.mode = .Guide }
+    if request.mode == .Guide && request.guide_steps.is_empty() { return (refusal(400, "guide needs guide_steps"), true) }
+    if testing && request.scripted_actions.is_empty() { return (refusal(400, "test needs scripted_actions"), true) }
+    if !testing && request.goal.trim().is_empty() { return (refusal(400, "goal is required"), true) }
+    status_answer(start_run(session, request, "mcp", config, locks, kill_switch))
+}
+
+priv fn settled_answer(settled: Result<protocol.TaskRunStatus, Answer>) -> (Answer, bool) {
+    match settled {
+        .Ok(status) => status_answer(status),
+        .Err(refused) => (refused.clone(), true),
+    }
+}
+
+priv fn approval_answer(
+    arguments: std.json.Value,
+    session: Session,
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    let decoded: Option<ApproveBody> = try {
+        .Some(std.json.decode<ApproveBody>(arguments.encode())?)
     } catch {
         std.json.Bad { .. } => .None,
     }
-    let .Some(request) = decoded else { return (refusal(400, "invalid run arguments"), true) }
-    if guided {
-        request.mode = .Guide
-        if request.guide_steps.is_empty() { return (refusal(400, "guide needs guide_steps"), true) }
+    let .Some(body) = decoded else { return (refusal(400, "approve needs run_id and approve"), true) }
+    if body.approve && !control_secret_matches(config.control_secret, member_str(arguments, "secret")) {
+        return (refusal_coded(403, "auth_required", "control secret required to approve"), true)
     }
-    if request.goal.trim().is_empty() { return (refusal(400, "goal is required"), true) }
-    let stamp = std.sys.Clock.now()
-    let status = run_status(request, "mcp-${stamp}", locks, kill_switch, mut cache)
-    let failed = status.state == .Failed || status.state == .Cancelled
-    (answer(std.json.encode(status)), failed)
+    settled_answer(decide_run(session, body, config, locks, kill_switch))
+}
+
+priv fn reply_answer(
+    arguments: std.json.Value,
+    session: Session,
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    let decoded: Option<RespondBody> = try {
+        .Some(std.json.decode<RespondBody>(arguments.encode())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(body) = decoded else { return (refusal(400, "respond needs run_id and answer"), true) }
+    settled_answer(respond_run(session, body, config, locks, kill_switch))
 }
 
 priv fn listen_answer(arguments: std.json.Value) -> Answer needs { execution.AudioBridge } {
@@ -138,52 +179,49 @@ priv fn listen_answer(arguments: std.json.Value) -> Answer needs { execution.Aud
     }
 }
 
-priv fn peer_query_answer(arguments: std.json.Value) -> Answer needs { execution.PeerAgentBus } {
-    let decoded: Option<PeerQuery> = try {
-        .Some(std.json.decode<PeerQuery>(arguments.encode())?)
+priv fn peers_args_answer(arguments: std.json.Value) -> Answer needs { execution.PeerAgentBus } {
+    try {
+        peer_query_answer(std.json.decode<PeerQuery>(arguments.encode())?)
     } catch {
-        std.json.Bad { .. } => .None,
+        std.json.Bad { .. } => refusal(400, "invalid peers arguments"),
     }
-    let .Some(query) = decoded else { return refusal(400, "invalid peers arguments") }
-    if query.session_id is .Some(session) {
-        let .Some(app) = query.app else { return refusal(400, "app is required with session_id") }
-        return peer_read_answer(app, session, query.limit)
-    }
-    peers_answer(query.app)
 }
 
 priv fn tool_answer(
     action: str,
     arguments: std.json.Value,
-    overlay_ready: bool,
+    session: Session,
+    config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-    mut cache: runtime.SkillCache,
-) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
     let plain = match action {
         "observe" => observe_answer(),
-        "doctor" => doctor_answer(overlay_ready),
+        "doctor" => doctor_answer(overlay_ready(config.overlay_bin)),
         "stop" => {
             kill_switch.trip()
+            cancel_pending(session)
             answer(r#"{"ok":true,"stopped":true}"#)
         },
-        "peers" => peer_query_answer(arguments),
+        "peers" => peers_args_answer(arguments),
         "listen" => listen_answer(arguments),
-        "run" => return task_answer(arguments, false, locks, kill_switch, mut cache),
-        "guide" => return task_answer(arguments, true, locks, kill_switch, mut cache),
+        "capture" => capture_answer(),
+        "run" | "guide" | "test" => return task_answer(action, arguments, session, config, locks, kill_switch),
+        "approve" => return approval_answer(arguments, session, config, locks, kill_switch),
+        "respond" => return reply_answer(arguments, session, config, locks, kill_switch),
         _ => refusal(400, "unknown action"),
     }
     let failed = plain.status != 200
     (plain, failed)
 }
 
-priv fn mcp_reply(
+pub fn handle_mcp_line(
     line: str,
-    overlay_ready: bool,
+    session: Session,
+    config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-    mut cache: runtime.SkillCache,
-) -> Option<str> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
+) -> Option<str> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
     let decoded: Option<std.json.Value> = try {
         .Some(std.json.Value.parse(line)?)
     } catch {
@@ -211,22 +249,13 @@ priv fn mcp_reply(
             let .Some(action) = member_str(arguments, "action") else {
                 return .Some(rpc_failure(id, -32602, "Missing action"))
             }
-            let outcome = tool_answer(action, arguments, overlay_ready, locks, kill_switch, mut cache)
+            let outcome = tool_answer(action, arguments, session, config, locks, kill_switch)
             let result = ToolResult { content: [ToolContent { text: outcome.0.body.clone() }], is_error: outcome.1 }
             rpc_reply(id, std.json.encode(result))
         },
         _ => rpc_failure(id, -32601, "Method not found"),
     }
     .Some(reply)
-}
-
-pub fn handle_mcp_line(
-    line: str,
-    locks: execution.DisplayLockTable,
-    kill_switch: safety.KillSwitch,
-    mut cache: runtime.SkillCache,
-) -> Option<str> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock } {
-    mcp_reply(line, false, locks, kill_switch, mut cache)
 }
 
 priv fn forward_overlay(driver: OverlayDriver, events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>) needs { std.sys.Env, std.sys.Process } {
@@ -259,8 +288,8 @@ pub fn run_mcp_stdio(
 ) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let driver = OverlayDriver.from_bin(config.overlay_bin)
     defer { driver.close() }
-    let cache = load_cache(config.skill_cache_path)
-    let ready = overlay_ready(config.overlay_bin)
+    let session = Session.new()
+    defer { Session.close(move session) }
     let pending = std.bytes.Bytes.new()
     let open = true
     while open {
@@ -279,11 +308,10 @@ pub fn run_mcp_stdio(
                 let line = line_text(pending.view_of()[start..end])
                 start = end + 1
                 if line.trim().is_empty() { continue }
-                if mcp_reply(line.trim(), ready, locks, kill_switch, mut cache) is .Some(reply) {
+                if handle_mcp_line(line.trim(), session, config, locks, kill_switch) is .Some(reply) {
                     write_line(reply)?
                 }
                 forward_overlay(driver, events)
-                save_cache(cache, config.skill_cache_path)
             }
         }
         if start > 0 {

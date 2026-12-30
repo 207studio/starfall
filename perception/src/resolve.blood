@@ -162,6 +162,7 @@ priv fn node_score(n: protocol.UiNode, q: LabelQuery, hints: Vec<str>) -> u32 {
         let alt = label_score(p, q)
         if alt > score { score = alt }
     }
+    if score > 0 && hints.is_empty() && !n.role.is_interactive() { return score - 12 }
     if score == 100 { return score }
     let fits = false
     for h in hints {
@@ -234,6 +235,7 @@ pub fn resolve_target(snap: protocol.UiTreeSnapshot, query: str) -> ResolveOutco
     }
     let scores: Vec<u32> = []
     let best: u32 = 0
+    let best_control: u32 = 0
     for n in marked.0.nodes {
         let score = if is_candidate(n) {
             node_score(n, spec, hints)
@@ -241,13 +243,16 @@ pub fn resolve_target(snap: protocol.UiTreeSnapshot, query: str) -> ResolveOutco
             0
         }
         if score > best { best = score }
+        if n.role.is_interactive() && score > best_control { best_control = score }
         scores.push(score)
     }
     if best < 60 { return .NotFound }
+    let controls_only = best_control >= 60
+    if controls_only { best = best_control }
     let top: Vec<protocol.UiNode> = []
     let count = marked.0.nodes.len()
     for i in 0..count {
-        if scores[i] + 5 > best {
+        if scores[i] + 5 > best && (!controls_only || marked.0.nodes[i].role.is_interactive()) {
             top.push(marked.0.nodes[i].clone())
         }
     }

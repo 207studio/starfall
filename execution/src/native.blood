@@ -3,6 +3,7 @@ namespace execution
 priv const BRIDGE_TIMEOUT_NS: u64 = 30_000_000_000
 priv const SHELL_TIMEOUT_NS: u64 = 120_000_000_000
 priv const SHELL_DETAIL_LIMIT: u64 = 65536
+priv const UNIX_MS_FLOOR: i64 = 1_000_000_000_000
 priv const DAEMON_PROBE_TIMEOUT_NS: u64 = 5_000_000_000
 priv const DAEMON_PROBE: str = r#"{"op":"permissions","args":{}}"#
 
@@ -55,6 +56,7 @@ priv struct ClickArgs {
     y: i32,
     button: protocol.MouseButton,
     clicks: u32,
+    @std.Json(omit_empty: true) modifiers: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -69,6 +71,8 @@ priv struct DragArgs {
     from_y: i32,
     to_x: i32,
     to_y: i32,
+    button: protocol.MouseButton = .Left,
+    @std.Json(omit_empty: true) modifiers: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -77,6 +81,7 @@ priv struct ScrollArgs {
     dy: i32,
     @std.Json(omit_empty: true) x: Option<i32> = Option.None,
     @std.Json(omit_empty: true) y: Option<i32> = Option.None,
+    @std.Json(omit_empty: true) modifiers: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -93,6 +98,12 @@ priv struct PasteArgs {
 @derive(std.Json)
 priv struct KeyArgs {
     keys: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct KeyHoldArgs {
+    key: str,
+    down: bool,
 }
 
 @derive(std.Json)
@@ -202,10 +213,10 @@ priv fn exited_cleanly(status: std.sys.Exit) -> bool {
     }
 }
 
-priv fn run_bridge(bin: str, request: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn run_piped(bin: str, args: Vec<str>, request: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.Command {
         program: bin.clone(),
-        args: ["--rpc"],
+        args: args.clone(),
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Null,
@@ -231,7 +242,7 @@ priv fn bridge_request(op: str, args: str) -> str {
 
 priv fn call_bridge(bin: str, op: str, request: str) -> str needs { std.sys.Process } fails { OsError } {
     try {
-        let output = run_bridge(bin, request)?
+        let output = run_piped(bin, ["--rpc"], request)?
         if !exited_cleanly(output.status) {
             fail exit_error(output.stdout)
         }
@@ -480,16 +491,21 @@ pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend n
     }
 
     fn frame_hash() -> str fails { OsError } {
-        if plat != protocol.Platform.Macos { return "" }
-        parse_frame(PersistentBridge.request(bridge, "frame_hash", "{}")?)?.content_hash
+        let reply = try {
+            PersistentBridge.request(bridge, "frame_hash", "{}")?
+        } catch {
+            OsError.Unsupported { .. } => return "",
+            e => fail e,
+        }
+        parse_frame(reply)?.content_hash
     }
 
     fn capture_frame() -> RawFrame fails { OsError } {
         parse_frame(PersistentBridge.request(bridge, "capture", "{}")?)?
     }
 
-    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32) -> ExecOutcome fails { OsError } {
-        let args = ClickArgs { x: point.x, y: point.y, button: button, clicks: clicks }
+    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
+        let args = ClickArgs { x: point.x, y: point.y, button: button, clicks: clicks, modifiers: modifiers.clone() }
         PersistentBridge.outcome(bridge, "click", std.json.encode(args))?
     }
 
@@ -497,13 +513,13 @@ pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend n
         PersistentBridge.outcome(bridge, "move_cursor", std.json.encode(PointArgs { x: point.x, y: point.y }))?
     }
 
-    fn drag(from: protocol.Point, to: protocol.Point) -> ExecOutcome fails { OsError } {
-        let args = DragArgs { from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y }
+    fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
+        let args = DragArgs { from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y, button: button, modifiers: modifiers.clone() }
         PersistentBridge.outcome(bridge, "drag", std.json.encode(args))?
     }
 
-    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>) -> ExecOutcome fails { OsError } {
-        let args = ScrollArgs { dx: dx, dy: dy }
+    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
+        let args = ScrollArgs { dx: dx, dy: dy, modifiers: modifiers.clone() }
         if point is .Some(at) {
             args.x = Option.Some(at.x)
             args.y = Option.Some(at.y)
@@ -521,6 +537,19 @@ pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend n
 
     fn key_combo(keys: Vec<str>) -> ExecOutcome fails { OsError } {
         PersistentBridge.outcome(bridge, "key_combo", std.json.encode(KeyArgs { keys: keys.clone() }))?
+    }
+
+    fn key_hold(key: str, down: bool) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "key_hold", std.json.encode(KeyHoldArgs { key: key.clone(), down: down }))?
+    }
+
+    fn reset_input() -> ExecOutcome fails { OsError } {
+        try {
+            PersistentBridge.outcome(bridge, "reset_input", "{}")?
+        } catch {
+            OsError.Unsupported { .. } => ExecOutcome { ok: true, rung: .HidCoordinate, detail: "input reset not supported by bridge" },
+            e => fail e,
+        }
     }
 
     fn open_app(app_name: str) -> ExecOutcome fails { OsError } {
@@ -548,21 +577,26 @@ priv fn bounded_detail(output: str) -> str {
     output[start..output.len()].clone()
 }
 
-pub layer LocalShellExecutor(): ShellExecutor needs { std.sys.Process } {
+priv fn shell_command(command: str, cwd: str, posix: bool) -> std.sys.Command {
+    std.sys.Command {
+        program: if posix { "/bin/sh" } else { "cmd.exe" },
+        args: [if posix { "-c" } else { "/C" }, command.clone()],
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        timeout_ns: SHELL_TIMEOUT_NS,
+        raw_win_args: if posix { Option.None } else { Option.Some("/d /s /c \"${command}\"") },
+    }
+}
+
+pub layer LocalShellExecutor(): ShellExecutor needs { std.sys.Fs, std.sys.Process } {
     fn run(command: str, cwd: Option<str>) -> ExecOutcome fails { OsError } {
         let dir = match cwd {
             .Some(path) => path.clone(),
             .None => "",
         }
-        let shell = std.sys.Command {
-            program: "/bin/sh",
-            args: ["-c", command.clone()],
-            cwd: dir,
-            stdout: std.sys.Stream.Capture,
-            stderr: std.sys.Stream.MergeStdout,
-            timeout_ns: SHELL_TIMEOUT_NS,
-        }
         try {
+            let shell = shell_command(command, dir, std.sys.Fs.exists("/bin/sh")?)
             let output = std.sys.Process.run_status(shell)?
             ExecOutcome { ok: exited_cleanly(output.status), rung: .Shell, detail: bounded_detail(output.stdout) }
         } catch {
@@ -584,6 +618,14 @@ priv fn source_enabled(ring: AudioRingState, source: protocol.AudioSourceKind) -
     }
 }
 
+priv fn audible(ring: AudioRingState, seg: protocol.AudioTranscriptSegment, source: Option<protocol.AudioSourceKind>) -> bool {
+    let wanted = match source {
+        .Some(kind) => seg.source == kind,
+        .None => true,
+    }
+    wanted && source_enabled(ring, seg.source)
+}
+
 pub fn push_audio_segment(state: std.sync.Shared<std.sync.Mutex<AudioRingState>>, seg: protocol.AudioTranscriptSegment, max_segments: u64) {
     state.with_mutex { mut ring =>
         if source_enabled(ring, seg.source) {
@@ -596,7 +638,7 @@ pub fn push_audio_segment(state: std.sync.Shared<std.sync.Mutex<AudioRingState>>
     }
 }
 
-pub layer LocalAudioBridge(state: std.sync.Shared<std.sync.Mutex<AudioRingState>>, caps: protocol.AudioCapabilities): AudioBridge {
+pub layer LocalAudioBridge(state: std.sync.Shared<std.sync.Mutex<AudioRingState>>, caps: protocol.AudioCapabilities): AudioBridge needs { std.sys.Clock } {
     fn capabilities() -> protocol.AudioCapabilities {
         caps.clone()
     }
@@ -629,25 +671,32 @@ pub layer LocalAudioBridge(state: std.sync.Shared<std.sync.Mutex<AudioRingState>
     }
 
     fn recent_transcript(source: Option<protocol.AudioSourceKind>, window_sec: u32) -> Vec<protocol.AudioTranscriptSegment> {
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000
         state.with_mutex { mut ring =>
             let newest: i64 = 0
             for seg in ring.segments {
-                if seg.ended_at_ms > newest { newest = seg.ended_at_ms }
+                if audible(ring, seg, source) && seg.ended_at_ms > newest { newest = seg.ended_at_ms }
             }
-            let cutoff: i64 = newest - window_sec.to_i64() * 1000
+            let ref_ms = if newest > UNIX_MS_FLOOR && now_ms > newest { now_ms } else { newest }
+            let cutoff: i64 = ref_ms - window_sec.to_i64() * 1000
             let found: Vec<protocol.AudioTranscriptSegment> = []
             for seg in ring.segments {
-                let wanted = match source {
-                    .Some(kind) => seg.source == kind,
-                    .None => true,
-                }
-                if wanted && source_enabled(ring, seg.source) && seg.ended_at_ms >= cutoff {
-                    found.push(seg.clone())
-                }
+                if audible(ring, seg, source) && seg.ended_at_ms >= cutoff { found.push(seg.clone()) }
             }
             found
         }
     }
+}
+
+pub fn default_antigravity_endpoints(home: Option<str>, userprofile: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for root in [home.clone(), userprofile.clone()] {
+        if root is .Some(dir) {
+            let endpoint = "antigravity:${dir}/.gemini/antigravity/brain"
+            if !dir.is_empty() && !out.contains(endpoint) { out.push(endpoint) }
+        }
+    }
+    out
 }
 
 pub layer LocalPeerAgentBus(endpoints: Vec<str>): PeerAgentBus needs { std.sys.Fs } {

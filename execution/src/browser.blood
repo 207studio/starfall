@@ -1,0 +1,110 @@
+namespace execution
+
+priv const CDP_DRIVER: str = r#"
+import { writeSync } from "node:fs";
+const reply = (value) => {
+  const bytes = Buffer.from(JSON.stringify(value));
+  for (let at = 0; at < bytes.length;) at += writeSync(1, bytes, at);
+  process.exit(value.ok ? 0 : 1);
+};
+const refuse = (error, detail) => reply({ ok: false, error, detail });
+const done = (detail) => reply({ ok: true, rung: "browser", detail });
+process.on("uncaughtException", (error) => refuse("failed", String(error?.message ?? error)));
+if (typeof WebSocket === "undefined") refuse("unsupported", "browser control needs Node 22 or newer");
+const endpoint = process.argv[1];
+let raw = "";
+for await (const chunk of process.stdin) raw += chunk;
+const action = JSON.parse(raw);
+const targets = await fetch(`${endpoint}/json/list`).then((r) => r.json(), () => refuse("failed", `no browser listening at ${endpoint}`));
+const page = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+if (!page) refuse("target_not_found", "browser page");
+const address = new URL(page.webSocketDebuggerUrl);
+address.host = new URL(endpoint).host;
+const socket = new WebSocket(address);
+const pending = new Map();
+let serial = 0;
+let onLoad = () => {};
+await new Promise((resolve) => {
+  socket.onopen = resolve;
+  socket.onerror = () => refuse("failed", "browser refused the debugging connection");
+});
+socket.onclose = () => refuse("failed", "browser closed the debugging connection");
+socket.onmessage = ({ data }) => {
+  const message = JSON.parse(data);
+  if (message.method === "Page.loadEventFired") onLoad();
+  const settle = pending.get(message.id);
+  if (!settle) return;
+  pending.delete(message.id);
+  if (message.error) refuse("failed", message.error.message);
+  settle(message.result);
+};
+const send = (method, params = {}) => new Promise((resolve) => {
+  pending.set(++serial, resolve);
+  socket.send(JSON.stringify({ id: serial, method, params }));
+});
+const onElement = async (body) => {
+  const expression = `(() => { const el = document.querySelector(${JSON.stringify(action.selector)}); if (!el) return null; ${body} })()`;
+  const { result, exceptionDetails } = await send("Runtime.evaluate", { expression, returnByValue: true });
+  if (exceptionDetails) refuse("failed", exceptionDetails.exception?.description ?? exceptionDetails.text);
+  if (result.value == null) refuse("target_not_found", action.selector);
+  return result.value;
+};
+if (action.kind === "navigate") {
+  await send("Page.enable");
+  const loaded = new Promise((resolve) => { onLoad = () => resolve(true); });
+  const { errorText, loaderId } = await send("Page.navigate", { url: action.url });
+  if (errorText) refuse("failed", errorText);
+  const limit = new Promise((resolve) => setTimeout(resolve, 15000, false));
+  const finished = !loaderId || await Promise.race([loaded, limit]);
+  done(finished ? `navigated to ${action.url}` : `navigated to ${action.url}; still loading`);
+} else if (action.kind === "click_selector") {
+  const box = await onElement(`el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, visible: r.width > 0 && r.height > 0 };`);
+  if (!box.visible) refuse("failed", `element is not visible: ${action.selector}`);
+  const at = { x: box.x, y: box.y, button: "left", clickCount: 1 };
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", ...at });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", ...at });
+  done(`clicked ${action.selector}`);
+} else if (action.kind === "type_selector") {
+  const focused = await onElement(`el.focus(); return el === document.activeElement;`);
+  if (!focused) refuse("failed", `element cannot take focus: ${action.selector}`);
+  await send("Input.insertText", { text: action.text });
+  done(`typed into ${action.selector}`);
+} else if (action.kind === "read_text") {
+  done(await onElement(`return String(el.value ?? el.innerText ?? el.textContent ?? "").slice(0, 65536);`));
+} else {
+  refuse("unsupported", String(action.kind));
+}
+"#
+
+pub fn is_local_cdp_endpoint(endpoint: str) -> bool {
+    for prefix in ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"] {
+        if endpoint.starts_with(prefix) {
+            let port = try { std.num.parse_u64(endpoint[prefix.len()..endpoint.len()])? } catch { _ => 0 }
+            return port > 0 && port <= 65535
+        }
+    }
+    false
+}
+
+priv fn navigable(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url == "about:blank"
+}
+
+pub layer LocalCdpBrowserExecutor(node_bin: str, endpoint: str): BrowserExecutor needs { std.sys.Process } {
+    fn execute(action: BrowserAction) -> ExecOutcome fails { OsError } {
+        if !is_local_cdp_endpoint(endpoint) {
+            fail OsError.Unsupported { detail: "browser endpoint must be http://<loopback host>:<port>" }
+        }
+        if action is .Navigate { url } {
+            if !navigable(url) { fail OsError.Unsupported { detail: "only http and https pages can be opened" } }
+        }
+        let args: Vec<str> = ["--input-type=module", "-e", CDP_DRIVER.clone(), endpoint.clone()]
+        let output = try {
+            run_piped(node_bin, args, std.json.encode(action))?
+        } catch {
+            std.sys.IoError { .. } => fail OsError.Failed { message: "cannot run browser driver ${node_bin}, or it timed out" },
+        }
+        if !exited_cleanly(output.status) { fail exit_error(output.stdout) }
+        parse_bridge_outcome(output.stdout)?
+    }
+}

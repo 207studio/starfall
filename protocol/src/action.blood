@@ -84,18 +84,26 @@ pub enum ActionCommand {
         @std.Json(omit_empty: true) point: Option<Point> = Option.None,
         button: MouseButton = MouseButton.Left,
         clicks: u32 = 1,
+        modifiers: Vec<str> = [],
     },
     Move { point: Point },
-    Drag { from: Point, to: Point },
+    Drag {
+        from: Point,
+        to: Point,
+        button: MouseButton = MouseButton.Left,
+        modifiers: Vec<str> = [],
+    },
     Scroll {
         dx: i32 = 0,
         dy: i32 = 0,
         @std.Json(omit_empty: true) point: Option<Point> = Option.None,
+        modifiers: Vec<str> = [],
     },
     TypeText {
         text: str,
         @std.Json(omit_empty: true) target_ref: Option<str> = Option.None,
         submit: bool = false,
+        clear: bool = false,
     },
     Paste {
         text: str,
@@ -103,6 +111,16 @@ pub enum ActionCommand {
     },
     KeyCombo {
         keys: Vec<str>,
+    },
+    KeyHold {
+        key: str,
+        down: bool,
+    },
+    Assert {
+        @std.Json(omit_empty: true) target_ref: Option<str> = Option.None,
+        @std.Json(omit_empty: true) contains_text: Option<str> = Option.None,
+        @std.Json(omit_empty: true) expected_value: Option<str> = Option.None,
+        exists: bool = true,
     },
     OpenApp {
         app_name: str,

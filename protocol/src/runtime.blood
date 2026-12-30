@@ -146,6 +146,9 @@ pub struct TaskRunRequest {
     @std.Json(omit_empty: true) pub engine_id: Option<str> = Option.None,
     @std.Json(omit_empty: true) pub target_app: Option<str> = Option.None,
     pub guide_steps: Vec<GuideStep> = [],
+    pub vision: bool = false,
+    pub non_interactive: bool = false,
+    pub scripted_actions: Vec<ActionCommand> = [],
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -166,6 +169,7 @@ pub struct StepReceipt {
     pub post_hash: str,
     pub outcome: StepOutcome,
     pub reason: str,
+    @std.Json(omit_empty: true) pub screenshot_path: Option<str> = Option.None,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -220,6 +224,10 @@ pub enum SessionEvent {
         run_id: str,
         from_index: u32,
         to_index: u32,
+    },
+    DriveStateChanged {
+        run_id: str,
+        driving: bool,
     },
     RunFinished {
         status: TaskRunStatus,

@@ -73,8 +73,8 @@ priv fn fixed_command(g: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.
         "minimize" | "minimize window" | "최소화" | "창 최소화" => combo(["cmd", "m"]),
         "enter" | "return" | "confirm" | "엔터" | "확인" => combo(["enter"]),
         "escape" | "esc" | "cancel" | "취소" => combo(["escape"]),
-        "back" | "go back" | "뒤로" | "뒤로 가" | "뒤로 가기" => combo(["cmd", "["]),
-        "forward" | "go forward" | "앞으로" | "앞으로 가" | "앞으로 가기" => combo(["cmd", "]"]),
+        "back" | "go back" | "뒤로" | "뒤로 가" | "뒤로 가기" => combo(["browser_back"]),
+        "forward" | "go forward" | "앞으로" | "앞으로 가" | "앞으로 가기" => combo(["browser_forward"]),
         "reload" | "refresh" | "새로고침" | "새로고침 해줘" => combo(["cmd", "r"]),
         "scroll down" | "스크롤 내려" | "스크롤 내려줘" => scroll(snap, -600),
         "scroll up" | "스크롤 올려" | "스크롤 올려줘" => scroll(snap, 600),
@@ -108,7 +108,7 @@ priv fn click_command(snap: protocol.UiTreeSnapshot, label: str) -> Option<proto
         }
     }
     match outcome {
-        .Matched { node, point, score } if score >= 80 => .Some(protocol.ActionCommand.Click {
+        .Matched { node, point, score } if score >= 80 && node.role.is_interactive() => .Some(protocol.ActionCommand.Click {
             target_ref: .Some(node.id.clone()),
             point: .Some(point),
         }),

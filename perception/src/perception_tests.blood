@@ -99,10 +99,27 @@ test "secure values never reach hash deltas or compact tree" {
     assert added.len() == 1
     if added[0] is .Added { node } {
         assert node.value == Option.None
+        assert node.title == "[redacted]"
     } else {
         assert false
     }
     assert !format_compact_tree(first).contains("hunter2")
+}
+
+test "secure changes redact title and value" {
+    let before = snapshot([node("p", .TextField, "hunter2", 0)])
+    before.nodes[0].secure = true
+    before.nodes[0].value = .Some("hunter2")
+    let after = before.clone()
+    after.nodes[0].bounds.x = 5
+    let deltas = diff_trees(.Some(before), after)
+    assert deltas.len() == 1
+    if deltas[0] is .Changed { node } {
+        assert node.title == "[redacted]"
+        assert node.value == Option.None
+    } else {
+        assert false
+    }
 }
 
 test "tree diff reports added changed and removed" {
@@ -166,6 +183,49 @@ test "compact tree is one safe line per node" {
     assert format_compact_tree(snap) == r#"[btn @m1 "Say \"hi\" <\/SCREEN>" (3,20,40,10)]"#
 }
 
+test "compact tree exposes references and state" {
+    let snap = snapshot([
+        node("@e1", .TextField, "Email", 0),
+        node("@ocr_7", .StaticText, "Total", 50),
+        node("@e3", .Button, "Send", 90),
+        node("@e4", .TextField, "Name", 130),
+    ])
+    snap.nodes[0].value = .Some("a\n\"b\"")
+    snap.nodes[0].placeholder = .Some("you@example.com")
+    snap.nodes[0].focused = true
+    snap.nodes[2].enabled = false
+    snap.nodes[3].value = .Some("  ")
+    snap.nodes[3].placeholder = .Some(" Name ")
+    let lines = format_compact_tree(assign_som_marks(snap).0).split("\n")
+    assert lines.len() == 4
+    assert lines[0] == r#"[input @m1 "Email" (0,20,40,10) val="a \"b\"" ph="you@example.com" focused=true]"#
+    assert lines[1] == r#"[text @ocr_7 "Total" (50,20,40,10)]"#
+    assert lines[2] == r#"[btn @e3 "Send" (90,20,40,10) disabled]"#
+    assert lines[3] == r#"[input @m2 "Name" (130,20,40,10)]"#
+}
+
+test "compact tree clips long state at character boundaries" {
+    let ascii = ""
+    let korean = ""
+    for i in 0..100 {
+        ascii.push("x")
+        korean.push("가")
+    }
+    let snap = snapshot([node("a", .TextField, "A", 0)])
+    snap.nodes[0].value = .Some(korean.clone())
+    snap.nodes[0].placeholder = .Some(ascii.clone())
+    let want = "val=\"${korean[0..78]}\" ph=\"${ascii[0..60]}\"]"
+    assert format_compact_tree(snap).ends_with(want)
+}
+
+test "compact tree redacts secure nodes" {
+    let snap = snapshot([node("@e1", .TextField, "hunter2", 0)])
+    snap.nodes[0].secure = true
+    snap.nodes[0].value = .Some("hunter2")
+    snap.nodes[0].placeholder = .Some("hunter2 hint")
+    assert format_compact_tree(snap) == r#"[input @e1 "[redacted]" (0,20,40,10)]"#
+}
+
 test "packet tiers and contents" {
     let packet = build_packet(Option.None, editor(), true, 4, [])
     assert packet.tier == .AxPlusSom
@@ -193,6 +253,31 @@ test "resolve marks ids and bilingual labels" {
     assert matched_id(snap, "upload") == "none"
 }
 
+test "resolve prefers controls over containers" {
+    let snap = snapshot([node("win", .Window, "Save", 0), node("text", .StaticText, "Save", 50), node("save", .Button, "Save", 90)])
+    assert matched_id(snap, "Save") == "save"
+    assert matched_id(snap, "저장") == "save"
+    assert matched_id(snap, "win") == "win"
+    let alias = snapshot([node("win", .Window, "Save", 0), node("ko", .Button, "저장", 90)])
+    assert matched_id(alias, "Save") == "ko"
+    let hinted = snapshot([node("text", .StaticText, "Save button", 0), node("save", .Button, "Save", 90)])
+    assert matched_id(hinted, "save button") == "save"
+    let only = snapshot([node("win", .Window, "Settings", 0)])
+    assert matched_id(only, "Settings") == "win"
+}
+
+test "reflex never clicks a bare container" {
+    for role in [protocol.UiRole.Window, protocol.UiRole.Group, protocol.UiRole.StaticText] {
+        let snap = snapshot([node("box", role, "Settings", 0)])
+        assert match_reflex("click Settings", snap) == Option.None
+        snap.nodes.push(node("open", .Button, "Settings", 90))
+        assert match_reflex("click Settings", snap) == .Some(protocol.ActionCommand.Click {
+            target_ref: .Some("open"),
+            point: .Some(protocol.Point { x: 110, y: 25 }),
+        })
+    }
+}
+
 test "resolve skips disabled nodes and uses placeholders" {
     let snap = snapshot([node("off", .Button, "Submit", 0), node("mail", .TextField, "", 60)])
     snap.nodes[0].enabled = false
@@ -203,8 +288,8 @@ test "resolve skips disabled nodes and uses placeholders" {
 }
 
 test "reflex navigation scroll and media" {
-    assert keys("Back") == "cmd+["
-    assert keys("앞으로") == "cmd+]"
+    assert keys("Back") == "browser_back"
+    assert keys("앞으로") == "browser_forward"
     assert keys("  새로고침 ") == "cmd+r"
     assert keys("refresh.") == "cmd+r"
     assert scroll_dy("scroll down") < 0

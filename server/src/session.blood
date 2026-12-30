@@ -1,0 +1,202 @@
+namespace server
+
+struct RouteState {
+    cache: runtime.SkillCache,
+    loaded: bool,
+    mode: protocol.InputMode,
+    runs: u64,
+}
+
+pub struct Session {
+    summons: std.sync.Atomic<u64>,
+    state: std.sync.Mutex<RouteState>,
+    shield: std.sync.Mutex<Vec<protocol.Rect>>,
+    suspensions: runtime.SuspensionStore,
+    approvals: runtime.ApprovalQueue,
+    broker: runtime.HumanInputBroker,
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        summons: std.sync.Atomic.new(0),
+        state: std.sync.Mutex.new(RouteState {
+            cache: runtime.SkillCache.new(SKILL_CACHE_ENTRIES),
+            loaded: false,
+            mode: protocol.InputMode.Drive,
+            runs: 0,
+        }),
+        shield: std.sync.Mutex.new([]),
+        suspensions: runtime.SuspensionStore.new(),
+        approvals: runtime.ApprovalQueue.new(),
+        broker: runtime.HumanInputBroker.new(),
+    }
+}
+
+pub fn Session.close(move session: Session) {
+    let Session { summons, state, shield, suspensions, approvals, broker } = move session
+    let _ = std.sync.Atomic.into_inner(move summons)
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move shield)
+    runtime.SuspensionStore.close(move suspensions)
+    runtime.ApprovalQueue.close(move approvals)
+    runtime.HumanInputBroker.close(move broker)
+}
+
+priv fn load_cache(path: str) -> runtime.SkillCache needs { std.sys.Fs } {
+    if path.is_empty() { return runtime.SkillCache.new(SKILL_CACHE_ENTRIES) }
+    runtime.SkillCache.load(path, SKILL_CACHE_ENTRIES)
+}
+
+priv fn save_cache(cache: runtime.SkillCache, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    try {
+        cache.save_atomic(path)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+fn cache_snapshot(session: Session, config: ServerConfig) -> runtime.SkillCache needs { std.sys.Fs } {
+    session.state.with { mut g =>
+        if !g.loaded {
+            g.cache = load_cache(config.skill_cache_path)
+            g.loaded = true
+        }
+        g.cache.clone()
+    }
+}
+
+fn merge_promoted(
+    session: Session,
+    config: ServerConfig,
+    goal: str,
+    before: runtime.SkillCache,
+    after: runtime.SkillCache,
+    receipts: Vec<protocol.StepReceipt>,
+) needs { std.sys.Fs } {
+    for receipt in receipts {
+        if after.lookup(receipt.target_app, goal) is .Some(entry) {
+            let known: u64 = if before.lookup(receipt.target_app, goal) is .Some(old) { old.hits } else { 0 }
+            if entry.hits != known {
+                session.state.with { mut g =>
+                    g.cache.promote_signed(entry.app_name, entry.goal, entry.actions, entry.signatures)
+                    save_cache(g.cache, config.skill_cache_path)
+                }
+                return
+            }
+        }
+    }
+}
+
+fn dispatch_shield(session: Session) -> runtime.DispatchShield {
+    let shield = runtime.DispatchShield.new()
+    let rects = session.shield.with { mut g => g.clone() }
+    for rect in rects { shield.add_rect(rect) }
+    shield
+}
+
+fn start_run(
+    session: Session,
+    req: protocol.TaskRunRequest,
+    prefix: str,
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    let number = session.state.with { mut g =>
+        g.runs = g.runs + 1
+        g.runs
+    }
+    let stamp = std.sys.Clock.now()
+    let run_id = "${prefix}-${stamp}-${number}"
+    let before = cache_snapshot(session, config)
+    let cache = before.clone()
+    kill_switch.reset()
+    let status = runtime.run_task_managed(req, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions)
+    merge_promoted(session, config, req.goal, before, cache, status.receipts)
+    status
+}
+
+fn resume_run(
+    session: Session,
+    cont: runtime.RunContinuation,
+    run_id: str,
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    let before = cache_snapshot(session, config)
+    let cache = before.clone()
+    let status = runtime.resume_task_managed(cont, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions)
+    merge_promoted(session, config, cont.req.goal, before, cache, status.receipts)
+    status
+}
+
+fn drop_prompt(broker: runtime.HumanInputBroker, run_id: str) {
+    if broker.respond(run_id, "") {
+        let _ = broker.take_response(run_id)
+    }
+}
+
+fn decide_run(
+    session: Session,
+    body: ApproveBody,
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+) -> Result<protocol.TaskRunStatus, Answer> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    if session.approvals.get(body.run_id).is_none() { return Result.Err(refusal_coded(404, "not_found", "no pending approval for run")) }
+    if body.approve {
+        if permission_refusal(true, false) is .Some(denied) { return Result.Err(denied) }
+    }
+    let .Some(pending) = session.approvals.take(body.run_id) else { return Result.Err(refusal_coded(404, "not_found", "no pending approval for run")) }
+    drop_prompt(session.broker, body.run_id)
+    let saved = session.suspensions.take(body.run_id)
+    let original = if saved is .Some(cont) { cont.req.mode } else { protocol.InputMode.Drive }
+    let mode = body.mode ?? original
+    let status = if body.approve {
+        runtime.execute_approved(pending, mode, locks, kill_switch, dispatch_shield(session))
+    } else {
+        runtime.reject_approval(pending)
+    }
+    status.mode = mode
+    if !pending.terminal && body.approve && status.state == .Completed && mode != .DryRun {
+        if saved is .Some(cont) {
+            let next_step = pending.step_index + 1
+            if next_step < cont.req.max_steps {
+                cont.req.mode = mode
+                cont.next_step = next_step
+                cont.receipts = status.receipts.clone()
+                cont.history.push("#${pending.step_index} approved ${verify.action_name(pending.action)}: verified")
+                return Result.Ok(resume_run(session, cont, body.run_id, config, locks, kill_switch))
+            }
+        }
+    }
+    Result.Ok(status)
+}
+
+fn respond_run(
+    session: Session,
+    body: RespondBody,
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+) -> Result<protocol.TaskRunStatus, Answer> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    if session.approvals.get(body.run_id).is_some() { return Result.Err(refusal_coded(409, "waiting_approval", "run is waiting for approval")) }
+    if !session.broker.respond(body.run_id, body.answer) { return Result.Err(refusal_coded(404, "not_found", "no pending question for run")) }
+    let reply = session.broker.take_response(body.run_id) ?? body.answer.clone()
+    let .Some(cont) = session.suspensions.take(body.run_id) else { return Result.Err(refusal_coded(404, "not_found", "no pending question for run")) }
+    cont.next_step = cont.next_step + 1
+    cont.history.push("User answered: ${reply}")
+    Result.Ok(resume_run(session, cont, body.run_id, config, locks, kill_switch))
+}
+
+fn cancel_pending(session: Session) needs { execution.ReceiptSink, runtime.EventSink, std.sys.Clock } {
+    for waiting in session.approvals.list() {
+        if session.approvals.take(waiting.run_id) is .Some(pending) {
+            drop_prompt(session.broker, waiting.run_id)
+            let _ = runtime.reject_approval(pending)
+        }
+    }
+    session.suspensions.clear()
+}

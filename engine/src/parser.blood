@@ -8,24 +8,24 @@ priv fn decode_action(candidate: str) -> Option<protocol.ActionCommand> {
     }
 }
 
-priv fn last_fenced_block(raw: str) -> Option<str> {
-    let last: Option<str> = .None
+priv fn fenced_blocks(raw: str) -> Vec<str> {
+    let blocks: Vec<str> = []
     let block = ""
     let open = false
     for line in raw.lines() {
-        let marker = line.trim()
+        let marker = std.text.lower(line.trim())
         if open && marker == "```" {
-            last = .Some(block.clone())
+            blocks.push(block.clone())
             open = false
         } else if open {
             block.push(line)
             block.push("\n")
-        } else if marker == "```json" || marker == "```" {
+        } else if marker == "```json" || marker == "```jsonc" || marker == "```" {
             block = ""
             open = true
         }
     }
-    last
+    blocks
 }
 
 priv fn last_data_line(raw: str) -> Option<str> {
@@ -48,26 +48,72 @@ priv fn last_nonempty_line(raw: str) -> str {
     last
 }
 
-priv fn brace_span(raw: str) -> Option<str> {
-    let start = try { raw.find("{")? } catch { std.NotFound => raw.len() }
-    let end = raw.len()
-    while end > start && raw.byte(end - 1) != 125 {
-        end = end - 1
+priv fn object_end(raw: str, start: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in start..raw.len() {
+        let c = raw.byte(i)
+        if escaped {
+            escaped = false
+        } else if quoted {
+            if c == 92 { escaped = true } else if c == 34 { quoted = false }
+        } else if c == 34 {
+            quoted = true
+        } else if c == 123 {
+            depth = depth + 1
+        } else if c == 125 {
+            depth = depth - 1
+            if depth == 0 { return .Some(i + 1) }
+        }
     }
-    if end <= start { return .None }
-    .Some(raw[start..end].clone())
+    .None
+}
+
+priv fn is_json(text: str) -> bool {
+    try {
+        let _ = std.json.Value.parse(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn json_objects(raw: str) -> Vec<str> {
+    let objects: Vec<str> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw.byte(at) == 123 {
+            if object_end(raw, at) is .Some(end) {
+                let span = raw[at..end].clone()
+                if is_json(span) {
+                    objects.push(span)
+                    at = end
+                    continue
+                }
+            }
+        }
+        at = at + 1
+    }
+    objects
+}
+
+priv fn last_action(candidates: Vec<str>) -> Option<protocol.ActionCommand> {
+    let left = candidates.len()
+    while left > 0 {
+        left = left - 1
+        if decode_action(candidates[left]) is .Some(action) { return .Some(action.clone()) }
+    }
+    .None
 }
 
 priv fn find_action(raw: str) -> Option<protocol.ActionCommand> {
     let text = raw.trim().clone()
     if decode_action(text) is .Some(action) { return .Some(action.clone()) }
-    if last_fenced_block(text) is .Some(block) {
-        if decode_action(block) is .Some(action) { return .Some(action.clone()) }
-    }
+    if last_action(fenced_blocks(text)) is .Some(action) { return .Some(action.clone()) }
     if last_data_line(text) is .Some(payload) { return decode_action(payload) }
     if decode_action(last_nonempty_line(text)) is .Some(action) { return .Some(action.clone()) }
-    if brace_span(text) is .Some(span) { return decode_action(span) }
-    .None
+    last_action(json_objects(text))
 }
 
 pub fn parse_action_response(raw: str) -> protocol.ActionCommand fails { EngineError } {

@@ -23,10 +23,16 @@ pub fn node_at(snap: protocol.UiTreeSnapshot, p: protocol.Point) -> Option<proto
 }
 
 pub fn focused_node(snap: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
+    let best: Option<protocol.UiNode> = .None
     for node in snap.nodes {
-        if node.focused { return .Some(node.clone()) }
+        if !node.focused { continue }
+        if best is .Some(prior) {
+            if node.depth < prior.depth { continue }
+            if node.depth == prior.depth && prior.role.is_interactive() && !node.role.is_interactive() { continue }
+        }
+        best = .Some(node.clone())
     }
-    .None
+    best
 }
 
 pub fn explicit_ref(action: protocol.ActionCommand) -> Option<str> {
@@ -34,6 +40,7 @@ pub fn explicit_ref(action: protocol.ActionCommand) -> Option<str> {
         .Click { target_ref, .. } => target_ref.clone(),
         .TypeText { target_ref, .. } => target_ref.clone(),
         .Paste { target_ref, .. } => target_ref.clone(),
+        .Assert { target_ref, .. } => target_ref.clone(),
         _ => .None,
     }
 }
@@ -43,7 +50,7 @@ pub fn target_node(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot
     match action {
         .Click { point, .. } => if point is .Some(p) { node_at(snap, p) } else { .None },
         .Drag { from, .. } => node_at(snap, from),
-        .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } => focused_node(snap),
+        .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .KeyHold { .. } => focused_node(snap),
         _ => .None,
     }
 }
@@ -57,16 +64,18 @@ pub fn canonical_action(action: protocol.ActionCommand, node: Option<protocol.Ui
     if explicit_ref(action).is_none() { return action.clone() }
     let .Some(found) = node else { return action.clone() }
     match action {
-        .Click { point, button, clicks, .. } => protocol.ActionCommand.Click {
+        .Click { point, button, clicks, modifiers, .. } => protocol.ActionCommand.Click {
             target_ref: .Some(found.id.clone()),
             point: point,
             button: button,
             clicks: clicks,
+            modifiers: modifiers.clone(),
         },
-        .TypeText { text, submit, .. } => protocol.ActionCommand.TypeText {
+        .TypeText { text, submit, clear, .. } => protocol.ActionCommand.TypeText {
             text: text.clone(),
             target_ref: .Some(found.id.clone()),
             submit: submit,
+            clear: clear,
         },
         .Paste { text, .. } => protocol.ActionCommand.Paste {
             text: text.clone(),
@@ -101,7 +110,7 @@ pub fn touched_points(action: protocol.ActionCommand, node: Option<protocol.UiNo
                 if node is .Some(found) { points.push(found.bounds.center()) }
             }
         },
-        .Drag { from, to } => {
+        .Drag { from, to, .. } => {
             points.push(from)
             points.push(to)
         },

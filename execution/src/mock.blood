@@ -76,6 +76,16 @@ priv fn mock_input(mut state: MockOsState, event: str) {
     if !state.frozen { state.frame.content_hash = "frame-${state.log.len() + 1}" }
 }
 
+priv fn input_suffix(button: protocol.MouseButton, modifiers: Vec<str>) -> str {
+    let suffix = match button {
+        .Left => "",
+        .Right => ":right",
+        .Middle => ":middle",
+    }
+    if modifiers.is_empty() { return suffix.clone() }
+    "${suffix}:${std.text.join(modifiers, "+")}"
+}
+
 pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): OsBackend {
     fn platform() -> protocol.Platform {
         state.with_mutex { mut g => g.platform }
@@ -103,14 +113,15 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
         state.with_mutex { mut g => g.frame.clone() }
     }
 
-    fn click(point: protocol.Point, _button: protocol.MouseButton, clicks: u32) -> ExecOutcome fails { OsError } {
+    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
+        let suffix = if modifiers.is_empty() { "" } else { input_suffix(button, modifiers) }
         state.with_mutex { mut g =>
             if !g.frozen {
                 for node in mut g.tree.nodes {
                     if node.role == .TextField { node.focused = node.bounds.contains(point) }
                 }
             }
-            mock_input(mut g, "click:${point.x},${point.y}:${clicks}")
+            mock_input(mut g, "click:${point.x},${point.y}:${clicks}${suffix}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "clicked" }
     }
@@ -122,16 +133,18 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "moved" }
     }
 
-    fn drag(from: protocol.Point, to: protocol.Point) -> ExecOutcome fails { OsError } {
+    fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
+        let suffix = input_suffix(button, modifiers)
         state.with_mutex { mut g =>
-            mock_input(mut g, "drag:${from.x},${from.y}->${to.x},${to.y}")
+            mock_input(mut g, "drag:${from.x},${from.y}->${to.x},${to.y}${suffix}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "dragged" }
     }
 
-    fn scroll(dx: i32, dy: i32, _point: Option<protocol.Point>) -> ExecOutcome fails { OsError } {
+    fn scroll(dx: i32, dy: i32, _point: Option<protocol.Point>, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
+        let suffix = input_suffix(.Left, modifiers)
         state.with_mutex { mut g =>
-            mock_input(mut g, "scroll:${dx},${dy}")
+            mock_input(mut g, "scroll:${dx},${dy}${suffix}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "scrolled" }
     }
@@ -163,6 +176,18 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
             mock_input(mut g, "keys:${joined}")
         }
         ExecOutcome { ok: true, rung: .HidCoordinate, detail: "keys" }
+    }
+
+    fn key_hold(key: str, down: bool) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            mock_input(mut g, "key_hold:${key}:${down}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate, detail: "key held" }
+    }
+
+    fn reset_input() -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g => g.log.push("reset_input") }
+        ExecOutcome { ok: true, rung: .HidCoordinate, detail: "input reset" }
     }
 
     fn open_app(app_name: str) -> ExecOutcome fails { OsError } {

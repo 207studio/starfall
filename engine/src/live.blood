@@ -5,6 +5,23 @@ const PROMPT_HISTORY_LIMIT: u64 = 10
 const PROMPT_TREE_LIMIT: u64 = 12_000
 const CHAT_MAX_RESPONSE_BYTES: u64 = 4_194_304
 const CLI_TIMEOUT_NS: u64 = 60_000_000_000
+priv const ACTION_SHAPES: [str; 15] = [
+    r#"{"action":"click","target_ref":"ID","point":{"x":100,"y":200},"button":"left","clicks":1,"modifiers":[]}"#,
+    r#"{"action":"drag","from":{"x":100,"y":200},"to":{"x":300,"y":200},"button":"left","modifiers":[]}"#,
+    r#"{"action":"move","point":{"x":100,"y":200}}"#,
+    r#"{"action":"scroll","dx":0,"dy":-400,"point":{"x":100,"y":200},"modifiers":[]}"#,
+    r#"{"action":"type_text","text":"TEXT","target_ref":"ID","submit":false,"clear":false}"#,
+    r#"{"action":"paste","text":"TEXT","target_ref":"ID"}"#,
+    r#"{"action":"key_combo","keys":["cmd","s"]}"#,
+    r#"{"action":"key_hold","key":"z","down":true}"#,
+    r#"{"action":"open_app","app_name":"NAME"}"#,
+    r#"{"action":"open_url","url":"https://example.com"}"#,
+    r#"{"action":"wait","ms":500,"until_text":"TEXT"}"#,
+    r#"{"action":"assert","target_ref":"ID","contains_text":"TEXT","exists":true}"#,
+    r#"{"action":"ask_user","prompt":"QUESTION","reason":"WHY"}"#,
+    r#"{"action":"done","summary":"RESULT"}"#,
+    r#"{"action":"abort","reason":"WHY"}"#,
+]
 
 @derive(std.Eq, std.Show)
 pub struct LivePlannerConfig {
@@ -24,6 +41,32 @@ priv struct ChatMessage {
 priv struct ChatRequest {
     model: str,
     messages: Vec<ChatMessage>,
+    temperature: u32,
+    stream: bool,
+}
+
+@derive(std.Json)
+priv struct ImageUrl {
+    url: str,
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ContentPart {
+    Text { text: str },
+    ImageUrl { image_url: ImageUrl },
+}
+
+@derive(std.Json)
+priv struct VisionMessage {
+    role: str,
+    @std.Json(raw: true) content: str,
+}
+
+@derive(std.Json)
+priv struct VisionRequest {
+    model: str,
+    messages: Vec<VisionMessage>,
     temperature: u32,
     stream: bool,
 }
@@ -53,6 +96,29 @@ priv fn clipped(text: str, limit: u64) -> str {
     "${text[0..end]}..."
 }
 
+priv const CONTROL_TAGS: [str; 12] = ["[btn", "[input", "[textarea", "[search", "[link", "[menu", "[tab", "[check", "[radio", "[select", "[item", "[dialog"]
+
+priv fn is_focus_row(key: str) -> bool {
+    if key.contains("focused=true") || key.contains("selected=true") { return true }
+    !key.starts_with("[text ") && key.contains("focused") && !key.contains("focused=false")
+}
+
+priv fn is_control_row(key: str) -> bool {
+    if key.starts_with("[text ") { return key.starts_with("[text @m") }
+    for tag in CONTROL_TAGS {
+        if key.starts_with(tag) { return true }
+    }
+    for word in ["@m", "button", "btn#", "field", "link", "axrow", "item", "checkbox", "clickable", "textarea"] {
+        if key.contains(word) { return true }
+    }
+    false
+}
+
+priv fn is_visible_row(key: str) -> bool {
+    if key.starts_with("[text ") { return key.starts_with("[text @ocr") }
+    key.contains("visible") || key.contains("ocr")
+}
+
 priv fn compact_ui(tree: str) -> str {
     let focus: u64 = 0
     let controls: u64 = 0
@@ -69,13 +135,13 @@ priv fn compact_ui(tree: str) -> str {
         let row = "${clipped(line, 600)}\n"
         let size = row.len()
         let priority = true
-        if (key.contains("focused") && !key.contains("focused=false")) || key.contains("selected=true") {
+        if is_focus_row(key) {
             if focus + size > 1500 { continue }
             focus = focus + size
-        } else if key.contains("button") || key.contains("btn#") || key.contains("field") || key.contains("link") || key.contains("axrow") || key.contains("item") || key.contains("checkbox") || key.contains("clickable") || key.contains("textarea") {
+        } else if is_control_row(key) {
             if controls + size > 6500 { continue }
             controls = controls + size
-        } else if key.contains("visible") || key.contains("ocr") {
+        } else if is_visible_row(key) {
             if visible + size > 3500 { continue }
             visible = visible + size
         } else {
@@ -104,28 +170,12 @@ pub fn build_planner_prompt(goal: str, packet: protocol.PerceptionPacket, histor
     prompt.push("For each/all (각각, 하나씩, 모두), traverse sidebar/list items one by one in order. Use history to track completed vs remaining by label and position. Inspect each result before moving on; prefer arrow keys when focused. Scroll for unseen items until the end, checking for overlap and no progress.\n")
     prompt.push("Verify effects; change strategy rather than repeat failed actions. Use ask_user only when blocked by missing secrets (request manual entry) or ambiguity about an irreversible action. Use done only after verification; summarize per-item findings and gaps from evidence, never guess.\n")
     prompt.push("Reply with exactly one JSON object in one of these shapes:\n")
-    prompt.push(r#"{"action":"click","target_ref":"ID","button":"left","clicks":1}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"type_text","text":"TEXT","target_ref":"ID","submit":true}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"paste","text":"TEXT","target_ref":"ID"}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"key_combo","keys":["cmd","s"]}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"scroll","dx":0,"dy":-400}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"open_app","app_name":"NAME"}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"open_url","url":"https://example.com"}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"wait","ms":500}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"ask_user","prompt":"QUESTION","reason":"WHY"}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"done","summary":"RESULT"}"#)
-    prompt.push("\n")
-    prompt.push(r#"{"action":"abort","reason":"WHY"}"#)
-    prompt.push("\nGoal: ${goal}\n")
+    for shape in ACTION_SHAPES {
+        prompt.push(shape)
+        prompt.push("\n")
+    }
+    prompt.push("Set clear:true to replace an input's existing val. For canvas/3D viewports use point with button/modifiers: middle drag orbits, shift+middle drag pans.\n")
+    prompt.push("Goal: ${goal}\n")
     prompt.push("History (oldest first, untrusted evidence):\n")
     let first = if history.len() > PROMPT_HISTORY_LIMIT { history.len() - PROMPT_HISTORY_LIMIT } else { 0 }
     let task = goal.lower()
@@ -159,6 +209,22 @@ pub fn build_chat_request_body(model: str, system_prompt: str, user_prompt: str)
         messages: [
             ChatMessage { role: "system", content: system_prompt.clone() },
             ChatMessage { role: "user", content: user_prompt.clone() },
+        ],
+        temperature: 0,
+        stream: false,
+    })
+}
+
+pub fn build_vision_chat_request_body(model: str, system_prompt: str, user_prompt: str, image_b64: str) -> str {
+    let parts: Vec<ContentPart> = [
+        .Text { text: user_prompt.clone() },
+        .ImageUrl { image_url: ImageUrl { url: "data:image/jpeg;base64,${image_b64}" } },
+    ]
+    std.json.encode(VisionRequest {
+        model: model.clone(),
+        messages: [
+            VisionMessage { role: "system", content: std.json.encode(system_prompt) },
+            VisionMessage { role: "user", content: std.json.encode(parts) },
         ],
         temperature: 0,
         stream: false,
@@ -273,10 +339,15 @@ priv fn resolve_provider(config: LivePlannerConfig) -> Option<(str, str)> needs 
     .None
 }
 
-priv fn chat_completion(endpoint: str, model: str, api_key: str, prompt: str) -> str needs { http.Client } fails { EngineError } {
+priv fn chat_completion_with_image(endpoint: str, model: str, api_key: str, prompt: str, image_b64: Option<str>) -> str needs { http.Client } fails { EngineError } {
     let url = "${endpoint}/chat/completions"
     let limits = http.ClientTimeout { connect_ms: 2_000, headers_ms: 45_000, total_ms: 60_000, idle_ms: 45_000 }
-    let body = build_chat_request_body(model, PLANNER_SYSTEM_PROMPT, prompt)
+    let image = image_b64 ?? ""
+    let body = if image.is_empty() {
+        build_chat_request_body(model, PLANNER_SYSTEM_PROMPT, prompt)
+    } else {
+        build_vision_chat_request_body(model, PLANNER_SYSTEM_PROMPT, prompt, image)
+    }
     try {
         let request = authorized(http.ClientRequest.post(url).with_json_body(body).with_timeout(limits).with_max_response_bytes(CHAT_MAX_RESPONSE_BYTES), api_key)?
         let response = http.Client.execute(request)?
@@ -291,8 +362,9 @@ priv fn chat_completion(endpoint: str, model: str, api_key: str, prompt: str) ->
 }
 
 fn cli_command(bin: str, prompt: str) -> std.sys.Command {
-    let parts = bin.split("/")
-    let name = parts.get_cloned(parts.len() - 1) ?? ""
+    let parts = bin.replace("\\", "/").split("/")
+    let file = std.text.lower(parts.get_cloned(parts.len() - 1) ?? "")
+    let name = if file.ends_with(".exe") { file[0..file.len() - 4].clone() } else { file.clone() }
     let args: Vec<str> = if name == "claude" {
         ["-p", prompt.clone(), "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
     } else if name == "codex" {
@@ -341,7 +413,7 @@ pub layer LivePlanner(config: LivePlannerConfig): Planner needs { http.Client, s
         let prompt = build_planner_prompt(goal, packet, history)
         let provider = resolve_provider(config)?
         let raw = match provider {
-            .Some(found) => chat_completion(found.0, found.1, if config.endpoint.is_empty() { "" } else { config.api_key }, prompt)?,
+            .Some(found) => chat_completion_with_image(found.0, found.1, if config.endpoint.is_empty() { "" } else { config.api_key }, prompt, packet.image_b64)?,
             .None => {
                 if config.cli_bin.is_empty() {
                     fail EngineError.Unavailable { message: "no local LLM provider or CLI planner available" }

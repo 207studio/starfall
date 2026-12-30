@@ -86,6 +86,39 @@ priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str,
     false
 }
 
+priv fn node_matches(node: protocol.UiNode, contains_text: Option<str>, expected_value: Option<str>) -> bool {
+    if node.secure { return false }
+    let value = node.value ?? ""
+    if contains_text is .Some(wanted) {
+        if !node.title.contains(wanted) && !value.contains(wanted) { return false }
+    }
+    if expected_value is .Some(wanted) { return value == wanted }
+    true
+}
+
+priv fn assertion_holds(snap: protocol.UiTreeSnapshot, target_ref: Option<str>, contains_text: Option<str>, expected_value: Option<str>, exists: bool) -> bool {
+    if target_ref is .Some(wanted) {
+        let .Some(found) = find_ref(snap, wanted) else { return !exists }
+        if !exists && contains_text.is_none() && expected_value.is_none() { return false }
+        return node_matches(found, contains_text, expected_value) == exists
+    }
+    for node in snap.nodes {
+        if node_matches(node, contains_text, expected_value) { return exists }
+    }
+    !exists
+}
+
+priv fn clear_text(kill_switch: safety.KillSwitch) -> execution.ExecOutcome needs { execution.OsBackend } {
+    let select_all: Vec<str> = if execution.OsBackend.platform() == .Macos { ["cmd", "a"] } else { ["ctrl", "a"] }
+    let combos: Vec<Vec<str>> = [select_all, ["backspace"]]
+    for keys in combos {
+        let sent = try { execution.OsBackend.key_combo(keys)? } catch { e => refused("$e") }
+        if !sent.ok { return sent }
+        if kill_switch.is_tripped() { return refused("kill switch tripped") }
+    }
+    done_outcome("cleared")
+}
+
 pub fn checked_step(
     step: u32,
     action: protocol.ActionCommand,
@@ -94,7 +127,7 @@ pub fn checked_step(
     mode: protocol.InputMode,
     kill_switch: safety.KillSwitch,
     mut receipts: Vec<protocol.StepReceipt>,
-) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
+) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
     let receipt = evidence(step, action, tree)
     let result = verify_step(action, node, tree, mode, kill_switch, mut receipt)
     receipt.reason = result.detail.clone()
@@ -109,7 +142,25 @@ priv fn verify_step(
     mode: protocol.InputMode,
     kill_switch: safety.KillSwitch,
     mut receipt: protocol.StepReceipt,
-) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
+) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
+    if action is .Assert { target_ref, contains_text, expected_value, exists } {
+        if kill_switch.is_tripped() { return refused("kill switch tripped") }
+        let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
+        let .Ok(current) = observed else {
+            receipt.post_hash = ""
+            return refused("assertion could not observe the screen")
+        }
+        receipt.post_hash = engine.tree_digest(current)
+        let redacted = safety.redact_snapshot(current)
+        let marked = perception.assign_som_marks(redacted.0)
+        let wanted = target_ref.clone()
+        if target_ref.is_some() {
+            if node is .Some(found) { wanted = .Some(found.id.clone()) }
+        }
+        if !assertion_holds(marked.0, wanted, contains_text, expected_value, exists) { return refused("assertion failed") }
+        receipt.outcome = .Verified
+        return done_outcome("assertion passed")
+    }
     let mutates = engine.expects_change(action)
     let waiting = action is .Wait { .. }
     if action is .Click { clicks, .. } {
@@ -125,25 +176,42 @@ priv fn verify_step(
     let typing = action is .TypeText { .. } || action is .Paste { .. }
     if typing && mode == .Drive && explicit_ref(action).is_some() {
         if node is .Some(found) {
+            let checks: u64 = 1
             if !found.focused && !kill_switch.is_tripped() {
-                let focus = try { execution.OsBackend.click(found.bounds.center(), .Left, 1)? } catch { e => refused("$e") }
+                let focus = try { execution.OsBackend.click(found.bounds.center(), .Left, 1, [])? } catch { e => refused("$e") }
                 if !focus.ok {
                     return uncertain(mut receipt, focus.detail)
                 }
+                checks = 4
             }
-            let .Some(focused) = fresh_target(action, node, tree, mut receipt) else {
-                return uncertain(mut receipt, STALE_TARGET)
+            let settled = false
+            let attempt: u64 = 0
+            while !settled && attempt < checks && !kill_switch.is_tripped() {
+                if attempt > 0 { std.sys.Clock.sleep(std.time.millis(35)) }
+                attempt = attempt + 1
+                if kill_switch.is_tripped() { break }
+                if fresh_target(action, node, tree, mut receipt) is .Some(focused) {
+                    if engine.same_element(node, focused_node(focused)) {
+                        baseline = focused.clone()
+                        settled = true
+                    }
+                }
             }
-            if !engine.same_element(node, focused_node(focused)) {
-                return uncertain(mut receipt, STALE_TARGET)
-            }
-            baseline = focused.clone()
+            if kill_switch.is_tripped() { return refused("kill switch tripped") }
+            if !settled { return uncertain(mut receipt, STALE_TARGET) }
         }
     }
     let digest = engine.tree_digest(baseline)
     let pre_frame = if mutates || waiting { frame() } else { "" }
     receipt.pre_hash = "${digest}:${pre_frame}"
     receipt.post_hash = receipt.pre_hash.clone()
+    if action is .TypeText { clear, .. } {
+        if clear && mode == .Drive && !kill_switch.is_tripped() {
+            if node.is_none() { return refused("clear needs a focused node") }
+            let cleared = clear_text(kill_switch)
+            if !cleared.ok { return uncertain(mut receipt, cleared.detail) }
+        }
+    }
     let outcome = if kill_switch.is_tripped() {
         refused("kill switch tripped")
     } else if action is .Wait { ms, until_text } {
@@ -156,14 +224,16 @@ priv fn verify_step(
     }
     if action is .TypeText { submit, .. } {
         if submit && outcome.ok {
-            let .Some(typed) = fresh_target(action, node, tree, mut receipt) else {
-                return uncertain(mut receipt, STALE_TARGET)
-            }
+            let observed = fresh_target(action, node, tree, mut receipt)
+            if kill_switch.is_tripped() { return uncertain(mut receipt, "kill switch tripped") }
+            let .Some(typed) = observed else { return uncertain(mut receipt, STALE_TARGET) }
             digest = engine.tree_digest(typed)
             pre_frame = frame()
             receipt.pre_hash = "${digest}:${pre_frame}"
             receipt.post_hash = receipt.pre_hash.clone()
-            if kill_switch.is_tripped() || (mode == .Drive && !engine.same_element(node, focused_node(typed))) {
+            if kill_switch.is_tripped() {
+                outcome = refused("kill switch tripped")
+            } else if mode == .Drive && !engine.same_element(node, focused_node(typed)) {
                 outcome = refused(STALE_TARGET)
             } else {
                 outcome = try {
@@ -181,7 +251,7 @@ priv fn verify_step(
         outcome = uncertain(mut receipt, STALE_TARGET)
     } else if outcome.ok {
         let expected: Option<str> = match action {
-            .TypeText { text, .. } => if !text.is_empty() { .Some(text.clone()) } else { .None },
+            .TypeText { text, submit, .. } => if !submit && !text.is_empty() { .Some(text.clone()) } else { .None },
             .Paste { text, .. } => if !text.is_empty() { .Some(text.clone()) } else { .None },
             _ => .None,
         }

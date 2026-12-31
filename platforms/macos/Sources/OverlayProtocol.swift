@@ -12,6 +12,40 @@ struct WireRect: Codable, Equatable {
     var h: UInt32
 }
 
+enum AnnotationKind: String, Codable {
+    case circle, arrow, box, text
+}
+
+struct Annotation: Codable, Equatable {
+    var kind: AnnotationKind
+    var rect: WireRect?
+    var from: WirePoint?
+    var to: WirePoint?
+    var point: WirePoint?
+    var text: String?
+    var color = "#7b86eb"
+    var bgColor = "#111827cc"
+
+    enum CodingKeys: String, CodingKey {
+        case kind, rect, from, to, point, text, color
+        case bgColor = "bg_color"
+    }
+}
+
+extension Annotation {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(kind: try c.decode(AnnotationKind.self, forKey: .kind))
+        rect = try c.decodeIfPresent(WireRect.self, forKey: .rect)
+        from = try c.decodeIfPresent(WirePoint.self, forKey: .from)
+        to = try c.decodeIfPresent(WirePoint.self, forKey: .to)
+        point = try c.decodeIfPresent(WirePoint.self, forKey: .point)
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        color = try c.decodeIfPresent(String.self, forKey: .color) ?? color
+        bgColor = try c.decodeIfPresent(String.self, forKey: .bgColor) ?? bgColor
+    }
+}
+
 enum OverlayPhase: String, Codable {
     case observing, thinking, acting
     case skillReplay = "skill_replay"
@@ -83,6 +117,8 @@ enum OverlayCommand: Codable, Equatable {
     case dismiss
     case voiceState(VoiceState, audioLevel: UInt8?)
     case guide(display: WireRect, step: GuideStep)
+    case annotate(display: WireRect, items: [Annotation], ttlMs: UInt32 = 4000)
+    case clearAnnotations
     case hide
     case quit
 
@@ -91,6 +127,8 @@ enum OverlayCommand: Codable, Equatable {
         case clickRipple = "click_ripple"
         case elapsedMs = "elapsed_ms"
         case audioLevel = "audio_level"
+        case items
+        case ttlMs = "ttl_ms"
     }
 
     init(from decoder: Decoder) throws {
@@ -122,6 +160,13 @@ enum OverlayCommand: Codable, Equatable {
             self = .guide(
                 display: try c.decode(WireRect.self, forKey: .display),
                 step: try c.decode(GuideStep.self, forKey: .step))
+        case "annotate":
+            self = .annotate(
+                display: try c.decode(WireRect.self, forKey: .display),
+                items: try c.decode([Annotation].self, forKey: .items),
+                ttlMs: try c.decodeIfPresent(UInt32.self, forKey: .ttlMs) ?? 4000)
+        case "clear_annotations":
+            self = .clearAnnotations
         case "hide":
             self = .hide
         case "quit":
@@ -159,6 +204,13 @@ enum OverlayCommand: Codable, Equatable {
             try c.encode("guide", forKey: .type)
             try c.encode(display, forKey: .display)
             try c.encode(step, forKey: .step)
+        case .annotate(let display, let items, let ttlMs):
+            try c.encode("annotate", forKey: .type)
+            try c.encode(display, forKey: .display)
+            try c.encode(items, forKey: .items)
+            try c.encode(ttlMs, forKey: .ttlMs)
+        case .clearAnnotations:
+            try c.encode("clear_annotations", forKey: .type)
         case .hide:
             try c.encode("hide", forKey: .type)
         case .quit:

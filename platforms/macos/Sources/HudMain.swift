@@ -22,6 +22,24 @@ struct ShiftChord {
     }
 }
 
+struct DoubleEscDetector {
+    static let window: TimeInterval = 0.4
+    private var last: TimeInterval?
+
+    mutating func onKeyDown(keyCode: Int, at time: TimeInterval) -> Bool {
+        guard keyCode == kVK_Escape else {
+            last = nil
+            return false
+        }
+        if let previous = last, time >= previous, time <= previous + Self.window {
+            last = nil
+            return true
+        }
+        last = time
+        return false
+    }
+}
+
 struct MotionTracker {
     private var dx: CGFloat = 0
     private var dy: CGFloat = 0
@@ -49,6 +67,7 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let bridge = HudBridge()
     private var retry: Timer?
     private var chord = ShiftChord()
+    private var doubleEsc = DoubleEscDetector()
     private var monitors: [Any] = []
 
     init(url: URL) {
@@ -184,21 +203,34 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
 
     private func intervene(_ event: NSEvent) {
+        let source = event.cgEvent?.getIntegerValueField(.eventSourceUserData)
+        guard source != OsBridge.inputMarker else { return }
+        if event.type == .keyDown, !event.isARepeat,
+           doubleEsc.onKeyDown(keyCode: Int(event.keyCode), at: event.timestamp) {
+            stopInput(doubleEscape: true)
+            return
+        }
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         let isCstl = frontBundle.hasPrefix("dev.207studio.constellation")
         guard Self.shouldPause(running: agentRunning, ownWindow: event.window === panel,
-                               source: event.cgEvent?.getIntegerValueField(.eventSourceUserData),
+                               source: source,
                                isConstellation: isCstl) else { return }
         switch event.type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             guard motion.moved(x: event.deltaX, y: event.deltaY, at: event.timestamp) else { return }
         default: break
         }
+        stopInput(doubleEscape: false)
+    }
+
+    private func stopInput(doubleEscape: Bool) {
         agentRunning = false
         generation += 1
         InputGeneration.publish(stopped: true)
         OsBridge.releaseAllInputs()
-        web.evaluateJavaScript("window.__starfallUserIntervened && window.__starfallUserIntervened(\(generation))", completionHandler: nil)
+        let fallback = "window.__starfallUserIntervened && window.__starfallUserIntervened(\(generation))"
+        let script = doubleEscape ? "window.__starfallDoubleEsc ? window.__starfallDoubleEsc(\(generation)) : (\(fallback))" : fallback
+        web.evaluateJavaScript(script, completionHandler: nil)
     }
 
     func escapePicker() {
@@ -264,6 +296,14 @@ enum HudSelfTest {
         func check(_ passed: Bool, _ name: String) {
             if !passed { failures.append(name) }
         }
+        var escape = DoubleEscDetector()
+        check(!escape.onKeyDown(keyCode: kVK_Escape, at: 1), "single escape")
+        check(escape.onKeyDown(keyCode: kVK_Escape, at: 1.35), "double escape")
+        check(!escape.onKeyDown(keyCode: kVK_Escape, at: 1.36), "third escape starts a new pair")
+        check(!escape.onKeyDown(keyCode: kVK_Escape, at: 1.86), "late escape")
+        check(!escape.onKeyDown(keyCode: kVK_Return, at: 1.9), "other key resets escape")
+        check(!escape.onKeyDown(keyCode: kVK_Escape, at: 2), "interrupted escape pair")
+        check(escape.onKeyDown(keyCode: kVK_Escape, at: 2.4), "escape window inclusive")
         let left = ShiftChord.leftMask
         let both = left | ShiftChord.rightMask
         var chord = ShiftChord()

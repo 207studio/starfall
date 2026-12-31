@@ -43,8 +43,14 @@ struct Stage {
     static let rippleTime = 0.34
     static let fadeTime = 0.09
 
-    private(set) var visible = false
-    private(set) var screen = CGRect.zero
+    private(set) var starVisible = false
+    private var starScreen = CGRect.zero
+    private(set) var annotations: [Annotation] = []
+    private(set) var annotationsSince: Double?
+    private(set) var annotationsTtl = 0.0
+    private(set) var annotationScreen = CGRect.zero
+    var visible: Bool { starVisible || !annotations.isEmpty }
+    var screen: CGRect { starVisible ? starScreen : annotationScreen }
     private(set) var phase = OverlayPhase.observing
     private(set) var label = ""
     private(set) var target: CGRect?
@@ -60,11 +66,21 @@ struct Stage {
     private var glideSince = 0.0
     private var roused = 0.0
 
-    var shown: Bool { visible && fadingSince == nil }
+    var shown: Bool { starVisible && fadingSince == nil }
 
     mutating func apply(_ command: OverlayCommand, now: Double, desktop: Desktop) {
-        roused = now
         switch command {
+        case .annotate(let display, let items, let ttlMs):
+            clearAnnotations()
+            guard !items.isEmpty else { return }
+            annotationScreen = desktop.screen(for: [CGRect(display).center])
+            annotations = items
+            annotationsSince = now
+            annotationsTtl = Double(ttlMs) / 1000
+            return
+        case .clearAnnotations:
+            clearAnnotations()
+            return
         case .show(let show):
             let cursor = show.cursor.map(CGPoint.init)
             let goal = show.target.map { CGRect($0) }
@@ -83,6 +99,7 @@ struct Stage {
             appear(on: desktop.screen(for: [tip, bounds?.center]), tip: tip, glide: false, now: now)
             clearSession()
         case .dismiss:
+            clearAnnotations()
             if shown { fadingSince = now }
             voice = .idle
         case .voiceState(let state, let audio):
@@ -105,6 +122,22 @@ struct Stage {
             conceal()
             quitting = true
         }
+        roused = now
+    }
+
+    private mutating func clearAnnotations() {
+        annotations = []
+        annotationsSince = nil
+        annotationsTtl = 0
+        annotationScreen = .zero
+    }
+
+    var separateAnnotations: Stage? {
+        guard !annotations.isEmpty, annotationScreen != screen else { return nil }
+        var copy = self
+        copy.starVisible = false
+        copy.fadingSince = nil
+        return copy
     }
 
     private mutating func appear(on next: CGRect, tip: CGPoint, glide: Bool, now: Double) {
@@ -115,8 +148,8 @@ struct Stage {
         from = glide && shown && next == screen ? position(at: now) : held
         to = held
         glideSince = now
-        screen = next
-        visible = true
+        starScreen = next
+        starVisible = true
         fadingSince = nil
     }
 
@@ -129,14 +162,20 @@ struct Stage {
     }
 
     private mutating func conceal() {
-        visible = false
+        starVisible = false
+        clearAnnotations()
         fadingSince = nil
         voice = .idle
         clearSession()
     }
 
     mutating func settle(now: Double) {
-        if let since = fadingSince, now - since >= Stage.fadeTime { conceal() }
+        if let since = annotationsSince, annotationsTtl > 0, now - since >= annotationsTtl { clearAnnotations() }
+        if let since = fadingSince, now - since >= Stage.fadeTime {
+            starVisible = false
+            fadingSince = nil
+            clearSession()
+        }
     }
 
     func position(at now: Double) -> CGPoint {
@@ -152,7 +191,8 @@ struct Stage {
     }
 
     func needsAnimation(at now: Double) -> Bool {
-        guard visible else { return false }
+        if annotationsSince != nil && annotationsTtl > 0 { return true }
+        guard starVisible else { return false }
         if fadingSince != nil { return true }
         if voice == .listening || voice == .thinking || voice == .speaking { return true }
         return now - roused < Stage.restAfter
@@ -164,6 +204,12 @@ struct Stage {
 }
 
 enum Palette {
+    static func parseHex(_ raw: String, fallback: CGColor) -> CGColor {
+        guard raw.first == "#", raw.count == 7 || raw.count == 9,
+              raw.dropFirst().allSatisfy(\.isHexDigit), let value = UInt32(raw.dropFirst(), radix: 16) else { return fallback }
+        return raw.count == 7 ? hex(value) : hex(value >> 8, CGFloat(value & 255) / 255)
+    }
+
     static func hex(_ value: UInt32, _ alpha: CGFloat = 1) -> CGColor {
         CGColor(
             srgbRed: CGFloat((value >> 16) & 0xff) / 255,
@@ -238,6 +284,10 @@ enum CardPlacement {
 
 final class StarRenderer {
     let root = CALayer()
+    let annotationsLayer = CALayer()
+    private let starGroup = CALayer()
+    private var renderedItems: [Annotation] = []
+    private var renderedScreen = CGRect.zero
     private let halo = CAShapeLayer()
     private let outline = CAShapeLayer()
     private let ripple = CAShapeLayer()
@@ -248,11 +298,13 @@ final class StarRenderer {
 
     init() {
         root.isGeometryFlipped = true
+        root.addSublayer(annotationsLayer)
+        root.addSublayer(starGroup)
         for layer in [outline, halo, ripple] + voiceRings + [star] {
             layer.fillColor = nil
-            root.addSublayer(layer)
+            starGroup.addSublayer(layer)
         }
-        root.addSublayer(card)
+        starGroup.addSublayer(card)
         star.path = StarShape.path
         star.strokeColor = Palette.hex(0xffffff)
         star.lineWidth = 1.8
@@ -274,9 +326,19 @@ final class StarRenderer {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        root.opacity = Float(stage.opacity(at: now))
+        starGroup.opacity = Float(stage.opacity(at: now))
+        starGroup.isHidden = !stage.starVisible
+        starGroup.frame = root.bounds
         root.isHidden = !stage.visible
-        guard stage.visible else { return }
+        let items = stage.annotationScreen == stage.screen ? stage.annotations : []
+        if items != renderedItems || renderedScreen != stage.screen || annotationsLayer.contentsScale != scale {
+            renderedItems = items
+            renderedScreen = stage.screen
+            annotationsLayer.contentsScale = scale
+            annotationsLayer.frame = CGRect(origin: .zero, size: stage.screen.size)
+            annotationsLayer.sublayers = items.compactMap { annotation($0, screen: stage.screen, scale: scale) }
+        }
+        guard stage.starVisible else { return }
         let origin = stage.screen.origin
         func local(_ r: CGRect) -> CGRect { r.offsetBy(dx: -origin.x, dy: -origin.y) }
         let absolute = stage.position(at: now)
@@ -359,6 +421,78 @@ final class StarRenderer {
                 title: stage.label, hint: "", progress: nil,
                 anchor: starRect, star: starRect, bounds: bounds, scale: scale)
         }
+    }
+
+    private func annotation(_ item: Annotation, screen: CGRect, scale: CGFloat) -> CALayer? {
+        func local(_ p: WirePoint) -> CGPoint { CGPoint(x: CGFloat(p.x) - screen.minX, y: CGFloat(p.y) - screen.minY) }
+        let rect = item.rect.map { CGRect($0).offsetBy(dx: -screen.minX, dy: -screen.minY) }
+        let color = Palette.parseHex(item.color, fallback: Palette.periwinkle)
+        let shape = CAShapeLayer()
+        shape.contentsScale = scale
+        shape.strokeColor = color
+        shape.fillColor = nil
+        shape.lineWidth = 3
+        switch item.kind {
+        case .circle:
+            guard let area = rect ?? item.point.map({ p in
+                let center = local(p)
+                return CGRect(x: center.x - 28, y: center.y - 28, width: 56, height: 56)
+            }), !area.isEmpty else { return nil }
+            shape.path = CGPath(ellipseIn: area, transform: nil)
+            shape.shadowColor = color
+            shape.shadowOffset = .zero
+            shape.shadowOpacity = 0.9
+            shape.shadowRadius = 6
+        case .box:
+            guard let rect, !rect.isEmpty else { return nil }
+            shape.path = CGPath(roundedRect: rect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+            shape.fillColor = color.copy(alpha: 0.12)
+        case .arrow:
+            guard let a = item.from.map(local), let b = item.to.map(local) else { return nil }
+            let distance = hypot(b.x - a.x, b.y - a.y)
+            guard distance > 0 else { return nil }
+            let length = min(15, distance * 0.8)
+            let dx = (b.x - a.x) / distance * length, dy = (b.y - a.y) / distance * length
+            let base = CGPoint(x: b.x - dx, y: b.y - dy)
+            let line = CGMutablePath()
+            line.move(to: a)
+            line.addLine(to: base)
+            shape.path = line
+            shape.lineWidth = 3.5
+            shape.lineCap = .round
+            let triangle = CGMutablePath()
+            triangle.move(to: b)
+            triangle.addLine(to: CGPoint(x: base.x - dy * 0.5, y: base.y + dx * 0.5))
+            triangle.addLine(to: CGPoint(x: base.x + dy * 0.5, y: base.y - dx * 0.5))
+            triangle.closeSubpath()
+            let head = CAShapeLayer()
+            head.contentsScale = scale
+            head.path = triangle
+            head.fillColor = color
+            shape.addSublayer(head)
+        case .text:
+            guard let p = item.point.map(local) ?? rect?.origin, let text = item.text, !text.isEmpty else { return nil }
+            let value = NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.white,
+            ])
+            let width = min(screen.width, ceil(value.size().width) + 26)
+            let height = min(screen.height, ceil(value.size().height) + 14)
+            let pill = CALayer()
+            pill.frame = CGRect(x: min(max(0, p.x), screen.width - width), y: min(max(0, p.y), screen.height - height),
+                                width: width, height: height)
+            pill.cornerRadius = height / 2
+            pill.borderColor = color
+            pill.borderWidth = 1.5
+            pill.backgroundColor = Palette.parseHex(item.bgColor, fallback: Palette.hex(0x111827, 0.8))
+            let label = CATextLayer()
+            label.contentsScale = scale
+            label.string = value
+            label.truncationMode = .end
+            label.frame = pill.bounds.insetBy(dx: 12, dy: 6)
+            pill.addSublayer(label)
+            return pill
+        }
+        return shape
     }
 
     private func layoutCard(title: String, hint: String, progress: String?, anchor: CGRect, star: CGRect, bounds: CGRect, scale: CGFloat) {

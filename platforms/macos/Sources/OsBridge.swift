@@ -61,6 +61,136 @@ struct ExecOutcome: Codable, Equatable {
 
 final class ReplyBox<T>: @unchecked Sendable { var value: T? }
 
+@available(macOS 13.0, *)
+final class LiveFrameStream: NSObject, SCStreamOutput, SCStreamDelegate {
+    struct Frame {
+        let image: CGImage
+        let bounds: CGRect
+        let hash: String
+        let seq: UInt64
+        let timestamp: TimeInterval
+
+        func digest(in window: CGRect) -> String {
+            guard !window.isEmpty, bounds.contains(window), window != bounds else { return hash }
+            let sx = CGFloat(image.width) / bounds.width, sy = CGFloat(image.height) / bounds.height
+            let pixels = CGRect(x: (window.minX - bounds.minX) * sx, y: (window.minY - bounds.minY) * sy,
+                                width: window.width * sx, height: window.height * sy).integral
+            return image.cropping(to: pixels).flatMap(OsBridge.frameHash) ?? hash
+        }
+    }
+
+    static let shared = LiveFrameStream()
+    private let queue = DispatchQueue(label: "starfall.frames", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let condition = NSCondition()
+    private let lock = NSLock()
+    private var latest: Frame?
+    private var sequence: UInt64 = 0
+    private var stream: SCStream?
+    private var starting = false
+    private var bounds = CGRect.zero
+
+    private func fresh(after seq: UInt64) -> Frame? {
+        lock.withLock {
+            guard let latest, latest.seq > seq, Date().timeIntervalSince1970 - latest.timestamp < 1.5 else { return nil }
+            return latest
+        }
+    }
+
+    func latestFrame(waitMs: Double, after seq: UInt64 = 0) -> Frame? {
+        if let frame = fresh(after: seq) { return frame }
+        let end = Date(timeIntervalSinceNow: waitMs / 1000)
+        condition.lock()
+        defer { condition.unlock() }
+        if stream == nil && !starting && seq == 0 {
+            guard CGPreflightScreenCaptureAccess() else { return nil }
+            starting = true
+            queue.async { self.start() }
+        }
+        while starting || stream != nil {
+            if let frame = fresh(after: seq) { return frame }
+            if !condition.wait(until: end) { break }
+        }
+        return fresh(after: seq)
+    }
+
+    private func start() {
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, _ in
+            guard let content, let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }),
+                  !display.frame.isEmpty else {
+                self.reset(nil)
+                return
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: OsBridge.excludedWindows(content))
+            let config = SCStreamConfiguration()
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+            config.queueDepth = 3
+            config.showsCursor = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.width = max(1, min(1920, Int(display.frame.width)))
+            config.height = max(1, Int((display.frame.height * CGFloat(config.width) / display.frame.width).rounded()))
+            let next = SCStream(filter: filter, configuration: config, delegate: self)
+            do {
+                try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
+            } catch {
+                self.reset(nil)
+                return
+            }
+            self.condition.withLock {
+                self.stream = next
+                self.bounds = display.frame
+                self.starting = false
+            }
+            next.startCapture { error in
+                if error != nil { self.reset(next) }
+            }
+        }
+    }
+
+    private func reset(_ stopped: SCStream?) {
+        condition.withLock {
+            guard stream === stopped else { return }
+            stream = nil
+            starting = false
+            lock.withLock { latest = nil }
+            condition.broadcast()
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        reset(stream)
+    }
+
+    static func copyImage(_ buffer: CVPixelBuffer) -> CGImage? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let stride = CVPixelBufferGetBytesPerRow(buffer), height = CVPixelBufferGetHeight(buffer)
+        let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+        guard let source = CVPixelBufferGetBaseAddress(buffer),
+              let context = CGContext(data: nil, width: CVPixelBufferGetWidth(buffer), height: height,
+                                      bitsPerComponent: 8, bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: info), let data = context.data else { return nil }
+        memcpy(data, source, stride * height)
+        return context.makeImage()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              attachments.first?[.status] as? Int == SCFrameStatus.complete.rawValue,
+              let buffer = sampleBuffer.imageBuffer, let image = Self.copyImage(buffer),
+              let hash = OsBridge.frameHash(image) else { return }
+        condition.withLock {
+            guard self.stream === stream else { return }
+            lock.withLock {
+                sequence &+= 1
+                latest = Frame(image: image, bounds: bounds, hash: hash, seq: sequence, timestamp: Date().timeIntervalSince1970)
+            }
+            condition.broadcast()
+        }
+    }
+}
+
 enum OsBridge {
     static let inputMarker: Int64 = 0x5354415246414C4C
     static let commands = ["permissions", "observe", "open-app"]
@@ -561,16 +691,20 @@ extension OsBridge {
         return context.makeImage()
     }
 
+    static func excludedWindows(_ content: SCShareableContent, ownPID: pid_t = getpid()) -> [SCWindow] {
+        let windows = visibleWindows()
+        let listed = Set(windows.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }).subtracting(captureIDs(windows, ownPID: ownPID))
+        return content.windows.filter { window in
+            listed.contains(window.windowID) || window.owningApplication.map { isOverlay(pid: $0.processID, name: $0.applicationName, ownPID: ownPID) } == true
+        }
+    }
+
     @available(macOS 14.0, *)
     private static func screenshot(_ rect: CGRect, nominal: Bool, deadline: DispatchTime, ownPID: pid_t = getpid()) -> CGImage? {
         guard let content: SCShareableContent = bounded(until: deadline, { reply in
             SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, _ in reply(content) }
         }) else { return nil }
-        let windows = visibleWindows()
-        let listed = Set(windows.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }).subtracting(captureIDs(windows, ownPID: ownPID))
-        let excluded = content.windows.filter { window in
-            listed.contains(window.windowID) || window.owningApplication.map { isOverlay(pid: $0.processID, name: $0.applicationName, ownPID: ownPID) } == true
-        }
+        let excluded = excludedWindows(content, ownPID: ownPID)
         var pieces: [(image: CGImage, area: CGRect)] = []
         var scale: CGFloat = 1
         for display in content.displays {
@@ -630,10 +764,11 @@ extension OsBridge {
         return (true, source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })
     }
 
-    static func capture(_ rect: CGRect, nominal: Bool = false, timeout: Double = 5) -> CGImage? {
+    static func capture(_ rect: CGRect, nominal: Bool = false, timeout: Double = 5, inProcess: Bool = false) -> CGImage? {
         guard CGPreflightScreenCaptureAccess(), !rect.isEmpty else { return nil }
         if #available(macOS 14.0, *) {
             let deadline = DispatchTime.now() + timeout
+            if inProcess { return screenshot(rect, nominal: nominal, deadline: deadline) }
             let result = grab(rect, nominal: nominal, deadline: deadline)
             return result.ran ? result.image : screenshot(rect, nominal: nominal, deadline: deadline)
         }

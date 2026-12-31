@@ -24,6 +24,7 @@ enum ProtocolTests {
         roundtrips()
         rejections()
         stage()
+        annotations()
         cards()
         print(failures == 0 ? "protocol tests: ok" : "protocol tests: \(failures) failed")
         exit(failures == 0 ? 0 : 1)
@@ -31,6 +32,8 @@ enum ProtocolTests {
 
     static func roundtrips() {
         let wires = [
+            #"{"type":"clear_annotations"}"#,
+            ##"{"type":"annotate","display":{"x":0,"y":0,"w":640,"h":400},"items":[{"kind":"circle","point":{"x":80,"y":60},"color":"#ff0000","bg_color":"#000000ff"}],"ttl_ms":500}"##,
             #"{"type":"show","display":{"x":0,"y":0,"w":1920,"h":1080},"click_ripple":false,"phase":"observing","label":"","elapsed_ms":0}"#,
             #"{"type":"show","display":{"x":-1920,"y":0,"w":1920,"h":1080},"window":{"x":1,"y":2,"w":3,"h":4},"target":{"x":5,"y":6,"w":7,"h":8},"cursor":{"x":9,"y":10},"click_ripple":true,"gaze":{"x":11,"y":12},"phase":"skill_replay","label":"go","elapsed_ms":42}"#,
             #"{"type":"summon"}"#,
@@ -67,6 +70,7 @@ enum ProtocolTests {
             #"{"type":"voice_state","state":"guiding"}"#,
             #"{"type":"voice_state","state":"idle","audio_level":256}"#,
             #"{"type":"guide","display":{"x":0,"y":0,"w":1,"h":1}}"#,
+            #"{"type":"annotate","display":{"x":0,"y":0,"w":1,"h":1},"items":[{"kind":"oval"}]}"#,
         ] {
             expect(OverlayCommand.parse(bad) == nil, "reject \(bad)")
         }
@@ -93,6 +97,54 @@ enum ProtocolTests {
         expect(stage.position(at: 10) == desktop.pointer, "summon defaults to the pointer")
         stage.apply(.hide, now: 11, desktop: desktop)
         expect(!stage.visible && !stage.needsAnimation(at: 11), "hide is immediate")
+    }
+
+    static func annotations() {
+        let wire = #"{"type":"annotate","display":{"x":-640,"y":0,"w":640,"h":400},"items":[{"kind":"circle","rect":{"x":-620,"y":20,"w":60,"h":40}},{"kind":"arrow","from":{"x":-500,"y":60},"to":{"x":-400,"y":30}},{"kind":"box","rect":{"x":-390,"y":40,"w":80,"h":50}},{"kind":"text","rect":{"x":-5,"y":390,"w":2,"h":2},"text":"Save"}]}"#
+        guard let command = OverlayCommand.parse(wire), case .annotate(let display, let items, let ttl) = command,
+              let encoded = try? command.wire() else { return expect(false, "parse annotations") }
+        expect(OverlayCommand.parse(encoded) == command && ttl == 4000 && items.map(\.kind) == [.circle, .arrow, .box, .text], "annotation roundtrip")
+        expect(items.allSatisfy { $0.color == "#7b86eb" && $0.bgColor == "#111827cc" }, "default colors")
+        expect(Palette.parseHex("#7B86EB", fallback: Palette.ink) == Palette.periwinkle, "hex rgb")
+        expect(Palette.parseHex("#111827cc", fallback: Palette.ink) == Palette.hex(0x111827, 0.8), "hex rgba")
+        expect(Palette.parseHex("#-12345", fallback: Palette.ink) == Palette.ink, "invalid hex")
+        let main = CGRect(x: 0, y: 0, width: 640, height: 400)
+        let desktop = Desktop(screens: [main, CGRect(display)], pointer: CGPoint(x: 50, y: 60))
+        var stage = Stage()
+        stage.apply(command, now: 1, desktop: desktop)
+        let renderer = StarRenderer()
+        renderer.root.frame = main
+        renderer.draw(stage, now: 1, scale: 2)
+        let layers = renderer.annotationsLayer.sublayers ?? []
+        expect(!stage.starVisible && stage.screen == CGRect(display) && layers.count == 4, "annotations only")
+        if layers.count == 4 {
+            expect((layers[0] as? CAShapeLayer)?.path?.boundingBox == CGRect(x: 20, y: 20, width: 60, height: 40), "local ellipse")
+            expect(layers[1].sublayers?.first is CAShapeLayer && (layers[2] as? CAShapeLayer)?.fillColor?.alpha == 0.12, "arrowhead and box")
+            expect(main.contains(layers[3].frame) && layers[3].sublayers?.first is CATextLayer, "clamped text")
+        }
+        var cleared = stage
+        cleared.apply(.clearAnnotations, now: 2, desktop: desktop)
+        renderer.draw(cleared, now: 2, scale: 2)
+        expect(renderer.root.isHidden && renderer.annotationsLayer.sublayers?.isEmpty != false, "clear removes rendered annotations")
+        renderer.draw(stage, now: 3, scale: 2)
+        expect(renderer.annotationsLayer.sublayers?.count == 4, "redraw after clearing")
+        stage.settle(now: 4.999)
+        expect(stage.visible && stage.needsAnimation(at: 5), "finite annotations schedule expiration")
+        stage.settle(now: 5)
+        expect(!stage.visible && stage.annotations.isEmpty && !stage.needsAnimation(at: 5), "ttl expiry")
+        stage.apply(.annotate(display: display, items: items, ttlMs: 0), now: 6, desktop: desktop)
+        stage.settle(now: 100)
+        expect(stage.visible && !stage.needsAnimation(at: 100), "persistent annotations rest")
+        stage.apply(.summon(display: nil, at: nil), now: 101, desktop: desktop)
+        stage.apply(command, now: 102, desktop: desktop)
+        expect(stage.screen == main && stage.separateAnnotations?.screen == CGRect(display), "independent screens")
+        stage.settle(now: 106)
+        expect(stage.shown && stage.position(at: 106) == desktop.pointer && stage.annotations.isEmpty, "star survives expiry")
+        for action in [OverlayCommand.clearAnnotations, .dismiss, .hide, .quit] {
+            stage.apply(command, now: 107, desktop: desktop)
+            stage.apply(action, now: 108, desktop: desktop)
+            expect(stage.annotations.isEmpty && stage.shown == (action == .clearAnnotations), "clear \(action)")
+        }
     }
 
     static func cards() {

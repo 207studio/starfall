@@ -1,8 +1,10 @@
 import AppKit
+import Accelerate
 import ApplicationServices
 import AVFoundation
 import ImageIO
 import ScreenCaptureKit
+import Speech
 import UniformTypeIdentifiers
 
 struct BridgeFailure: Encodable {
@@ -19,11 +21,198 @@ struct CaptureFrame: Encodable {
     var content_hash: String
 }
 
+struct FrameChange: Encodable {
+    let changed: Bool
+    let content_hash: String
+    let elapsed_ms: UInt64
+    let seq: UInt64
+}
+
 struct AudioCaps: Encodable {
     var mic_available: Bool
     var loopback_available: Bool
     var local_stt_ready: Bool
     var note: String
+}
+
+struct AudioSegment: Encodable {
+    let source = "mic"
+    let started_at_ms: Int64
+    let ended_at_ms: Int64
+    let text: String
+}
+
+struct AudioPoll: Encodable {
+    var audio_level: UInt8 = 0
+    var running = false
+    var segments: [AudioSegment] = []
+
+    mutating func append(_ segment: AudioSegment) {
+        if segments.count == 64 { segments.removeFirst() }
+        segments.append(segment)
+    }
+
+    mutating func drain() -> AudioPoll {
+        defer { segments.removeAll() }
+        return self
+    }
+}
+
+final class LiveAudioStream {
+    private final class Utterance {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        let start: Int64
+        var end: Int64
+        var text = ""
+        var task: SFSpeechRecognitionTask?
+
+        init(at time: Int64, local: Bool) {
+            start = time
+            end = time
+            request.shouldReportPartialResults = true
+            request.requiresOnDeviceRecognition = local
+        }
+    }
+
+    static let shared = LiveAudioStream()
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "starfall.speech", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let slots = DispatchSemaphore(value: 4)
+    private var state = AudioPoll()
+    private var engine: AVAudioEngine?
+    private var current: Utterance?
+    private var pending: [Utterance] = []
+
+    func poll() -> AudioPoll {
+        let running = engine?.isRunning == true
+        return lock.withLock {
+            state.running = running
+            if !running { state.audio_level = 0 }
+            return state.drain()
+        }
+    }
+
+    private func authorized() -> Bool {
+        let mic = AVCaptureDevice.authorizationStatus(for: .audio)
+        if mic == .notDetermined {
+            let allowed: Bool? = OsBridge.bounded(until: .now() + 60) { reply in
+                AVCaptureDevice.requestAccess(for: .audio) { reply($0) }
+            }
+            guard allowed == true else { return false }
+        } else if mic != .authorized { return false }
+        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+            let allowed: Bool? = OsBridge.bounded(until: .now() + 60) { reply in
+                SFSpeechRecognizer.requestAuthorization { reply($0 == .authorized) }
+            }
+            return allowed == true
+        }
+        return SFSpeechRecognizer.authorizationStatus() == .authorized
+    }
+
+    func start() -> BridgeResponse {
+        if engine?.isRunning == true { return BridgeOps.outcome(true, "ax_action", "audio started") }
+        if engine != nil { stop() }
+        guard authorized() else { return BridgeOps.failure("permission_denied", "microphone and speech recognition permission required") }
+        guard AVCaptureDevice.default(for: .audio) != nil else { return BridgeOps.failure("failed", "microphone unavailable") }
+        guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else {
+            return BridgeOps.failure("failed", "speech recognition unavailable")
+        }
+        let audio = AVAudioEngine()
+        let input = audio.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0, format.commonFormat == .pcmFormatFloat32 else {
+            return BridgeOps.failure("failed", "microphone format unavailable")
+        }
+        queue.sync { engine = audio }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self, weak audio] buffer, _ in
+            guard let self, let audio, self.slots.wait(timeout: .now()) == .success else { return }
+            let time = Int64(Date().timeIntervalSince1970 * 1000)
+            self.queue.async {
+                defer { self.slots.signal() }
+                guard audio === self.engine else { return }
+                self.consume(buffer, at: time, recognizer: recognizer)
+            }
+        }
+        do {
+            audio.prepare()
+            try audio.start()
+        } catch {
+            stop()
+            return BridgeOps.failure("failed", "microphone engine failed to start")
+        }
+        return BridgeOps.outcome(true, "ax_action", "audio started")
+    }
+
+    func stop() {
+        if let audio = engine {
+            audio.inputNode.removeTap(onBus: 0)
+            audio.stop()
+        }
+        queue.sync {
+            engine = nil
+            current?.request.endAudio()
+            current = nil
+            for item in pending { item.task?.cancel() }
+            pending.removeAll()
+            lock.withLock { state = AudioPoll() }
+        }
+    }
+
+    static func level(_ buffer: AVAudioPCMBuffer) -> UInt8 {
+        guard let samples = buffer.floatChannelData, buffer.frameLength > 0 else { return 0 }
+        var energy: Float = 0
+        for channel in 0..<Int(buffer.format.channelCount) {
+            var rms: Float = 0
+            vDSP_rmsqv(samples[channel], vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
+            energy += rms * rms
+        }
+        let rms = sqrt(energy / Float(buffer.format.channelCount))
+        guard rms.isFinite, rms > 0 else { return 0 }
+        return UInt8(min(100, max(0, (60 + 20 * log10(rms)) * 100 / 60)))
+    }
+
+    private func consume(_ buffer: AVAudioPCMBuffer, at time: Int64, recognizer: SFSpeechRecognizer) {
+        let level = Self.level(buffer)
+        lock.withLock { state.audio_level = level }
+        let voiced = level >= 30
+        if current == nil && voiced {
+            let item = Utterance(at: time, local: recognizer.supportsOnDeviceRecognition)
+            current = item
+            pending.append(item)
+            item.task = recognizer.recognitionTask(with: item.request) { [weak self, weak item] result, error in
+                guard let self, let item else { return }
+                self.queue.async {
+                    if let result { item.text = result.bestTranscription.formattedString }
+                    if result?.isFinal == true || error != nil { self.finish(item) }
+                }
+            }
+        }
+        guard let item = current else { return }
+        if voiced { item.end = time }
+        item.request.append(buffer)
+        if time - item.end >= 500 || time - item.start >= 50_000 {
+            current = nil
+            item.request.endAudio()
+            queue.asyncAfter(deadline: .now() + 1.5) { [weak item] in
+                guard let item else { return }
+                self.finish(item)
+            }
+        }
+    }
+
+    private func finish(_ item: Utterance) {
+        guard let index = pending.firstIndex(where: { $0 === item }) else { return }
+        pending.remove(at: index)
+        if current === item {
+            current = nil
+            item.request.endAudio()
+        }
+        item.task?.cancel()
+        let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let segment = AudioSegment(started_at_ms: item.start, ended_at_ms: max(item.start, item.end), text: text)
+        lock.withLock { state.append(segment) }
+    }
 }
 
 struct CursorPoint: Encodable {
@@ -80,6 +269,12 @@ struct BridgeRequest {
 
     func button() -> MouseButton? {
         args["button"] == nil ? MouseButton.named["left"] : string("button").flatMap { MouseButton.named[$0] }
+    }
+
+    func speed(default fallback: String? = nil) -> String? {
+        guard args["speed"] != nil else { return fallback }
+        guard let speed = string("speed"), Input.speeds[speed] != nil else { return nil }
+        return speed
     }
 
     func modifiers() -> CGEventFlags? {
@@ -174,6 +369,10 @@ enum Keys {
 }
 
 enum Input {
+    static let speeds: [String: (duration: Double, steps: Int, dragDelay: useconds_t)] = [
+        "instant": (0, 0, 8_000), "fast": (0.07, 8, 6_000),
+        "normal": (0.16, 16, 10_000), "slow": (0.32, 28, 14_000),
+    ]
     static var generation = InputGeneration.read
     static var dispatch: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
     static var started: UInt64 = 0
@@ -187,20 +386,41 @@ enum Input {
         started = now
     }
 
-    static func post(_ event: CGEvent?, flags: CGEventFlags = [], releasing: Bool = false) -> Bool {
+    static func post(_ event: CGEvent?, flags: CGEventFlags = [], releasing: Bool = false, delay: useconds_t = 8_000) -> Bool {
         guard let event else { return false }
         event.flags = flags.union(sticky)
         event.setIntegerValueField(.eventSourceUserData, value: OsBridge.inputMarker)
         guard releasing || active else { return false }
         dispatch(event)
-        usleep(8_000)
+        if delay > 0 { usleep(delay) }
         return true
     }
 
-    static func mouse(_ type: CGEventType, _ at: CGPoint, _ button: CGMouseButton, state: Int64 = 0, flags: CGEventFlags = []) -> Bool {
+    static func mouse(_ type: CGEventType, _ at: CGPoint, _ button: CGMouseButton, state: Int64 = 0, flags: CGEventFlags = [], delay: useconds_t = 8_000) -> Bool {
         let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: button)
         if state > 0 { event?.setIntegerValueField(.mouseEventClickState, value: state) }
-        return post(event, flags: flags)
+        return post(event, flags: flags, delay: delay)
+    }
+
+    static func glide(to: CGPoint, speed: String, button: CGMouseButton = .left) -> Bool {
+        let from = speed == "instant" ? to : CGEvent(source: nil)?.location ?? to
+        return glide(from: from, to: to, speed: speed, button: button)
+    }
+
+    static func glide(from: CGPoint, to: CGPoint, speed: String, button: CGMouseButton = .left) -> Bool {
+        guard let profile = speeds[speed], active else { return false }
+        let dx = to.x - from.x, dy = to.y - from.y
+        guard profile.steps > 0, hypot(dx, dy) >= 2 else { return mouse(.mouseMoved, to, button) && active }
+        let start = CACurrentMediaTime()
+        for step in 1...profile.steps {
+            let t = Double(step) / Double(profile.steps)
+            let remaining = start + t * profile.duration - CACurrentMediaTime()
+            if remaining > 0 { usleep(useconds_t(remaining * 1_000_000)) }
+            let k = 1 - pow(1 - t, 3)
+            let at = step == profile.steps ? to : CGPoint(x: from.x + dx * k, y: from.y + dy * k)
+            guard mouse(.mouseMoved, at, button, delay: 0), active else { return false }
+        }
+        return true
     }
 
     static func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool {
@@ -301,6 +521,7 @@ struct BridgeResponse {
 }
 
 enum BridgeOps {
+    static var cursorSpeed: String = "instant"
     static var observed: UiTreeSnapshot?
     static var elements: [BridgeElement] = []
     static var stale = false
@@ -351,24 +572,39 @@ enum BridgeOps {
         switch request.op {
         case "permissions": return respond(OsBridge.permissions(automation: CGPreflightPostEventAccess()))
         case "audio_caps": return respond(audioCaps())
+        case "audio_start":
+            if request.string("source") == "system_loopback" { return failure("unsupported", "loopback capture not yet wired") }
+            guard request.string("source") == "mic" else { return invalid("source must be mic", rung: "ax_action") }
+            return LiveAudioStream.shared.start()
+        case "audio_stop":
+            LiveAudioStream.shared.stop()
+            return outcome(true, "ax_action", "audio stopped")
+        case "audio_poll": return respond(LiveAudioStream.shared.poll())
         case "observe": return observe()
         case "cursor_pos": return cursorPosition()
         case "element_at": return elementAt(request)
         case "capture": return capture()
+        case "wait_frame_change": return waitFrameChange(request)
         case "frame_hash":
-            guard CGPreflightScreenCaptureAccess() else { return failure("permission_denied", "screen recording permission required") }
             let window = observed?.window_bounds.quartzRect ?? .zero
-            let area = window.isEmpty ? CGDisplayBounds(CGMainDisplayID()) : window
-            guard let image = OsBridge.capture(area, nominal: true),
-                  let digest = OsBridge.frameHash(image) else { return failure("failed", "fingerprint unavailable") }
+            let frame = Daemon.active ? LiveFrameStream.shared.latestFrame(waitMs: 300) : nil
+            guard frame != nil || CGPreflightScreenCaptureAccess() else { return failure("permission_denied", "screen recording permission required") }
+            guard let digest = frame?.digest(in: window) ?? pollHash(window) else {
+                return failure("failed", "fingerprint unavailable")
+            }
             return respond(CaptureFrame(width: 48, height: 30, scale_factor: 1, bytes_b64: "", content_hash: digest))
         case "reset_input":
             InputGeneration.publish(stopped: false)
             return outcome(true, "hid_coordinate", "input reset")
+        case "set_cursor_speed":
+            guard let speed = request.speed() else { return invalid("unknown cursor speed") }
+            cursorSpeed = speed
+            return outcome(true, "hid_coordinate", "cursor speed \(speed)")
         case "click": return click(request)
         case "move_cursor":
             guard let to = request.point("x", "y") else { return invalid("x and y required") }
-            return synthesize("moved") { Input.mouse(.mouseMoved, to, .left) }
+            guard let speed = request.speed(default: cursorSpeed) else { return invalid("unknown cursor speed") }
+            return synthesize("moved") { Input.glide(to: to, speed: speed) }
         case "drag": return drag(request)
         case "scroll": return scroll(request)
         case "type_text":
@@ -454,13 +690,14 @@ enum BridgeOps {
     }
 
     static func click(_ request: BridgeRequest) -> BridgeResponse {
+        guard let speed = request.speed(default: cursorSpeed) else { return invalid("unknown cursor speed") }
         guard let at = request.point("x", "y") else { return invalid("x and y required") }
         guard let kind = request.button() else { return invalid("button must be left, right or middle") }
         guard let modifiers = request.modifiers() else { return invalid("modifiers must be a list of modifier names") }
         let clicks = request.args["clicks"] == nil ? 1 : (request.number("clicks") ?? 0)
         guard clicks >= 1, clicks <= 3, clicks == clicks.rounded() else { return invalid("clicks must be 1, 2 or 3") }
         return synthesize("clicked") {
-            guard Input.mouse(.mouseMoved, at, kind.button), current(at) else { return false }
+            guard Input.glide(to: at, speed: speed, button: kind.button), current(at) else { return false }
             return Input.holding(modifiers) { flags in
                 (1...Int64(clicks)).allSatisfy { state in
                     Input.mouse(kind.down, at, kind.button, state: state, flags: flags)
@@ -480,20 +717,21 @@ enum BridgeOps {
     }
 
     static func drag(_ request: BridgeRequest) -> BridgeResponse {
+        guard let speed = request.speed(default: cursorSpeed), let profile = Input.speeds[speed] else { return invalid("unknown cursor speed") }
         guard let from = request.point("from_x", "from_y"), let to = request.point("to_x", "to_y") else {
             return invalid("from_x, from_y, to_x and to_y required")
         }
         guard let kind = request.button() else { return invalid("button must be left, right or middle") }
         guard let modifiers = request.modifiers() else { return invalid("modifiers must be a list of modifier names") }
         return synthesize("dragged") {
-            guard Input.mouse(.mouseMoved, from, kind.button), current(from) else { return false }
+            guard Input.glide(to: from, speed: speed, button: kind.button), current(from) else { return false }
             return Input.holding(modifiers) { flags in
                 guard Input.mouse(kind.down, from, kind.button, state: 1, flags: flags) else { return false }
                 usleep(50_000)
                 for step in 1...20 {
                     let t = Double(step) / 20
                     let at = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-                    guard Input.mouse(kind.dragged, at, kind.button, state: 1, flags: flags) else { return false }
+                    guard Input.mouse(kind.dragged, at, kind.button, state: 1, flags: flags, delay: profile.dragDelay) else { return false }
                 }
                 return Input.mouse(kind.up, to, kind.button, state: 1, flags: flags)
             }
@@ -585,7 +823,50 @@ enum BridgeOps {
         return outcome(ok, rung, ok ? "\(request.op) \(id)" : "\(request.op) failed with AXError \(error.rawValue)")
     }
 
+    static func pollHash(_ window: CGRect, timeout: Double = 5, inProcess: Bool = false) -> String? {
+        let area = window.isEmpty ? CGDisplayBounds(CGMainDisplayID()) : window
+        return OsBridge.capture(area, nominal: true, timeout: timeout, inProcess: inProcess).flatMap(OsBridge.frameHash)
+    }
+
+    static func waitFrameChange(_ request: BridgeRequest) -> BridgeResponse {
+        guard CGPreflightScreenCaptureAccess() else { return failure("permission_denied", "screen recording permission required") }
+        let since = request.string("since_hash")
+        guard since != nil || request.args["since_hash"] == nil else { return invalid("since_hash must be a string") }
+        guard let timeout = (request.args["timeout_ms"] ?? 400) as? NSNumber, CFGetTypeID(timeout) != CFBooleanGetTypeID() else {
+            return invalid("timeout_ms must be a number")
+        }
+        let start = CACurrentMediaTime()
+        let deadline = start + min(10000, max(0, timeout.doubleValue)) / 1000
+        func remaining() -> Double { max(0, deadline - CACurrentMediaTime()) }
+        let window = observed?.window_bounds.quartzRect ?? .zero
+        var hash: String?
+        var seq: UInt64 = 0
+        repeat {
+            let wait = seq == 0 ? min(0.5, remaining()) : remaining()
+            if Daemon.active, let frame = LiveFrameStream.shared.latestFrame(waitMs: wait * 1000, after: seq) {
+                hash = frame.digest(in: window)
+                seq = frame.seq
+            } else if hash == nil || remaining() > 0 {
+                let sample = pollHash(window, timeout: hash == nil ? 1 : min(1, remaining()), inProcess: true)
+                if Daemon.active, let frame = LiveFrameStream.shared.latestFrame(waitMs: 0) {
+                    hash = frame.digest(in: window)
+                    seq = frame.seq
+                } else if let sample {
+                    hash = sample
+                    seq = 0
+                }
+                if seq == 0 && (hash == nil || hash == since) { Thread.sleep(forTimeInterval: min(0.05, remaining())) }
+            }
+        } while (hash == nil || hash == since) && remaining() > 0
+        guard let hash else { return failure("failed", "fingerprint unavailable") }
+        return respond(FrameChange(changed: hash != since, content_hash: hash,
+                                   elapsed_ms: UInt64((CACurrentMediaTime() - start) * 1000), seq: seq))
+    }
+
     static func capture() -> BridgeResponse {
+        if Daemon.active, let frame = LiveFrameStream.shared.latestFrame(waitMs: 300) {
+            return encodeCapture(frame.image, points: frame.bounds.width)
+        }
         guard CGPreflightScreenCaptureAccess() else { return failure("permission_denied", "screen recording permission required") }
         let display = CGMainDisplayID()
         guard let image = OsBridge.capture(CGDisplayBounds(display)) else { return failure("failed", "display capture failed") }
@@ -598,9 +879,14 @@ enum BridgeOps {
         else { return failure("failed", "bitmap allocation failed") }
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let scaled = context.makeImage() else { return failure("failed", "bitmap unavailable") }
+        return encodeCapture(scaled, points: points)
+    }
+
+    static func encodeCapture(_ scaled: CGImage, points: CGFloat) -> BridgeResponse {
+        let width = scaled.width, height = scaled.height
         let data = NSMutableData()
-        guard let scaled = context.makeImage(),
-              let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
         else { return failure("failed", "encoder unavailable") }
         CGImageDestinationAddImage(destination, scaled, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return failure("failed", "encoding failed") }
@@ -622,14 +908,17 @@ enum BridgeOps {
         if blocked { notes.append("microphone access denied") }
         else if status == .notDetermined { notes.append("microphone permission not yet requested") }
         if !loopback { notes.append("system audio loopback needs macOS 13+ and Screen Recording permission") }
-        notes.append("local speech-to-text not configured")
-        return AudioCaps(mic_available: mic, loopback_available: loopback, local_stt_ready: false, note: notes.joined(separator: "; "))
+        let ready = SFSpeechRecognizer()?.isAvailable == true
+        if !ready { notes.append("speech recognition unavailable") }
+        return AudioCaps(mic_available: mic, loopback_available: loopback, local_stt_ready: ready, note: notes.joined(separator: "; "))
     }
 }
 
 enum Daemon {
-    static func reply(to line: String) -> (response: BridgeResponse, quit: Bool) {
-        guard let request = BridgeRequest.parse(Data(line.utf8)) else {
+    private(set) static var active = false
+
+    static func reply(to request: BridgeRequest?) -> (response: BridgeResponse, quit: Bool) {
+        guard let request else {
             return (BridgeOps.failure("invalid_request", #"expected {"op":"...","args":{...}}"#), false)
         }
         if request.op == "quit" { return (BridgeResponse(json: #"{"ok":true}"#, ok: true), true) }
@@ -637,14 +926,23 @@ enum Daemon {
     }
 
     static func run() -> Never {
+        active = true
         let loop = CFRunLoopGetMain()
         Thread.detachNewThread {
             let done = DispatchSemaphore(value: 0)
             while let line = readLine() {
                 if line.allSatisfy(\.isWhitespace) { continue }
+                let request = autoreleasepool { BridgeRequest.parse(Data(line.utf8)) }
+                if let request, ["capture", "frame_hash", "wait_frame_change", "audio_start", "audio_stop", "audio_poll"].contains(request.op) {
+                    autoreleasepool {
+                        print(BridgeOps.handle(request).json)
+                        fflush(stdout)
+                    }
+                    continue
+                }
                 CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) {
                     autoreleasepool {
-                        let (response, quit) = reply(to: line)
+                        let (response, quit) = reply(to: request)
                         print(response.json)
                         fflush(stdout)
                         if quit { exit(0) }
@@ -700,7 +998,24 @@ enum SelfTest {
         check(!Input.active && send(#"{"op":"reset_input"}"#)?.ok == true && state == 6, "reset_input clears the stop latch")
         Input.begin()
         check(Input.active, "input active after reset")
+        let target = CGPoint(x: 512, y: 256)
+        check(Input.glide(from: .zero, to: target, speed: "fast") && events.count == 8 &&
+              events.last?.location == target && events[3].location == CGPoint(x: 448, y: 224) &&
+              types().allSatisfy { $0 == .mouseMoved }, "cubic glide midpoint and endpoint")
+        events = []
+        check(Input.glide(from: CGPoint(x: 511, y: 256), to: target, speed: "slow") && events.count == 1, "short glide")
+        events = []
+        Input.dispatch = { events.append($0); if events.count == 3 { state += 1 } }
+        check(!Input.glide(from: .zero, to: target, speed: "normal") && events.count == 3, "cancel mid-glide")
+        state += 1
+        events = []
+        Input.dispatch = { events.append($0) }
         guard trusted else { return }
+        check(send(#"{"op":"set_cursor_speed","args":{"speed":"slow"}}"#)?.ok == true, "set slow default")
+        check(send(#"{"op":"move_cursor","args":{"x":1,"y":1,"speed":"instant"}}"#)?.ok == true &&
+              types() == [.mouseMoved] && BridgeOps.cursorSpeed == "slow", "one-shot cursor speed")
+        check(send(#"{"op":"set_cursor_speed","args":{"speed":"instant"}}"#)?.ok == true, "restore instant default")
+        events = []
         check(send(#"{"op":"click","args":{"x":1,"y":1,"clicks":2,"modifiers":["shift","super"]}}"#)?.ok == true, "modified click")
         let clicks = events.filter { [.leftMouseDown, .leftMouseUp].contains($0.type) }
         check(clicks.map { $0.getIntegerValueField(.mouseEventClickState) } == [1, 1, 2, 2], "double click states")
@@ -741,6 +1056,26 @@ enum SelfTest {
         check(permissions.map { Set(object($0).keys) } == ["accessibility", "screen_recording", "input_monitoring", "automation", "note"], "permissions keys")
         let audio = send(#"{"op":"audio_caps"}"#)
         check(audio.map { Set(object($0).keys) } == ["mic_available", "loopback_available", "local_stt_ready", "note"], "audio_caps keys")
+        let idle = send(#"{"op":"audio_poll"}"#).map(object)
+        check(idle?["running"] as? Bool == false && idle?["audio_level"] as? Int == 0 &&
+              (idle?["segments"] as? [Any])?.isEmpty == true, "idle audio poll")
+        check(send(#"{"op":"audio_stop"}"#)?.ok == true && send(#"{"op":"audio_poll"}"#)?.json == #"{"audio_level":0,"running":false,"segments":[]}"#, "audio stop resets state")
+        check(send(#"{"op":"audio_start","args":{"source":"system_loopback"}}"#).map { object($0)["error"] as? String } == "unsupported", "loopback unsupported")
+        var pending = AudioPoll(audio_level: 42, running: true)
+        for i in 0...65 {
+            pending.append(AudioSegment(started_at_ms: Int64(i), ended_at_ms: Int64(i + 1), text: "phrase \(i)"))
+        }
+        let drained = pending.drain()
+        check(drained.segments.count == 64 && drained.segments.first?.text == "phrase 2" &&
+              drained.segments.last?.source == "mic" && pending.segments.isEmpty && pending.audio_level == 42 && pending.running, "audio queue capacity and drain")
+        if let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1),
+           let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 128), let samples = buffer.floatChannelData?[0] {
+            buffer.frameLength = 128
+            for (value, expected) in [(Float(0), UInt8(0)), (0.1, 66), (1, 100), (2, 100)] {
+                samples.update(repeating: value, count: 128)
+                check(LiveAudioStream.level(buffer) == expected, "RMS level \(value)")
+            }
+        } else { check(false, "synthetic microphone buffer") }
         for url in ["file:///etc/passwd", "FILE:///etc/passwd", "javascript:alert(1)", "ssh://host", "https://", "example.com", ""] {
             let response = BridgeOps.handle(BridgeRequest(op: "open_url", args: ["url": url]))
             check(!response.ok && object(response)["ok"] as? Bool == false, "open_url rejects '\(url)'")
@@ -751,7 +1086,20 @@ enum SelfTest {
         }
         let typed = BridgeRequest.parse(Data(#"{"op":"click","args":{"x":-4,"y":2.5,"flag":true}}"#.utf8))
         check(typed?.point("x", "y") == CGPoint(x: -4, y: 2.5) && typed?.number("flag") == nil, "argument types")
+        check(BridgeOps.cursorSpeed == "instant", "default cursor speed")
+        for speed in ["slow", "normal", "fast", "instant"] {
+            let result = send(#"{"op":"set_cursor_speed","args":{"speed":"\#(speed)"}}"#)
+            check(result?.ok == true && BridgeOps.cursorSpeed == speed, "set speed \(speed)")
+        }
         for invalid in [
+            #"{"op":"set_cursor_speed"}"#,
+            #"{"op":"audio_start"}"#,
+            #"{"op":"audio_start","args":{"source":"speaker"}}"#,
+            #"{"op":"audio_start","args":{"source":42}}"#,
+            #"{"op":"set_cursor_speed","args":{"speed":"turbo"}}"#,
+            #"{"op":"click","args":{"x":1,"y":1,"speed":false}}"#,
+            #"{"op":"move_cursor","args":{"x":1,"y":1,"speed":null}}"#,
+            #"{"op":"drag","args":{"from_x":1,"from_y":1,"to_x":2,"to_y":2,"speed":"bad"}}"#,
             #"{"op":"click","args":{"x":1}}"#,
             #"{"op":"click","args":{"x":1,"y":1,"button":"back"}}"#,
             #"{"op":"click","args":{"x":1,"y":1,"clicks":0}}"#,
@@ -797,6 +1145,26 @@ enum SelfTest {
         Input.generation = InputGeneration.read
         synthetic(check, send)
         Input.dispatch = { $0.post(tap: .cghidEventTap) }
+        var buffer: CVPixelBuffer?
+        if CVPixelBufferCreate(nil, 192, 120, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess,
+           let buffer, CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess {
+            let base = CVPixelBufferGetBaseAddress(buffer)!
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            memset(base, 255, stride * 60)
+            memset(base.advanced(by: stride * 60), 0, stride * 60)
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            if let image = LiveFrameStream.copyImage(buffer), let digest = OsBridge.frameHash(image) {
+                let display = CGRect(x: -384, y: 10, width: 384, height: 240)
+                let frame = LiveFrameStream.Frame(image: image, bounds: display, hash: digest, seq: 1, timestamp: 0)
+                let bottom = CGRect(x: -384, y: 130, width: 384, height: 120)
+                check(frame.digest(in: bottom) == OsBridge.fnv1a(Data(count: 48 * 30)) && digest != frame.digest(in: bottom), "scaled window crop")
+                check(frame.digest(in: .zero) == digest && frame.digest(in: bottom.offsetBy(dx: 1, dy: 0)) == digest, "empty and offscreen use cached hash")
+                let jpeg = object(BridgeOps.encodeCapture(image, points: display.width))
+                let bytes = Data(base64Encoded: jpeg["bytes_b64"] as? String ?? "") ?? Data()
+                check(bytes.starts(with: [0xff, 0xd8]) && jpeg["scale_factor"] as? Double == 0.5 &&
+                      jpeg["content_hash"] as? String == OsBridge.fnv1a(bytes), "in-memory JPEG")
+            } else { check(false, "copy BGRA frame") }
+        } else { check(false, "synthetic frame buffer") }
         for request in [#"{"op":"frame_hash"}"#, #"{"op":"capture"}"#] {
             let began = Date()
             let response = send(request)

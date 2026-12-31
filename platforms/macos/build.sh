@@ -10,6 +10,10 @@ compile() {
   for file in "$here/build.sh" "$@"; do
     [[ -x "$target" && ! "$file" -nt "$target" ]] || stale=1
   done
+  if [[ "$target" == "$out/starfall-os-macos" ]]; then
+    set -- "$@" -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$src/OsBridgeInfo.plist"
+    [[ ! "$src/OsBridgeInfo.plist" -nt "$target" ]] || stale=1
+  fi
   if ((stale)); then
     swiftc -swift-version 5 -O -whole-module-optimization -parse-as-library \
       -target "$(uname -m)-apple-macos13.0" -module-cache-path "$out/module-cache" -o "$target.partial" "$@"

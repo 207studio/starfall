@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Starfall uses your microphone for live voice input when you start audio.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Starfall transcribes voice input on device when supported. Otherwise Apple may process speech remotely.</string>
+</dict>
+</plist>

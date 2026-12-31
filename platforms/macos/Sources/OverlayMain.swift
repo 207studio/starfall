@@ -12,9 +12,16 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     private let renderer = StarRenderer()
     private var timer: Timer?
     private var window: OverlayWindow!
+    private let secondaryRenderer = StarRenderer()
+    private var secondary: OverlayWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        window = OverlayWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
+        window = makeWindow(renderer)
+        readInput()
+    }
+
+    private func makeWindow(_ renderer: StarRenderer) -> OverlayWindow {
+        let window = OverlayWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -28,7 +35,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         view.wantsLayer = true
         view.layer?.addSublayer(renderer.root)
         window.contentView = view
-        readInput()
+        return window
     }
 
     private func readInput() {
@@ -71,6 +78,18 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     private func frame() {
         let now = CACurrentMediaTime()
         stage.settle(now: now)
+        draw(stage, in: window, renderer: renderer, now: now)
+        if let annotations = stage.separateAnnotations {
+            let window = secondary ?? makeWindow(secondaryRenderer)
+            secondary = window
+            draw(annotations, in: window, renderer: secondaryRenderer, now: now)
+        } else if let secondary, secondary.isVisible {
+            secondaryRenderer.draw(Stage(), now: now, scale: 1)
+            secondary.orderOut(nil)
+        }
+    }
+
+    private func draw(_ stage: Stage, in window: OverlayWindow, renderer: StarRenderer, now: Double) {
         guard stage.visible else {
             renderer.draw(stage, now: now, scale: 2)
             window.orderOut(nil)
@@ -103,6 +122,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
 
 enum SelfTest {
     static let lines = [
+        #"{"type":"annotate","display":{"x":0,"y":0,"w":640,"h":400},"items":[{"kind":"circle","point":{"x":80,"y":80}},{"kind":"arrow","from":{"x":150,"y":50},"to":{"x":270,"y":130}},{"kind":"box","rect":{"x":300,"y":40,"w":90,"h":60}},{"kind":"text","point":{"x":620,"y":390},"text":"Save"}]}"#,
+        #"{"type":"clear_annotations"}"#,
         #"{"type":"show","display":{"x":0,"y":0,"w":640,"h":400},"cursor":{"x":120,"y":90},"click_ripple":true,"phase":"skill_replay","label":"Replaying"}"#,
         #"{"type":"summon","at":{"x":200,"y":150}}"#,
         #"{"type":"voice_state","state":"listening","audio_level":60}"#,
@@ -143,11 +164,24 @@ enum SelfTest {
         let desktop = Desktop(screens: [CGRect(x: 0, y: 0, width: 640, height: 400)], pointer: .zero)
         var now = 10.0
         for line in lines {
-            guard let command = OverlayCommand.parse(line) else {
+            guard let command = OverlayCommand.parse(line), let wire = try? command.wire(), OverlayCommand.parse(wire) == command else {
                 print("self-test: cannot parse \(line)")
                 return 1
             }
             stage.apply(command, now: now, desktop: desktop)
+            if case .annotate(_, let items, _) = command {
+                var probe = stage
+                for item in items {
+                    probe.apply(.annotate(display: WireRect(x: 0, y: 0, w: 640, h: 400), items: [item]), now: now, desktop: desktop)
+                    guard let frame = render(probe, now: now), frame.periwinkle > 0 else {
+                        print("self-test: missing annotation \(item.kind)")
+                        return 1
+                    }
+                }
+                probe.settle(now: now + 4)
+                guard !probe.visible, !probe.needsAnimation(at: now + 4) else { return 1 }
+            }
+            if command == .clearAnnotations && stage.visible { return 1 }
             now += 0.5
             if case .guide = command {
                 guard let frame = render(stage, now: now), frame.periwinkle > 100 else {

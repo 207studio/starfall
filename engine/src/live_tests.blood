@@ -68,7 +68,7 @@ test "every action shape offered in the prompt parses" {
             names.push(line.clone())
         }
     }
-    assert names.len() == 18
+    assert names.len() == 20
 }
 
 test "planner prompt truncates an oversized tree" {
@@ -164,6 +164,50 @@ test "live planner fails cleanly without any usable planner" {
         provide { LivePlanner(LivePlannerConfig { cli_bin: "codex" }) } {
             assert plan_error() == "unavailable: CLI planner codex did not exit successfully"
         }
+    }
+}
+
+test "stream commands keep native flags and exclude one-shot planners" {
+    assert LivePlannerConfig {}.use_stream_json
+    for bin in ["/bin/claude", "C:\\bin\\AGY.EXE", "gemini"] {
+        assert supports_stream_json(bin)
+        let command = stream_json_command(bin)
+        assert command.program == bin
+        assert command.stdout == .Capture
+        assert command.stderr == .Null
+        assert command.timeout_ns == CLI_TIMEOUT_NS
+        if bin == "/bin/claude" {
+            assert command.args == ["--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+        } else {
+            assert command.args == ["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox", "--disable-slash-commands", "--mode", "plan"]
+        }
+    }
+    for bin in ["codex", "/bin/aether", "other"] { assert !supports_stream_json(bin) }
+}
+
+test "stream turns are a single escaped JSON line with optional inline JPEG and no filesystem" {
+    let prompt = "line\n\"quoted\""
+    let plain = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"line\n\"quoted\""}]}}"#
+    assert build_stream_json_turn(prompt, .None) == plain
+    assert build_stream_json_turn(prompt, .Some("")) == plain
+    let vision = build_stream_json_turn(prompt, .Some("/9j/AA=="))
+    assert vision == r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"line\n\"quoted\""},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9j/AA=="}}]}}"#
+    assert !vision.contains("\n")
+    assert !vision.contains("/tmp/")
+}
+
+test "stream events extract assistant blocks and final results" {
+    assert parse_stream_json_line(r#"{"type":"assistant","message":{"content":[{"type":"thinking","text":"hide"},{"type":"text","text":"one"},{"type":"text","text":"two"}]}}"#) == Option.Some((false, "onetwo"))
+    assert parse_stream_json_line(r#"{"type":"assistant","message":{"content":"answer"}}"#) == Option.Some((false, "answer"))
+    assert parse_stream_json_line(r#"{"type":"result","is_error":false,"result":"answer"}"#) == Option.Some((true, "answer"))
+    assert parse_stream_json_line(r#"{"type":"message","role":"assistant","content":"hello"}"#) == Option.Some((false, "hello"))
+    assert parse_stream_json_line(r#"{"type":"message","role":"assistant","done":true,"content":[{"type":"text","text":"done"}]}"#) == Option.Some((true, "done"))
+    assert parse_stream_json_line(r#"{"type":"result","status":"success","result":"ok"}"#) == Option.Some((true, "ok"))
+    for line in [r#"{"type":"error"}"#, r#"{"type":"result","is_error":true,"result":"ignore"}"#, r#"{"type":"result","status":"error"}"#] {
+        assert parse_stream_json_line(line) == Option.Some((true, ""))
+    }
+    for line in ["", "{", "[]", r#"{"type":"system","subtype":"init"}"#, r#"{"type":"ping"}"#, r#"{"type":"thinking"}"#, r#"{"type":"message","role":"user","content":"ignore"}"#] {
+        assert parse_stream_json_line(line) == Option.None
     }
 }
 
@@ -285,16 +329,11 @@ priv fn agent(id: str, bin: str, available: bool) -> protocol.EngineStatus {
 priv struct CliRun {
     program: str,
     args: Vec<str>,
-    image: Vec<u8>,
 }
 
-priv layer RecordingProcess(runs: std.sync.Shared<std.sync.Mutex<Vec<CliRun>>>, code: u8): std.sys.Process needs { std.sys.Fs } {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        let image: Vec<u8> = []
-        for i in 1..cmd.args.len() {
-            if cmd.args[i - 1] == "-i" { image = std.sys.Fs.read(cmd.args[i])? }
-        }
-        runs.with_mutex { mut all => all.push(CliRun { program: cmd.program.clone(), args: cmd.args.clone(), image: image.clone() }) }
+priv layer RecordingProcess(runs: std.sync.Shared<std.sync.Mutex<Vec<CliRun>>>, code: u8): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        runs.with_mutex { mut all => all.push(CliRun { program: cmd.program.clone(), args: cmd.args.clone() }) }
         std.sys.Output { status: std.sys.Exit.Code { code: code }, stdout: r#"{"action":"abort","reason":"stop"}"#, stderr: "" }
     }
     fn self_path() -> str { "" }
@@ -302,6 +341,76 @@ priv layer RecordingProcess(runs: std.sync.Shared<std.sync.Mutex<Vec<CliRun>>>, 
     fn kill(pid: u64, sig: i32) {}
     fn ignore_sigpipe() {}
     fn exit(code: u8) {}
+}
+
+test "denied stream spawn falls back once to the same CLI with streaming on or off" {
+    let runs = std.sync.Shared.new(std.sync.Mutex.new(Vec<CliRun>.new()))
+    defer { std.sync.Shared.release_mutex(move runs) }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test } {
+        provide { RecordingProcess(runs, 0) } {
+            for enabled in [true, false] {
+                provide { LivePlanner(LivePlannerConfig { cli_bin: "/bin/agy", use_stream_json: enabled }) } {
+                    assert Planner.plan_step("goal", view(), [])? == stop()
+                }
+                assert runs.with_mutex { mut all => all.len() } == 1
+                let run = runs.with_mutex { mut all => all.pop() ?? CliRun { program: "", args: [] } }
+                assert run.program == "/bin/agy"
+                assert run.args[4] == "--print"
+            }
+        }
+    }
+}
+
+priv const STREAM_STUB: str = r#"IFS= read -r line || exit 1
+case "$line" in *'"data":"/9j/AA=="'*) ;; *) exit 2 ;; esac
+printf '%s\n' '{"type":"system"}' '{"type":"assistant","message":{"content":"{\"action\":\"wait\"}"}}'
+IFS= read -r line || exit 3
+printf '%s\n' '{"type":"result","result":"{\"action\":\"wait\"}"}'
+printf '%s\n' '{"type":"message","role":"assistant","content":"{\"action\":"}' '{"type":"message","role":"assistant","content":"\"done\",\"summary\":\"second\"}"}' '{"type":"result","status":"success"}'
+IFS= read -r line || exit 4
+printf '%s\n' '{"type":"result","result":"no action"}'
+IFS= read -r line
+"#
+
+test "warm pipe ignores late results, reuses the child and clears it before invalid reply fallback" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess(), std.sys.Clock.Live } {
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", STREAM_STUB])
+        cmd.timeout_ns = 5_000_000_000
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = .Null
+        let child = std.sys.spawn_io(cmd, options)?
+        let stream = std.sync.Mutex.new(WarmStream { bin: "/stub/claude", child: .Some(move child) })
+        defer { close_stream(move stream) }
+        let bins: Vec<str> = ["/stub/claude"]
+        let large = "first"
+        while large.len() < 131_072 { large.push("0123456789abcdef") }
+        assert run_planner_clis(stream, true, bins, large, .Some("/9j/AA=="))? == protocol.ActionCommand.Wait {}
+        assert run_planner_clis(stream, true, bins, "second", .None)? == protocol.ActionCommand.Done { summary: "second" }
+        provide { FakeProcess(r#"{"action":"abort","reason":"stop"}"#, 0) } {
+            assert run_planner_clis(stream, true, bins, "third", .None)? == stop()
+        }
+        assert stream.with { mut warm => warm.child.is_none() }
+    }
+}
+
+test "stream errors and empty results cannot promote partial assistant content" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess(), std.sys.Clock.Live } {
+        for line in [r#"{"type":"error"}"#, r#"{"type":"result","is_error":true,"result":"{\"action\":\"wait\"}"}"#, r#"{"type":"result","result":""}"#, ""] {
+            let script = r#"IFS= read -r line
+printf '%s\n' '{"type":"assistant","message":{"content":"incomplete"}}' "$1"
+"#
+            let cmd = std.sys.argv_command(["/bin/sh", "-c", script, "stub", line.clone()])
+            cmd.timeout_ns = 5_000_000_000
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            let stream = std.sync.Mutex.new(WarmStream { bin: "/stub/agy", child: .Some(move child) })
+            defer { close_stream(move stream) }
+            let action = stream.with { mut warm => stream_action(mut warm, "/stub/agy", "goal", .None) }
+            assert action.is_none()
+            assert stream.with { mut warm => warm.child.is_none() }
+        }
+    }
 }
 
 test "constellation engines parse from the full state document" {
@@ -368,36 +477,25 @@ test "CLI planners receive the screenshot in the form each one accepts" {
     assert image_parent_dir("a.jpg") == "."
 }
 
-test "CLI planner stages the screenshot for the run and always removes it" {
+test "one-shot fallback keeps screenshots out of files and argv on success and failure" {
     let runs = std.sync.Shared.new(std.sync.Mutex.new(Vec<CliRun>.new()))
     defer { std.sync.Shared.release_mutex(move runs) }
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
-        std.sys.Fs.make_dir_all("/tmp")?
-        for code in [0u8, 2u8] {
-            provide { RecordingProcess(runs, code) } {
-                let succeeded = try {
-                    let _ = run_cli_planner("codex", "p", .Some("/9j/AA=="))?
-                    true
-                } catch {
-                    EngineError.Unavailable { .. } => false,
-                    _ => false,
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        let packet = view()
+        packet.image_b64 = .Some("/9j/AA==")
+        let prompt = "${PLANNER_SYSTEM_PROMPT}\n\n${build_planner_prompt("goal", packet, [])}"
+        for bin in ["codex", "claude", "gemini"] {
+            for code in [0u8, 2u8] {
+                provide { RecordingProcess(runs, code), LivePlanner(LivePlannerConfig { cli_bin: bin.clone() }) } {
+                    let action: Result<protocol.ActionCommand, EngineError> = try Planner.plan_step("goal", packet, [])
+                    match action {
+                        .Ok(planned) => { assert code == 0 && planned == stop() },
+                        .Err(error) => { assert code == 2 && error is .Unavailable { .. } },
+                    }
                 }
-                assert succeeded == (code == 0)
-            }
-            let run = runs.with_mutex { mut all => all.pop() ?? CliRun { program: "", args: [], image: [] } }
-            let want: Vec<u8> = [255, 216, 255, 0]
-            assert run.image == want
-            assert run.args[8].starts_with("/tmp/starfall-vision-")
-            assert run.args[8].ends_with("/frame.jpg")
-            assert image_parent_dir(run.args[8]) != "/tmp"
-            assert !std.sys.Fs.exists(run.args[8])?
-            assert !std.sys.Fs.exists(image_parent_dir(run.args[8]))?
-        }
-        provide { RecordingProcess(runs, 0) } {
-            for encoded in ["", "not base64!"] {
-                let _ = run_cli_planner("codex", "p", .Some(encoded.clone()))?
-                let run = runs.with_mutex { mut all => all.pop() ?? CliRun { program: "", args: [], image: [] } }
-                assert run.args == cli_command("codex", "p", .None).args
+                let run = runs.with_mutex { mut all => all.pop() ?? CliRun { program: "", args: [] } }
+                assert run.program == bin
+                assert run.args == cli_command(bin, prompt, .None).args
             }
         }
     }
@@ -407,17 +505,16 @@ test "live planner plans through constellation agents without an endpoint" {
     let runs = std.sync.Shared.new(std.sync.Mutex.new(Vec<CliRun>.new()))
     defer { std.sync.Shared.release_mutex(move runs) }
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test } {
-        std.sys.Fs.make_dir_all("/tmp")?
         http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: CONSTELLATION_STATE }, 200, CONSTELLATION_BODY)
         http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: OLLAMA_MODELS }, 200, r#"{"data":[{"id":"qwen"}]}"#)
         provide { RecordingProcess(runs, 0) } {
-            for case in [("", "", "", "/bin/claude"), ("/9j/AA==", "", "", "/bin/codex"), ("/9j/AA==", "gemini", "", "/bin/agy"), ("", "", "my-planner", "my-planner")] {
+            for case in [("", "", "", "/bin/claude"), ("/9j/AA==", "", "", "/bin/claude"), ("/9j/AA==", "codex", "", "/bin/codex"), ("/9j/AA==", "gemini", "", "/bin/agy"), ("", "", "my-planner", "my-planner")] {
                 provide { LivePlanner(LivePlannerConfig { constellation_url: "http://127.0.0.1:4207", preferred_engine: case.1.clone(), cli_bin: case.2.clone() }) } {
                     let packet = view()
                     packet.image_b64 = .Some(case.0.clone())
                     let action = Planner.plan_step("goal", packet, [])?
                     assert action == stop()
-                    let run = runs.with_mutex { mut all => all.pop() ?? CliRun { program: "", args: [], image: [] } }
+                    let run = runs.with_mutex { mut all => all.pop() ?? CliRun { program: "", args: [] } }
                     assert run.program == case.3
                 }
             }
@@ -433,11 +530,13 @@ test "live planner plans through constellation agents without an endpoint" {
     }
 }
 
-priv layer FailingFirstProcess(fail_bin: str, runs: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Process {
+priv layer FailingFirstProcess(fail_bin: str, code: u8, runs: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         runs.with_mutex { mut all => all.push(cmd.program.clone()) }
-        let code: u8 = if cmd.program == fail_bin { 1u8 } else { 0u8 }
-        std.sys.Output { status: std.sys.Exit.Code { code: code }, stdout: r#"{"action":"abort","reason":"stop"}"#, stderr: "" }
+        if cmd.program == fail_bin {
+            return std.sys.Output { status: std.sys.Exit.Code { code: code }, stdout: "not an action", stderr: "" }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: r#"{"action":"abort","reason":"stop"}"#, stderr: "" }
     }
     fn self_path() -> str { "" }
     fn pid() -> u32 { 1 }
@@ -446,15 +545,56 @@ priv layer FailingFirstProcess(fail_bin: str, runs: std.sync.Shared<std.sync.Mut
     fn exit(code: u8) {}
 }
 
-test "constellation planner falls back to the next ready agent if the first fails" {
-    let seen = std.sync.Shared.new(std.sync.Mutex.new(Vec<str>.new()))
-    defer { std.sync.Shared.release_mutex(move seen) }
-    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test, FailingFirstProcess("/bin/claude", seen) } {
-        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: CONSTELLATION_STATE }, 200, CONSTELLATION_BODY)
-        provide { LivePlanner(LivePlannerConfig { constellation_url: "http://127.0.0.1:4207" }) } {
-            let action = Planner.plan_step("goal", view(), [])?
-            assert action == stop()
-        }
+priv const AGY_STREAM_STUB: str = r#"printf '%s\n' '{"event":"init","conversation_id":"c1"}'
+IFS= read -r line || exit 1
+case "$line" in *'"event":"user"'*) ;; *) exit 2 ;; esac
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"action\":\"done\",\"summary\":\"ALPHA_111\"}"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"\n"}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"{\"action\":\"done\",\"summary\":\"ALPHA_111\"}\n"}}'
+IFS= read -r line || exit 3
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"action\":\"done\",\"summary\":\"BETA_222\"}"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"\n"}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"{\"action\":\"done\",\"summary\":\"BETA_222\"}\n"}}'
+"#
+
+test "agy warm pipe stays synchronized across turns with trailing newline deltas" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess(), std.sys.Clock.Live } {
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", AGY_STREAM_STUB])
+        cmd.timeout_ns = 5_000_000_000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let stream = std.sync.Mutex.new(WarmStream { bin: "/stub/agy", child: .Some(move child) })
+        defer { close_stream(move stream) }
+        let bins: Vec<str> = ["/stub/agy"]
+        assert run_planner_clis(stream, true, bins, "first", .None)? == protocol.ActionCommand.Done { summary: "ALPHA_111" }
+        assert run_planner_clis(stream, true, bins, "second", .None)? == protocol.ActionCommand.Done { summary: "BETA_222" }
     }
-    assert seen.with_mutex { mut all => all.clone() } == ["/bin/claude", "/bin/codex"]
+}
+
+test "agy stream-json uses event user input and parses step_update and result envelopes" {
+    let turn = build_stream_json_turn_for("/bin/agy", "open settings", .Some("/9j/AA=="))
+    assert turn.starts_with(r#"{"event":"user","message":{"role":"user","content":[{"type":"text","text":"#)
+    assert !turn.contains(r#""type":"image""#)
+    let claude_turn = build_stream_json_turn_for("/bin/claude", "open settings", .Some("/9j/AA=="))
+    assert claude_turn.starts_with(r#"{"type":"user","#)
+    assert claude_turn.contains(r#""type":"image""#)
+    assert parse_stream_json_line(r#"{"event":"init","conversation_id":"c1"}"#) == Option.None
+    assert parse_stream_json_line(r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"action\":\"wait\"}"}}"#) == Option.Some((false, r#"{"action":"wait"}"#))
+    assert parse_stream_json_line(r#"{"event":"result","result":{"status":"SUCCESS","response":"{\"action\":\"done\",\"summary\":\"ok\"}\n"}}"#) == Option.Some((true, "{\"action\":\"done\",\"summary\":\"ok\"}\n"))
+    assert parse_stream_json_line(r#"{"event":"result","result":{"status":"ERROR","response":"","error":"bad input"}}"#) == Option.Some((true, ""))
+}
+
+test "constellation falls back to codex on a failed exit or invalid one-shot response" {
+    for code in [1u8, 0u8] {
+        let seen = std.sync.Shared.new(std.sync.Mutex.new(Vec<str>.new()))
+        defer { std.sync.Shared.release_mutex(move seen) }
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, FailingFirstProcess("/bin/claude", code, seen) } {
+            http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: CONSTELLATION_STATE }, 200, CONSTELLATION_BODY)
+            provide { LivePlanner(LivePlannerConfig { constellation_url: "http://127.0.0.1:4207" }) } {
+                let action = Planner.plan_step("goal", view(), [])?
+                assert action == stop()
+            }
+        }
+        assert seen.with_mutex { mut all => all.clone() } == ["/bin/claude", "/bin/codex"]
+    }
 }

@@ -15,6 +15,7 @@ pub struct StackOptions {
     pub vault: bool = false,
     pub engine: str = "",
     pub constellation_url: str = "",
+    pub cursor_speed: protocol.CursorSpeed = protocol.CursorSpeed.Normal,
 }
 
 @derive(std.Eq, std.Show)
@@ -78,15 +79,28 @@ pub fn parse_mode(text: str) -> Option<protocol.InputMode> {
     .None
 }
 
+pub fn parse_cursor_speed(text: str) -> Option<protocol.CursorSpeed> {
+    if text == "slow" { return .Some(.Slow) }
+    if text == "normal" { return .Some(.Normal) }
+    if text == "fast" { return .Some(.Fast) }
+    if text == "instant" { return .Some(.Instant) }
+    .None
+}
+
 priv fn is_value_flag(arg: str) -> bool {
-    arg == "--bridge-bin" || arg == "--hud-bin" || arg == "--endpoint" || arg == "--model" || arg == "--cli-bin" || arg == "--api-key" || arg == "--cdp" || arg == "--engine" || arg == "--constellation-url"
+    arg == "--bridge-bin" || arg == "--hud-bin" || arg == "--endpoint" || arg == "--model" || arg == "--cli-bin" || arg == "--api-key" || arg == "--cdp" || arg == "--engine" || arg == "--constellation-url" || arg == "--cursor-speed"
 }
 
 priv fn missing_value(arg: str) -> CliCommand {
     .Invalid { message: "missing value for ${arg}" }
 }
 
-priv fn rejected(arg: str) -> CliCommand {
+priv fn rejected(args: Vec<str>, i: u64) -> CliCommand {
+    let arg = args[i]
+    if arg == "--cursor-speed" && i + 1 < args.len() {
+        let value = args[i + 1]
+        return .Invalid { message: "unknown cursor speed: ${value}" }
+    }
     if is_value_flag(arg) { return missing_value(arg) }
     .Invalid { message: "unknown option: ${arg}" }
 }
@@ -119,6 +133,9 @@ priv fn take_stack_flag(args: Vec<str>, i: u64, mut stack: StackOptions) -> u64 
         stack.engine = value
     } else if arg == "--constellation-url" {
         stack.constellation_url = value
+    } else if arg == "--cursor-speed" {
+        let .Some(speed) = parse_cursor_speed(value) else { return 0 }
+        stack.cursor_speed = speed
     } else {
         stack.cli_bin = value
     }
@@ -135,7 +152,7 @@ priv fn parse_report(args: Vec<str>, doctor: bool) -> CliCommand {
             i = i + used
             continue
         }
-        if args[i] != "--json" { return rejected(args[i]) }
+        if args[i] != "--json" { return rejected(args, i) }
         json = true
         i = i + 1
     }
@@ -160,7 +177,7 @@ priv fn parse_server(args: Vec<str>, up: bool) -> CliCommand {
             continue
         }
         let arg = args[i]
-        if arg != "--host" && arg != "--port" && arg != "--web-dir" && arg != "--overlay-bin" { return rejected(arg) }
+        if arg != "--host" && arg != "--port" && arg != "--web-dir" && arg != "--overlay-bin" { return rejected(args, i) }
         let .Some(value) = args.get_cloned(i + 1) else { return missing_value(arg) }
         if arg == "--host" {
             host = value
@@ -220,7 +237,7 @@ priv fn parse_run(args: Vec<str>) -> CliCommand {
         } else if arg == "--non-interactive" {
             non_interactive = true
         } else {
-            return rejected(arg)
+            return rejected(args, i)
         }
         i = i + 1
     }
@@ -245,7 +262,7 @@ priv fn parse_capture(args: Vec<str>) -> CliCommand {
             i = i + 2
             continue
         }
-        if args[i] != "--json" { return rejected(args[i]) }
+        if args[i] != "--json" { return rejected(args, i) }
         json = true
         i = i + 1
     }
@@ -270,7 +287,7 @@ priv fn parse_test(args: Vec<str>) -> CliCommand {
             i = i + 2
             continue
         }
-        if args[i].starts_with("-") || !spec_path.is_empty() { return rejected(args[i]) }
+        if args[i].starts_with("-") || !spec_path.is_empty() { return rejected(args, i) }
         spec_path = args[i].clone()
         i = i + 1
     }
@@ -321,7 +338,7 @@ pub fn parse_args(args: Vec<str>) -> CliCommand {
                 i = i + used
                 continue
             }
-            if args[i] != "--overlay-bin" { return rejected(args[i]) }
+            if args[i] != "--overlay-bin" { return rejected(args, i) }
             let .Some(value) = args.get_cloned(i + 1) else { return missing_value(args[i]) }
             overlay_bin = value
             i = i + 2
@@ -332,5 +349,5 @@ pub fn parse_args(args: Vec<str>) -> CliCommand {
 }
 
 pub fn usage_text() -> str {
-    "starfall ${VERSION} (blood 0.0.22)\n\nUsage:\n  starfall version\n  starfall doctor [--json] [stack]\n  starfall observe [--json] [stack]\n  starfall run <goal> [--mode drive|background|guide|dry_run] [--no-reflex] [--vision] [--non-interactive] [stack]\n  starfall capture [--out PATH] [--json] [stack]\n  starfall test <spec.json> [--junit PATH] [--screenshot-dir DIR] [stack]\n  starfall serve [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall up [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall mcp [--overlay-bin PATH] [stack]\n  starfall overlay-test\n\nStack options:\n  [--mock] [--bridge-bin PATH] [--hud-bin PATH] [--endpoint URL] [--model NAME] [--cli-bin PATH]\n  [--api-key KEY] [--cdp URL] [--engine claude|codex|gemini|...] [--constellation-url URL] [--vault]\n"
+    "starfall ${VERSION} (blood 0.0.22)\n\nUsage:\n  starfall version\n  starfall doctor [--json] [stack]\n  starfall observe [--json] [stack]\n  starfall run <goal> [--mode drive|background|guide|dry_run] [--no-reflex] [--vision] [--non-interactive] [stack]\n  starfall capture [--out PATH] [--json] [stack]\n  starfall test <spec.json> [--junit PATH] [--screenshot-dir DIR] [stack]\n  starfall serve [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall up [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall mcp [--overlay-bin PATH] [stack]\n  starfall overlay-test\n\nStack options:\n  [--mock] [--bridge-bin PATH] [--hud-bin PATH] [--endpoint URL] [--model NAME] [--cli-bin PATH]\n  [--api-key KEY] [--cdp URL] [--engine claude|codex|gemini|...] [--constellation-url URL] [--vault]\n  [--cursor-speed slow|normal|fast|instant]\n"
 }

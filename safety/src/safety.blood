@@ -20,8 +20,32 @@ pub fn KillSwitch.is_tripped(switch: KillSwitch) -> bool {
     switch.state.load(std.sync.Ordering.SeqCst) != 0u8
 }
 
+fn effect_rank(e: protocol.EffectClass) -> u8 {
+    match e {
+        .ReadOnly => 0u8,
+        .ReversibleUi => 1u8,
+        .StateMutating => 2u8,
+        .ExternalSideEffect => 3u8,
+        .Irreversible => 4u8,
+        .CredentialAccess => 5u8,
+    }
+}
+
+fn max_effect(a: protocol.EffectClass, b: protocol.EffectClass) -> protocol.EffectClass {
+    if effect_rank(a) >= effect_rank(b) { a } else { b }
+}
+
 pub fn classify_effect(cmd: protocol.ActionCommand, target: Option<protocol.UiNode>) -> protocol.EffectClass {
     match cmd {
+        .Annotate { .. } => .ReadOnly,
+        .Batch { actions } => {
+            let worst_effect = protocol.EffectClass.ReadOnly
+            for i in 0..actions.len() {
+                let sub_node: Option<protocol.UiNode> = if i == 0 { target.clone() } else { .None }
+                worst_effect = max_effect(worst_effect, classify_effect(actions[i], sub_node))
+            }
+            worst_effect
+        },
         .RunShell { command, .. } => if is_destructive_shell(command) { .Irreversible } else { .ExternalSideEffect },
         .FillSecret { .. } => .CredentialAccess,
         .TypeText { text, submit, .. } => input_effect(text, target, submit),
@@ -47,12 +71,53 @@ pub fn classify_effect(cmd: protocol.ActionCommand, target: Option<protocol.UiNo
     }
 }
 
+pub fn evaluate_batch(actions: Vec<protocol.ActionCommand>, nodes: Vec<Option<protocol.UiNode>>, kill_tripped: bool) -> protocol.SafetyVerdict {
+    if kill_tripped {
+        return deny(.ReadOnly, "kill_switch", "Kill switch is tripped")
+    }
+    if actions.is_empty() {
+        return deny(.ReadOnly, "empty_batch", "Batch action must not be empty")
+    }
+    if actions.len() > 8 {
+        return deny(.StateMutating, "batch_too_large", "Batch exceeds 8 actions")
+    }
+    let worst_effect = protocol.EffectClass.ReadOnly
+    let pending_confirm: Option<protocol.SafetyVerdict> = .None
+    for i in 0..actions.len() {
+        let sub = actions[i].clone()
+        if sub is .Batch { .. } {
+            return deny(.StateMutating, "nested_batch", "Nested batch actions are blocked")
+        }
+        let sub_node: Option<protocol.UiNode> = nodes.get_cloned(i) ?? .None
+        let v = evaluate(sub, sub_node, false)
+        worst_effect = max_effect(worst_effect, v.effect)
+        if v.action == .Deny {
+            return deny(worst_effect, v.rule_id, v.reason)
+        }
+        if v.action == .Confirm && pending_confirm.is_none() {
+            pending_confirm = .Some(v.clone())
+        }
+    }
+    if pending_confirm is .Some(conf) {
+        return confirm(worst_effect, conf.rule_id, conf.reason)
+    }
+    allow(worst_effect, "batch_action", "Batch action allowed")
+}
+
 pub fn evaluate(cmd: protocol.ActionCommand, target: Option<protocol.UiNode>, kill_tripped: bool) -> protocol.SafetyVerdict {
-    let effect = classify_effect(cmd, target)
+    let effect = if cmd is .Batch { .. } { protocol.EffectClass.ReadOnly } else { classify_effect(cmd, target) }
     if kill_tripped {
         return deny(effect, "kill_switch", "Kill switch is tripped")
     }
     match cmd {
+        .Annotate { .. } => allow(effect, "read_only", "Screen annotation"),
+        .Batch { actions } => {
+            let nodes: Vec<Option<protocol.UiNode>> = []
+            if !actions.is_empty() {
+                nodes.push(target.clone())
+            }
+            evaluate_batch(actions, nodes, kill_tripped)
+        },
         .RunShell { command, .. } => {
             if is_destructive_shell(command) {
                 deny(effect, "destructive_shell", "Destructive shell command")
@@ -366,6 +431,14 @@ fn evaluate_url(effect: protocol.EffectClass, url: str) -> protocol.SafetyVerdic
 }
 
 pub fn high_impact(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> bool {
+    if action is .Annotate { .. } { return false }
+    if action is .Batch { actions } {
+        for i in 0..actions.len() {
+            let sub_node: Option<protocol.UiNode> = if i == 0 { node.clone() } else { .None }
+            if high_impact(actions[i], sub_node) { return true }
+        }
+        return false
+    }
     if action is .TypeText { submit, .. } { if submit { return true } }
     if action is .KeyCombo { keys } {
         for key in keys {

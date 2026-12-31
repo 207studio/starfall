@@ -51,6 +51,20 @@ priv fn uncertain(mut receipt: protocol.StepReceipt, reason: str) -> execution.E
 priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str, wait_ms: u64, until_text: Option<str>, strict_text: bool, kill_switch: safety.KillSwitch) -> bool needs { execution.OsBackend, std.sys.Clock } {
     let previous = ""
     let start = std.sys.Clock.now()
+    if wait_ms > 0 && !pre_frame.is_empty() && !strict_text && !kill_switch.is_tripped() {
+        let probe_ms = if wait_ms < 80 { wait_ms } else { 80 }
+        let fc = try execution.OsBackend.wait_frame_change(pre_frame, probe_ms)
+        if fc is .Ok(change) {
+            if change.changed && !change.content_hash.is_empty() && change.content_hash != pre_frame && !kill_switch.is_tripped() {
+                let observed = try execution.OsBackend.observe_tree()
+                let .Ok(tree) = observed else { return false }
+                if kill_switch.is_tripped() { return false }
+                let digest = engine.tree_digest(tree)
+                receipt.post_hash = "${digest}:${change.content_hash}"
+                if until_text.is_none() || assertion_holds(tree, .None, until_text, .None, true) { return true }
+            }
+        }
+    }
     let elapsed: u64 = 0
     let interval: u64 = 20
     let samples: u64 = 0
@@ -150,6 +164,41 @@ priv fn verify_step(
     kill_switch: safety.KillSwitch,
     mut receipt: protocol.StepReceipt,
 ) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
+    if action is .Annotate { .. } {
+        if kill_switch.is_tripped() { return refused("kill switch tripped") }
+        receipt.outcome = .Verified
+        return done_outcome("annotated")
+    }
+    if action is .Batch { actions } {
+        if actions.is_empty() { return refused("empty batch") }
+        let current_tree = tree.clone()
+        let completed: u64 = 0
+        for i in 0..actions.len() {
+            if kill_switch.is_tripped() { return refused("kill switch tripped") }
+            let sub = actions[i].clone()
+            if sub is .Batch { .. } { return refused("nested batch is blocked") }
+            let redacted = safety.redact_snapshot(current_tree)
+            let marked = perception.assign_som_marks(redacted.0)
+            let sub_node = target_node(sub, marked.0)
+            let verdict = safety.evaluate(sub, sub_node, kill_switch.is_tripped())
+            if verdict.action == .Deny { return refused(verdict.reason) }
+            let sub_receipt = evidence(receipt.step_index, sub, current_tree)
+            let sub_out = verify_step(sub, sub_node, current_tree, mode, kill_switch, mut sub_receipt)
+            receipt.post_hash = sub_receipt.post_hash.clone()
+            if !sub_out.ok {
+                receipt.outcome = sub_receipt.outcome
+                return sub_out
+            }
+            completed = completed + 1
+            if i + 1 < actions.len() {
+                let observed = try execution.OsBackend.observe_tree()
+                let .Ok(next) = observed else { return uncertain(mut receipt, "observe failed mid-batch") }
+                current_tree = next.clone()
+            }
+        }
+        receipt.outcome = .Verified
+        return done_outcome("batch executed (${completed} actions)")
+    }
     if action is .Assert { target_ref, contains_text, expected_value, exists } {
         if kill_switch.is_tripped() { return refused("kill switch tripped") }
         let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()

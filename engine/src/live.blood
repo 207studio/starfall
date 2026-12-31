@@ -6,7 +6,7 @@ const PROMPT_TREE_LIMIT: u64 = 12_000
 const CHAT_MAX_RESPONSE_BYTES: u64 = 4_194_304
 const CONSTELLATION_MAX_RESPONSE_BYTES: u64 = 8_388_608
 const CLI_TIMEOUT_NS: u64 = 60_000_000_000
-priv const ACTION_SHAPES: [str; 18] = [
+priv const ACTION_SHAPES: [str; 20] = [
     r#"{"action":"click","target_ref":"ID","point":{"x":100,"y":200},"button":"left","clicks":1,"modifiers":[]}"#,
     r#"{"action":"drag","from":{"x":100,"y":200},"to":{"x":300,"y":200},"button":"left","modifiers":[]}"#,
     r#"{"action":"move","point":{"x":100,"y":200}}"#,
@@ -22,6 +22,8 @@ priv const ACTION_SHAPES: [str; 18] = [
     r#"{"action":"browser_read","selector":"CSS"}"#,
     r#"{"action":"wait","ms":500,"until_text":"TEXT"}"#,
     r#"{"action":"assert","target_ref":"ID","contains_text":"TEXT","exists":true}"#,
+    r##"{"action":"annotate","items":[{"kind":"circle","rect":{"x":100,"y":200,"w":80,"h":36},"color":"#7b86eb"},{"kind":"arrow","from":{"x":80,"y":180},"to":{"x":120,"y":210}},{"kind":"text","point":{"x":100,"y":160},"text":"LABEL"}],"ttl_ms":4000}"##,
+    r#"{"action":"batch","actions":[{"action":"click","target_ref":"ID"},{"action":"type_text","text":"TEXT","target_ref":"ID","submit":true}]}"#,
     r#"{"action":"ask_user","prompt":"QUESTION","reason":"WHY"}"#,
     r#"{"action":"done","summary":"RESULT"}"#,
     r#"{"action":"abort","reason":"WHY"}"#,
@@ -35,6 +37,7 @@ pub struct LivePlannerConfig {
     pub cli_bin: str = "",
     pub constellation_url: str = "",
     pub preferred_engine: str = "",
+    pub use_stream_json: bool = true,
 }
 
 @derive(std.Json)
@@ -175,6 +178,7 @@ pub fn build_planner_prompt(goal: str, packet: protocol.PerceptionPacket, histor
     prompt.push("Minimize clicks: prefer open_app, open_url, key_combo and direct type_text with submit:true when submission is intended (false for drafts). Use only current target refs.\n")
     prompt.push("For each/all (각각, 하나씩, 모두), traverse sidebar/list items one by one in order. Use history to track completed vs remaining by label and position. Inspect each result before moving on; prefer arrow keys when focused. Scroll for unseen items until the end, checking for overlap and no progress.\n")
     prompt.push("Verify effects; change strategy rather than repeat failed actions. Use ask_user only when blocked by missing secrets (request manual entry) or ambiguity about an irreversible action. Use done only after verification; summarize per-item findings and gaps from evidence, never guess.\n")
+    prompt.push("Use batch for 2–4 predictable actions (click + type_text + key_combo) in one turn to reduce latency. Use annotate for circles, boxes, arrows or floating text hints on screen without changing the app.\n")
     prompt.push("Reply with exactly one JSON object in one of these shapes:\n")
     for shape in ACTION_SHAPES {
         prompt.push(shape)
@@ -295,7 +299,7 @@ priv fn probe_configured(config: LivePlannerConfig) -> protocol.EngineStatus nee
     let limits = http.ClientTimeout { connect_ms: 2_000, headers_ms: 3_000, total_ms: 3_000, idle_ms: 3_000 }
     let available = false
     let model: Option<str> = .None
-    let detail = "GET ${url} failed (3s limit)"
+    let detail = ""
     try {
         let request = authorized(http.ClientRequest.get(url).with_timeout(limits).with_max_response_bytes(1_048_576), config.api_key)?
         let response = http.Client.execute(request)?
@@ -307,9 +311,10 @@ priv fn probe_configured(config: LivePlannerConfig) -> protocol.EngineStatus nee
             detail = "HTTP ${response.status} from ${url}"
         }
     } catch {
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => (),
         EngineError.Unavailable { message } => { detail = message.clone() },
-        EngineError.InvalidResponse { .. } | EngineError.Cancelled | EngineError.Network { .. } => (),
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } | EngineError.InvalidResponse { .. } | EngineError.Cancelled | EngineError.Network { .. } => {
+            detail = "GET ${url} failed (3s limit)"
+        },
     }
     if !config.model.is_empty() { model = .Some(config.model.clone()) }
     protocol.EngineStatus {
@@ -382,7 +387,7 @@ pub fn parse_constellation_engines(body: str) -> Vec<protocol.EngineStatus> {
             }
         }
     } catch {
-        std.json.Bad { .. } => (),
+        std.json.Bad { .. } => return [],
     }
     statuses
 }
@@ -399,7 +404,7 @@ pub fn probe_constellation_agents(base_url: str) -> Vec<protocol.EngineStatus> n
     }
 }
 
-priv fn ordered_constellation_agents(statuses: Vec<protocol.EngineStatus>, preferred: str, has_vision: bool) -> Vec<str> {
+priv fn ordered_constellation_agents(statuses: Vec<protocol.EngineStatus>, preferred: str, has_vision: bool, stream_vision: bool) -> Vec<str> {
     let out: Vec<str> = []
     if !preferred.is_empty() {
         let wanted = cli_name(preferred)
@@ -409,7 +414,13 @@ priv fn ordered_constellation_agents(statuses: Vec<protocol.EngineStatus>, prefe
             }
         }
     }
-    let order = if has_vision { ["codex", "claude", "gemini"] } else { ["claude", "codex", "gemini"] }
+    let order = if has_vision && stream_vision {
+        ["claude", "gemini", "codex"]
+    } else if has_vision {
+        ["codex", "claude", "gemini"]
+    } else {
+        ["claude", "codex", "gemini"]
+    }
     for id in order {
         for status in statuses {
             if status.id == id && status.available && !status.detail.is_empty() {
@@ -421,7 +432,7 @@ priv fn ordered_constellation_agents(statuses: Vec<protocol.EngineStatus>, prefe
 }
 
 pub fn pick_constellation_agent(statuses: Vec<protocol.EngineStatus>, preferred: str, has_vision: bool) -> Option<str> {
-    ordered_constellation_agents(statuses, preferred, has_vision).get_cloned(0)
+    ordered_constellation_agents(statuses, preferred, has_vision, false).get_cloned(0)
 }
 
 priv fn chat_completion_with_image(endpoint: str, model: str, api_key: str, prompt: str, image_b64: Option<str>) -> str needs { http.Client } fails { EngineError } {
@@ -450,6 +461,132 @@ priv fn cli_name(bin: str) -> str {
     let parts = bin.replace("\\", "/").split("/")
     let file = std.text.lower(parts.get_cloned(parts.len() - 1) ?? "")
     if file.ends_with(".exe") { file[0..file.len() - 4].clone() } else { file.clone() }
+}
+
+pub fn supports_stream_json(bin: str) -> bool {
+    let name = cli_name(bin)
+    name == "claude" || name == "agy" || name == "gemini"
+}
+
+pub fn stream_json_command(bin: str) -> std.sys.Command {
+    let name = cli_name(bin)
+    let args: Vec<str> = if name == "claude" {
+        ["--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+    } else if name == "agy" || name == "gemini" {
+        ["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox", "--disable-slash-commands", "--mode", "plan"]
+    } else {
+        []
+    }
+    std.sys.Command {
+        program: bin.clone(),
+        args: args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: CLI_TIMEOUT_NS,
+    }
+}
+
+pub fn build_stream_json_turn_for(bin: str, prompt: str, image_b64: Option<str>) -> str {
+    let name = cli_name(bin)
+    if name == "agy" || name == "gemini" {
+        let line = r#"{"event":"user","message":{"role":"user","content":[{"type":"text","text":"#
+        line.push(std.json.encode(prompt))
+        line.push("}]}}")
+        return line
+    }
+    build_stream_json_turn(prompt, image_b64)
+}
+
+pub fn build_stream_json_turn(prompt: str, image_b64: Option<str>) -> str {
+    let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"#
+    line.push(std.json.encode(prompt))
+    line.push("}")
+    if image_b64 is .Some(image) {
+        if !image.is_empty() {
+            line.push(r#",{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"#)
+            line.push(std.json.encode(image))
+            line.push("}}")
+        }
+    }
+    line.push("]}}")
+    line
+}
+
+priv fn member_true(value: std.json.Value, key: str) -> bool {
+    if value.get_view(key) is .Some(found) { return found.as_bool() == .Some(true) }
+    false
+}
+
+priv fn stream_content(message: std.json.Value) -> str {
+    let .Some(content) = message.get_view("content") else { return "" }
+    if content.as_str() is .Some(text) { return text.clone() }
+    let text = ""
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(block) {
+            if member_text(block, "type") == "text" { text.push(member_text(block, "text")) }
+        }
+    }
+    text
+}
+
+pub fn parse_stream_json_line(line: str) -> Option<(bool, str)> {
+    stream_event(line, "", "")
+}
+
+priv fn stream_event(line: str, pending: str, previous: str) -> Option<(bool, str)> {
+    try {
+        let event = std.json.Value.parse(line)?
+        let kind = member_text(event, "type")
+        if kind.is_empty() {
+            let agy_event = member_text(event, "event")
+            if agy_event == "result" {
+                let .Some(res) = event.get_view("result") else { return .Some((true, "")) }
+                let status = std.text.lower(member_text(res, "status"))
+                if status == "error" || !member_text(res, "error").is_empty() { return .Some((true, "")) }
+                let response = member_text(res, "response")
+                if !previous.is_empty() && (response.trim() == previous.trim() || response.is_empty()) {
+                    return .Some((false, ""))
+                }
+                if response.is_empty() { return .Some((true, pending.clone())) }
+                return .Some((true, response))
+            }
+            if agy_event == "step_update" {
+                if event.get_view("step_update") is .Some(upd) {
+                    if member_text(upd, "step_type") == "agent_response" {
+                        let delta = member_text(upd, "text_delta")
+                        if !delta.is_empty() { return .Some((false, delta)) }
+                    }
+                }
+            }
+            return Option.None
+        }
+        if kind == "error" { return .Some((true, "")) }
+        if kind == "result" {
+            if member_true(event, "is_error") || member_text(event, "status") == "error" { return .Some((true, "")) }
+            let result = member_text(event, "result")
+            if !previous.is_empty() && (result.trim() == previous.trim() || event.get_view("result").is_none()) {
+                return .Some((false, ""))
+            }
+            if event.get_view("result").is_none() { return .Some((true, pending.clone())) }
+            return .Some((true, result))
+        }
+        if kind == "assistant" {
+            if event.get_view("message") is .Some(message) {
+                let text = stream_content(message)
+                if !text.is_empty() { return .Some((false, text)) }
+            }
+        }
+        if kind == "message" && member_text(event, "role") == "assistant" {
+            let text = stream_content(event)
+            let done = member_true(event, "done")
+            if done && !pending.is_empty() { return .Some((true, "${pending}${text}")) }
+            if done || !text.is_empty() { return .Some((done, text)) }
+        }
+        Option.None
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
 }
 
 priv fn image_parent_dir(path: str) -> str {
@@ -524,35 +661,9 @@ fn cli_command(bin: str, prompt: str, image_path: Option<str>) -> std.sys.Comman
     }
 }
 
-priv fn stage_image(image_b64: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let encoded = image_b64 ?? ""
-    if encoded.is_empty() { return .None }
-    let dir = "/tmp/starfall-vision-${std.sys.Clock.now()}"
-    let path = "${dir}/frame.jpg"
+priv fn run_cli_planner(bin: str, prompt: str) -> str needs { std.sys.Process } fails { EngineError } {
     try {
-        std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.write(path, std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)?)?
-        Option.Some(path)
-    } catch {
-        std.Malformed { .. } => {
-            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
-            Option.None
-        },
-        std.sys.IoError { .. } => Option.None,
-    }
-}
-
-priv fn remove_staged(path: Option<str>) needs { std.sys.Fs } {
-    if path is .Some(staged) {
-        try { std.sys.Fs.remove_tree(image_parent_dir(staged))? } catch { std.sys.IoError { .. } => () }
-    }
-}
-
-priv fn run_cli_planner(bin: str, prompt: str, image_b64: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { EngineError } {
-    let image_path = stage_image(image_b64)
-    defer { remove_staged(image_path) }
-    try {
-        let output = std.sys.Process.run_status(cli_command(bin, prompt, image_path))?
+        let output = std.sys.Process.run_status(cli_command(bin, prompt, .None))?
         let succeeded = match output.status {
             .Code { code } => code == 0,
             .Signal { .. } | .Unknown => false,
@@ -583,23 +694,148 @@ priv fn planner_clis(config: LivePlannerConfig, has_vision: bool) -> Vec<str> ne
     if !config.endpoint.is_empty() { return [] }
     if !config.cli_bin.is_empty() { return [config.cli_bin.clone()] }
     if config.constellation_url.is_empty() { return [] }
-    ordered_constellation_agents(probe_constellation_agents(config.constellation_url), config.preferred_engine, has_vision)
+    ordered_constellation_agents(probe_constellation_agents(config.constellation_url), config.preferred_engine, has_vision, config.use_stream_json)
 }
 
-priv fn run_planner_clis(bins: Vec<str>, prompt: str, image_b64: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { EngineError } {
-    let last_error = "no CLI planner available"
-    for bin in bins {
-        let reply: Result<str, EngineError> = try run_cli_planner(bin, prompt, image_b64)
-        match reply {
-            .Ok(text) => return text.clone(),
-            .Err(EngineError.Unavailable { message }) => { last_error = message.clone() },
-            .Err(other) => fail other,
+priv struct WarmStream {
+    bin: str,
+    child: Option<std.sys.IoChild>,
+    previous: str = "",
+}
+
+priv fn close_stream(move stream: std.sync.Mutex<WarmStream>) needs { std.sys.Process } {
+    let WarmStream { bin: _, child, previous: _ } = std.sync.Mutex.into_inner(move stream)
+    if move child is .Some(running) { running.abort() }
+}
+
+priv fn stream_child(mut stream: WarmStream, bin: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if std.mem.replace(mut stream.child, Option.None) is .Some(current) {
+        let running = try {
+            stream.bin == bin && current.try_wait()?.is_none()
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if running { return .Some(move current) }
+        current.abort()
+    }
+    stream.previous = ""
+    stream.bin = ""
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let command = stream_json_command(bin)
+    if !(std.os.target() is .Windows) { command.timeout_ns = 0 }
+    try {
+        let child = std.sys.spawn_io(command, options)?
+        stream.bin = bin.clone()
+        Option.Some(move child)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+priv fn send_turn(mut child: std.sys.IoChild, turn: str, started: u64, mut buffer: std.bytes.Bytes) -> bool needs { std.sys.Clock } {
+    let sent: u64 = 0
+    let bytes = std.bytes.of_str(turn)
+    while sent < bytes.len() {
+        if std.sys.Clock.now() - started >= CLI_TIMEOUT_NS { return false }
+        try {
+            sent += child.write_some(bytes[sent..bytes.len()])?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != std.sys.IoKind.WouldBlock { return false }
+                try {
+                    if child.read_stdout_within(mut buffer, 1_000_000)? == 0 { return false }
+                    if buffer.view_of().len() > CHAT_MAX_RESPONSE_BYTES { return false }
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind != std.sys.IoKind.TimedOut { return false }
+                    },
+                }
+            },
         }
     }
-    fail EngineError.Unavailable { message: last_error }
+    true
 }
 
-pub layer LivePlanner(config: LivePlannerConfig): Planner needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn stream_reply(mut child: std.sys.IoChild, turn: str, mut previous: str, allow_early: bool) -> Option<protocol.ActionCommand> needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let buffer = std.bytes.Bytes.new()
+    if !send_turn(mut child, turn, started, mut buffer) { return .None }
+    let pending = ""
+    let start: u64 = 0
+    let scanned: u64 = 0
+    try {
+        loop {
+            let data = buffer.view_of()
+            if data.len() > CHAT_MAX_RESPONSE_BYTES { return Option.None }
+            while scanned < data.len() {
+                scanned += 1
+                if data[scanned - 1] != 10u8 { continue }
+                let line = std.text.from_utf8_slice(data[start..scanned - 1])?
+                start = scanned
+                if stream_event(line, pending, previous) is .Some(event) {
+                    previous = ""
+                    if event.0 { return find_action(event.1) }
+                    pending.push(event.1)
+                }
+            }
+            if allow_early && start == scanned && pending.trim().ends_with("}") {
+                if decode_action(pending) is .Some(action) {
+                    previous = pending.clone()
+                    return Option.Some(action.clone())
+                }
+            }
+            let elapsed = std.sys.Clock.now() - started
+            if elapsed >= CLI_TIMEOUT_NS { return Option.None }
+            if child.read_stdout_within(mut buffer, CLI_TIMEOUT_NS - elapsed)? == 0 { return Option.None }
+        }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn stream_action(mut stream: WarmStream, bin: str, prompt: str, image_b64: Option<str>) -> Option<protocol.ActionCommand> needs { std.sys.Clock, std.sys.Process } {
+    let .Some(child) = stream_child(mut stream, bin) else { return .None }
+    let turn = build_stream_json_turn_for(bin, prompt, image_b64)
+    turn.push("\n")
+    let name = cli_name(bin)
+    let allow_early = name != "agy" && name != "gemini"
+    let action = stream_reply(mut child, turn, mut stream.previous, allow_early)
+    if action.is_none() {
+        stream.previous = ""
+        stream.bin = ""
+        child.abort()
+    } else {
+        match std.mem.replace(mut stream.child, Option.Some(move child)) {
+            .Some(stale) => stale.abort(),
+            .None => {},
+        }
+    }
+    action
+}
+
+priv fn run_planner_clis(stream: std.sync.Mutex<WarmStream>, use_stream_json: bool, bins: Vec<str>, prompt: str, image_b64: Option<str>) -> protocol.ActionCommand needs { std.sys.Clock, std.sys.Process } fails { EngineError } {
+    let last_error = EngineError.Unavailable { message: "no CLI planner available" }
+    for bin in bins {
+        if use_stream_json && supports_stream_json(bin) {
+            let result = stream.with { mut warm => stream_action(mut warm, bin, prompt, image_b64) }
+            if result is .Some(action) { return action.clone() }
+        }
+        try {
+            let reply = run_cli_planner(bin, prompt)?
+            return parse_action_response(reply)?
+        } catch {
+            error => { last_error = error.clone() },
+        }
+    }
+    fail last_error
+}
+
+pub layer LivePlanner(config: LivePlannerConfig): Planner needs { http.Client, std.sys.Clock, std.sys.Process } {
+    let stream: std.sync.Mutex<WarmStream> = std.sync.Mutex.new(WarmStream { bin: "", child: Option.None })
+    defer close_stream(move stream)
+
     fn status() -> Vec<protocol.EngineStatus> {
         let statuses = probe_constellation_agents(config.constellation_url)
         if !config.cli_bin.is_empty() {
@@ -619,13 +855,12 @@ pub layer LivePlanner(config: LivePlannerConfig): Planner needs { http.Client, s
         let prompt = build_planner_prompt(goal, packet, history)
         let has_vision = !(packet.image_b64 ?? "").is_empty()
         let clis = planner_clis(config, has_vision)
-        let raw = if !clis.is_empty() {
-            run_planner_clis(clis, "${PLANNER_SYSTEM_PROMPT}\n\n${prompt}", packet.image_b64)?
-        } else {
-            match resolve_provider(config)? {
-                .Some(found) => chat_completion_with_image(found.0, found.1, if config.endpoint.is_empty() { "" } else { config.api_key }, prompt, packet.image_b64)?,
-                .None => fail EngineError.Unavailable { message: "no local LLM provider or CLI planner available" },
-            }
+        if !clis.is_empty() {
+            return run_planner_clis(stream, config.use_stream_json, clis, "${PLANNER_SYSTEM_PROMPT}\n\n${prompt}", packet.image_b64)?
+        }
+        let raw = match resolve_provider(config)? {
+            .Some(found) => chat_completion_with_image(found.0, found.1, if config.endpoint.is_empty() { "" } else { config.api_key }, prompt, packet.image_b64)?,
+            .None => fail EngineError.Unavailable { message: "no local LLM provider or CLI planner available" },
         }
         parse_action_response(raw)?
     }

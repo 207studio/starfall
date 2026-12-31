@@ -18,6 +18,21 @@ pub struct RawFrame {
 }
 
 @derive(std.Eq, std.Show, std.Json)
+pub struct FrameChange {
+    pub changed: bool = false,
+    pub content_hash: str = "",
+    pub elapsed_ms: u64 = 0,
+    pub seq: u64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AudioPollReply {
+    pub audio_level: u8 = 0,
+    pub running: bool = false,
+    pub segments: Vec<protocol.AudioTranscriptSegment> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
 pub struct ExecOutcome {
     pub ok: bool,
     pub rung: protocol.Rung,
@@ -77,7 +92,12 @@ pub shareable service OsBackend {
     fn permissions() -> protocol.PermissionState
     fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError }
     fn frame_hash() -> str fails { OsError }
+    fn wait_frame_change(since_hash: str, timeout_ms: u64) -> FrameChange fails { OsError }
     fn capture_frame() -> RawFrame fails { OsError }
+    fn set_cursor_speed(speed: protocol.CursorSpeed) -> ExecOutcome fails { OsError }
+    fn audio_start(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError }
+    fn audio_stop(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError }
+    fn audio_poll(source: protocol.AudioSourceKind) -> AudioPollReply fails { OsError }
     fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> ExecOutcome fails { OsError }
     fn move_cursor(point: protocol.Point) -> ExecOutcome fails { OsError }
     fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> ExecOutcome fails { OsError }

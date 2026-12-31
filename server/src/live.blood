@@ -38,6 +38,19 @@ struct ShieldBody {
 }
 
 @derive(std.Json)
+struct SettingsPatch {
+    cursor_speed: Option<protocol.CursorSpeed> = Option.None,
+    voice_steer: Option<bool> = Option.None,
+}
+
+@derive(std.Json)
+struct AnnotateBody {
+    items: Vec<protocol.Annotation>,
+    ttl_ms: u32 = 4000,
+    display: Option<protocol.Rect> = Option.None,
+}
+
+@derive(std.Json)
 struct RespondReply {
     ok: bool,
     run_id: str,
@@ -63,6 +76,7 @@ struct AudioStatus {
     local_stt_ready: bool,
     mic_enabled: bool,
     loopback_enabled: bool,
+    transcript: Vec<protocol.AudioTranscriptSegment> = [],
     @std.Json(omit_empty: true) note: Option<str> = Option.None,
 }
 
@@ -85,6 +99,30 @@ fn respond_body(req: http.Request) -> Option<RespondBody> {
 fn shield_body(req: http.Request) -> Option<ShieldBody> {
     try {
         .Some(std.json.decode_bytes<ShieldBody>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn steer_body(req: http.Request) -> Option<protocol.SteerRequest> {
+    try {
+        .Some(std.json.decode_bytes<protocol.SteerRequest>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn settings_body(req: http.Request) -> Option<SettingsPatch> {
+    try {
+        .Some(std.json.decode_bytes<SettingsPatch>(req.body_bytes())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn annotate_body(req: http.Request) -> Option<AnnotateBody> {
+    try {
+        .Some(std.json.decode_bytes<AnnotateBody>(req.body_bytes())?)
     } catch {
         std.json.Bad { .. } => .None,
     }
@@ -153,14 +191,54 @@ fn overlay_answer(driver: std.sync.Shared<OverlayDriver>, command: protocol.Over
     answer(std.json.encode(OverlayReply { ok: true, sent: sent }))
 }
 
+fn steer_answer(session: Session, body: protocol.SteerRequest) -> Answer {
+    let text = body.text.trim()
+    if text.is_empty() { return refusal(400, "steer text is required") }
+    session.steering.push(text)
+    answer(r#"{"ok":true,"queued":true}"#)
+}
+
+fn settings_get_answer(session: Session) -> Answer {
+    let settings = session.state.with { mut g =>
+        protocol.RuntimeSettings { cursor_speed: g.cursor_speed, voice_steer: g.voice_steer }
+    }
+    answer(std.json.encode(settings))
+}
+
+fn settings_set_answer(session: Session, patch: SettingsPatch) -> Answer needs { execution.OsBackend } {
+    session.state.with { mut g =>
+        if patch.cursor_speed is .Some(speed) { g.cursor_speed = speed }
+        if patch.voice_steer is .Some(enabled) { g.voice_steer = enabled }
+    }
+    if patch.cursor_speed is .Some(speed) {
+        let _ = try execution.OsBackend.set_cursor_speed(speed)
+    }
+    settings_get_answer(session)
+}
+
+fn annotate_answer(driver: std.sync.Shared<OverlayDriver>, body: AnnotateBody, muted: bool) -> Answer needs { execution.OsBackend, runtime.EventSink, std.sys.Process } {
+    let display = if body.display is .Some(rect) {
+        rect
+    } else if (try execution.OsBackend.observe_tree()) is .Ok(tree) {
+        tree.display.bounds()
+    } else {
+        protocol.Rect.new(0, 0, 1440, 900)
+    }
+    let command = protocol.OverlayCommand.Annotate { display: display, items: body.items.clone(), ttl_ms: body.ttl_ms }
+    overlay_answer(driver, command, muted)
+}
+
 fn audio_answer() -> Answer needs { execution.AudioBridge } {
     let caps = execution.AudioBridge.capabilities()
+    let mic_enabled = execution.AudioBridge.is_enabled(.Mic)
+    let loopback_enabled = execution.AudioBridge.is_enabled(.SystemLoopback)
     answer(std.json.encode(AudioStatus {
         mic_available: caps.mic_available,
         loopback_available: caps.loopback_available,
         local_stt_ready: caps.local_stt_ready,
-        mic_enabled: execution.AudioBridge.is_enabled(.Mic),
-        loopback_enabled: execution.AudioBridge.is_enabled(.SystemLoopback),
+        mic_enabled: mic_enabled,
+        loopback_enabled: loopback_enabled,
+        transcript: if mic_enabled || loopback_enabled { execution.AudioBridge.recent_transcript(.None, 30) } else { [] },
         note: caps.note.clone(),
     }))
 }

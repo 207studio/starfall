@@ -8,6 +8,8 @@ struct RouteState {
     cache: runtime.SkillCache,
     loaded: bool,
     mode: protocol.InputMode,
+    cursor_speed: protocol.CursorSpeed = protocol.CursorSpeed.Normal,
+    voice_steer: bool = false,
     runs: u64,
 }
 
@@ -18,28 +20,39 @@ pub struct Session {
     suspensions: runtime.SuspensionStore,
     approvals: runtime.ApprovalQueue,
     broker: runtime.HumanInputBroker,
+    steering: runtime.SteeringQueue,
     repro: std.sync.Mutex<Vec<protocol.ReproEvent>>,
 }
 
 pub fn Session.new() -> Session {
+    Session.with_cursor_speed(protocol.CursorSpeed.Normal)
+}
+
+fn config_session(config: ServerConfig) -> Session {
+    Session.with_cursor_speed(config.cursor_speed)
+}
+
+pub fn Session.with_cursor_speed(speed: protocol.CursorSpeed) -> Session {
     Session {
         summons: std.sync.Atomic.new(0),
         state: std.sync.Mutex.new(RouteState {
             cache: runtime.SkillCache.new(SKILL_CACHE_ENTRIES),
             loaded: false,
             mode: protocol.InputMode.Drive,
+            cursor_speed: speed,
             runs: 0,
         }),
         shield: std.sync.Mutex.new([]),
         suspensions: runtime.SuspensionStore.new(),
         approvals: runtime.ApprovalQueue.new(),
         broker: runtime.HumanInputBroker.new(),
+        steering: runtime.SteeringQueue.new(),
         repro: std.sync.Mutex.new([]),
     }
 }
 
 pub fn Session.close(move session: Session) {
-    let Session { summons, state, shield, suspensions, approvals, broker, repro } = move session
+    let Session { summons, state, shield, suspensions, approvals, broker, steering, repro } = move session
     let _ = std.sync.Atomic.into_inner(move summons)
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move shield)
@@ -47,6 +60,7 @@ pub fn Session.close(move session: Session) {
     runtime.SuspensionStore.close(move suspensions)
     runtime.ApprovalQueue.close(move approvals)
     runtime.HumanInputBroker.close(move broker)
+    runtime.SteeringQueue.close(move steering)
 }
 
 priv fn load_cache(path: str) -> runtime.SkillCache needs { std.sys.Fs } {
@@ -191,6 +205,7 @@ fn start_run(
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    session.steering.clear()
     let number = session.state.with { mut g =>
         g.runs = g.runs + 1
         g.runs
@@ -200,7 +215,7 @@ fn start_run(
     let before = cache_snapshot(session, config)
     let cache = before.clone()
     kill_switch.reset()
-    let status = runtime.run_task_managed(req, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions)
+    let status = runtime.run_task_steered(req, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions, session.steering)
     merge_promoted(session, config, req.goal, before, cache, status.receipts)
     record_repro_status(session, status)
     status
@@ -216,7 +231,7 @@ fn resume_run(
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
     let before = cache_snapshot(session, config)
     let cache = before.clone()
-    let status = runtime.resume_task_managed(cont, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions)
+    let status = runtime.resume_task_steered(cont, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions, session.steering)
     merge_promoted(session, config, cont.req.goal, before, cache, status.receipts)
     record_repro_status(session, status_since(status, cont.receipts.len()))
     status
@@ -283,6 +298,7 @@ fn respond_run(
 }
 
 fn cancel_pending(session: Session) needs { execution.ReceiptSink, runtime.EventSink, std.sys.Clock } {
+    session.steering.clear()
     for waiting in session.approvals.list() {
         if session.approvals.take(waiting.run_id) is .Some(pending) {
             drop_prompt(session.broker, waiting.run_id)

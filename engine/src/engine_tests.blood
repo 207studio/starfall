@@ -154,6 +154,32 @@ test "action parsing survives fence case, trailing fences and braces in prose" {
     assert parsed("Example: {\"example\":${json}} only") == Option.None
 }
 
+test "annotation and batch responses preserve nested actions in fences and prose" {
+    let mark = r#"{"action":"annotate","items":[{"kind":"text","text":"{Save}"}],"ttl_ms":900}"#
+    let batch = r#"{"action":"batch","actions":[{"action":"click","target_ref":"ID"},{"action":"type_text","text":"TEXT","target_ref":"ID","submit":true}]}"#
+    let annotation = protocol.ActionCommand.Annotate { items: [protocol.Annotation { kind: .Text, text: .Some("{Save}") }], ttl_ms: 900 }
+    let sequence = protocol.ActionCommand.Batch { actions: [
+        protocol.ActionCommand.Click { target_ref: .Some("ID") },
+        protocol.ActionCommand.TypeText { text: "TEXT", target_ref: .Some("ID"), submit: true },
+    ] }
+    for pair in [(mark, annotation), (batch, sequence)] {
+        for raw in [pair.0.clone(), "```json\n${pair.0}\n```\nMore prose", "Next ${pair.0} then verify."] {
+            assert parse_action_response(raw)? == pair.1
+        }
+    }
+}
+
+test "batch change expectations recurse through all actions" {
+    let mark = protocol.ActionCommand.Annotate { items: [] }
+    assert !expects_change(mark)
+    let reads = protocol.ActionCommand.Batch { actions: [mark, protocol.ActionCommand.BrowserRead { selector: "main" }] }
+    assert !expects_change(reads)
+    assert !expects_change(protocol.ActionCommand.Batch { actions: [] })
+    let edits = protocol.ActionCommand.Batch { actions: [reads, protocol.ActionCommand.TypeText { text: "x" }] }
+    assert expects_change(edits)
+    assert expects_change(protocol.ActionCommand.Batch { actions: [edits] })
+}
+
 test "visual change expectations cover holds, assertions and browser navigation" {
     assert expects_change(protocol.ActionCommand.KeyHold { key: "z", down: true })
     assert !expects_change(protocol.ActionCommand.Assert { contains_text: .Some("Saved") })

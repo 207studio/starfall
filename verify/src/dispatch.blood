@@ -84,6 +84,8 @@ pub fn perform(
         },
         .Wait { .. } => refused("wait requires observation"),
         .Assert { .. } => refused("assert requires observation"),
+        .Annotate { .. } => done_outcome("annotated"),
+        .Batch { .. } => refused("batch requires verified execution"),
         .Done { summary } => done_outcome(summary),
         .AskUser { prompt, .. } => done_outcome(prompt),
         .Abort { reason } => refused(reason),
@@ -102,6 +104,8 @@ pub fn action_name(action: protocol.ActionCommand) -> str {
         .KeyCombo { .. } => "key_combo",
         .KeyHold { .. } => "key_hold",
         .Assert { .. } => "assert",
+        .Annotate { .. } => "annotate",
+        .Batch { .. } => "batch",
         .OpenApp { .. } => "open_app",
         .OpenUrl { .. } => "open_url",
         .BrowserClick { .. } => "browser_click",
@@ -120,6 +124,13 @@ pub fn action_name(action: protocol.ActionCommand) -> str {
 
 pub fn is_replayable(action: protocol.ActionCommand) -> bool {
     match action {
+        .Annotate { .. } => false,
+        .Batch { actions } => {
+            for sub in actions {
+                if !is_replayable(sub) { return false }
+            }
+            !actions.is_empty()
+        },
         .Click { .. } | .Move { .. } | .Drag { .. } | .Scroll { .. } | .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .KeyHold { .. } | .OpenApp { .. } | .OpenUrl { .. } | .BrowserClick { .. } | .BrowserType { .. } | .Wait { .. } => true,
         .Assert { .. } | .BrowserRead { .. } | .RunShell { .. } | .FillSecret { .. } | .AskUser { .. } | .AgentStatus { .. } | .AgentMessage { .. } | .Done { .. } | .Abort { .. } => false,
     }

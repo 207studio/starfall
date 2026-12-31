@@ -121,6 +121,7 @@ test "replayable actions have stable names" {
 }
 
 test "non replayable actions have stable names" {
+    check_action(.Annotate { items: [] }, "annotate", false)
     check_action(.Assert {}, "assert", false)
     check_action(.BrowserRead { selector: "h1" }, "browser_read", false)
     check_action(.RunShell { command: "pwd" }, "run_shell", false)
@@ -130,6 +131,27 @@ test "non replayable actions have stable names" {
     check_action(.AgentMessage { app: "Editor", text: "x" }, "agent_message", false)
     check_action(.Done { summary: "ok" }, "done", false)
     check_action(.Abort { reason: "stop" }, "abort", false)
+}
+
+test "batch replay and points resolve each action against the snapshot" {
+    let tree = sample_tree()
+    let actions: Vec<protocol.ActionCommand> = [
+        .Click { target_ref: .Some("7") },
+        .TypeText { target_ref: .Some("field"), text: "x" },
+        .Drag { from: pt(1), to: pt(2) },
+    ]
+    let batch = protocol.ActionCommand.Batch { actions: actions.clone() }
+    check_action(batch, "batch", true)
+    check_action(.Batch { actions: [] }, "batch", false)
+    check_action(.Batch { actions: [.Click {}, .Annotate { items: [] }] }, "batch", false)
+    let node = target_node(batch, tree)
+    assert node == find_ref(tree, "save")
+    assert target_node(.Batch { actions: [] }, tree).is_none()
+    assert canonical_action(batch, node) == batch
+    assert !is_stale_replay(batch, tree)
+    assert is_stale_replay(.Batch { actions: [.Click {}, .Click { target_ref: .Some("gone") }] }, tree)
+    assert touched_points(batch, node, .Drive) == [pt(1), pt(2)]
+    assert batch_touched_points(actions, tree, .Drive) == [pt(20), pt(50), pt(1), pt(2)]
 }
 
 test "evidence starts failed with matching baseline digests" {
@@ -188,6 +210,18 @@ test "settle skips observation for zero budget or a tripped kill switch" {
     check_settle(os, "before", .None, 900, true, false, 0, 0)
 }
 
+test "strict text waits ignore an already changed frame until the text appears" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    let state = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let receipt = evidence(1, .Wait {}, os.tree)
+    provide { execution.MockOsBackend(state), std.sys.Clock.Test } {
+        let start = std.sys.Clock.now()
+        assert !settle(mut receipt, engine.tree_digest(os.tree), "older-frame", 80, .Some("Missing"), true, safety.KillSwitch.new())
+        assert std.sys.Clock.now() - start == 80000000
+    }
+}
+
 test "focused_node returns the deepest focused node and prefers interactive ties" {
     let tree = sample_tree()
     tree.nodes = [
@@ -206,6 +240,9 @@ priv struct StepRun {
     ok: bool,
     detail: str,
     outcome: protocol.StepOutcome,
+    post_hash: str,
+    observations: u64,
+    elapsed_ns: u64,
     log: Vec<str>,
 }
 
@@ -215,13 +252,20 @@ priv fn run_step(os: execution.MockOsState, action: protocol.ActionCommand, mode
     let switch = safety.KillSwitch.new()
     if stopped { switch.trip() }
     let receipts: Vec<protocol.StepReceipt> = []
-    let outcome = provide {
+    let (outcome, elapsed_ns) = provide {
         execution.MockOsBackend(state), execution.DenyAllSecretFiller(), execution.NoopBrowserExecutor(), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
     } {
-        checked_step(1, action, target_node(action, os.tree), os.tree, mode, switch, mut receipts)
+        let start = std.sys.Clock.now()
+        let result = checked_step(1, action, target_node(action, os.tree), os.tree, mode, switch, mut receipts)
+        (result, std.sys.Clock.now() - start)
     }
     assert receipts.len() == 1
-    StepRun { ok: outcome.ok, detail: outcome.detail.clone(), outcome: receipts[0].outcome, log: state.with_mutex { mut g => g.log.clone() } }
+    StepRun {
+        ok: outcome.ok, detail: outcome.detail.clone(), outcome: receipts[0].outcome,
+        post_hash: receipts[0].post_hash.clone(), elapsed_ns: elapsed_ns,
+        observations: state.with_mutex { mut g => g.observations },
+        log: state.with_mutex { mut g => g.log.clone() },
+    }
 }
 
 priv fn search_os(value: str) -> execution.MockOsState {
@@ -229,6 +273,78 @@ priv fn search_os(value: str) -> execution.MockOsState {
     os.tree.nodes[1].focused = true
     os.tree.nodes[1].value = .Some(value.clone())
     os
+}
+
+test "direct dispatch acknowledges annotations and refuses unverified batches" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    provide {
+        execution.MockOsBackend(state), execution.DenyAllSecretFiller(), execution.NoopBrowserExecutor(), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
+    } {
+        assert perform(.Annotate { items: [] }, .None, .Drive)? == done_outcome("annotated")
+        assert perform(.Batch { actions: [.Move { point: pt(1) }] }, .None, .Drive)? == refused("batch requires verified execution")
+    }
+    assert state.with_mutex { mut g => g.log.is_empty() }
+}
+
+test "annotate verifies without input observation or delay and respects the kill switch" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    let action = protocol.ActionCommand.Annotate { items: [protocol.Annotation { kind: .Circle }] }
+    let run = run_step(os, action, .Drive, false)
+    assert run.ok && run.outcome == .Verified && run.detail == "annotated"
+    assert run.log.is_empty() && run.observations == 0 && run.elapsed_ns == 0
+    assert run.post_hash == engine.tree_digest(os.tree)
+    let stopped = run_step(os, action, .Drive, true)
+    assert !stopped.ok && stopped.detail == "kill switch tripped"
+}
+
+test "wait_frame_change verifies a click with one fresh post-action tree and no sleep" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    let run = run_step(os, .Click { target_ref: .Some("n2") }, .Drive, false)
+    assert run.ok && run.outcome == .Verified
+    assert run.observations == 2 && run.elapsed_ns == 0
+    os.tree.nodes[1].focused = true
+    let digest = engine.tree_digest(os.tree)
+    assert run.post_hash == "${digest}:frame-2"
+}
+
+test "batch observes new focus between click typing and enter and retains the last hash" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    let batch = protocol.ActionCommand.Batch { actions: [
+        .Click { target_ref: .Some("n2") },
+        .TypeText { text: "hello" },
+        .KeyCombo { keys: ["enter"] },
+    ] }
+    let run = run_step(os, batch, .Drive, false)
+    assert run.ok && run.outcome == .Verified && run.detail == "batch executed (3 actions)"
+    assert run.log == ["click:300,116:1", "type:hello", "keys:enter"]
+    os.tree.nodes[1].focused = true
+    let digest = engine.tree_digest(os.tree)
+    assert run.post_hash == "${digest}:frame-4"
+}
+
+test "batch rechecks safety when focus becomes secure between actions" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    let secure = search_os("").tree
+    secure.nodes[1].secure = true
+    os.replace_at = 3
+    os.replacement = .Some(secure)
+    let run = run_step(os, .Batch { actions: [.Click { target_ref: .Some("n2") }, .TypeText { text: "hello" }] }, .Drive, false)
+    assert !run.ok && run.outcome == .Failed && run.detail == "Typing into a secure field is blocked"
+    assert run.log == ["click:300,116:1"]
+}
+
+test "batch rejects empty or nested actions and propagates uncertain verification" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    let empty = run_step(os, .Batch { actions: [] }, .Drive, false)
+    assert !empty.ok && empty.detail == "empty batch"
+    let nested = run_step(os, .Batch { actions: [.Batch { actions: [] }] }, .Drive, false)
+    assert !nested.ok && nested.detail == "nested batch is blocked"
+    os.frozen = true
+    let failed = run_step(os, .Batch { actions: [.Click { target_ref: .Some("n1") }, .KeyCombo { keys: ["enter"] }] }, .Drive, false)
+    assert !failed.ok && failed.outcome == .Uncertain && failed.log == ["click:140,116:1"]
+    let digest = engine.tree_digest(os.tree)
+    assert failed.post_hash == "${digest}:frame-1"
 }
 
 test "submit on an unchanged screen is uncertain even when the text is already present" {
@@ -506,7 +622,12 @@ priv layer TripAfter(event: str, switch: std.sync.Shared<safety.KillSwitch>, sta
         execution.OsBackend.observe_tree()?
     }
     fn frame_hash() -> str fails { execution.OsError } { execution.OsBackend.frame_hash()? }
+    fn wait_frame_change(since_hash: str, timeout_ms: u64) -> execution.FrameChange fails { execution.OsError } { execution.OsBackend.wait_frame_change(since_hash, timeout_ms)? }
     fn capture_frame() -> execution.RawFrame fails { execution.OsError } { execution.OsBackend.capture_frame()? }
+    fn set_cursor_speed(speed: protocol.CursorSpeed) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.set_cursor_speed(speed)? }
+    fn audio_start(source: protocol.AudioSourceKind) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.audio_start(source)? }
+    fn audio_stop(source: protocol.AudioSourceKind) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.audio_stop(source)? }
+    fn audio_poll(source: protocol.AudioSourceKind) -> execution.AudioPollReply fails { execution.OsError } { execution.OsBackend.audio_poll(source)? }
     fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.click(point, button, clicks, modifiers)? }
     fn move_cursor(point: protocol.Point) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.move_cursor(point)? }
     fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.drag(from, to, button, modifiers)? }
@@ -522,21 +643,30 @@ priv layer TripAfter(event: str, switch: std.sync.Shared<safety.KillSwitch>, sta
     fn ax_set_value(node_id: str, value: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.ax_set_value(node_id, value)? }
 }
 
-test "a kill switch tripped before submit reports itself and never presses enter" {
-    let os = search_os("")
-    os.replace_at = 3
-    os.replacement = .Some(protocol.UiTreeSnapshot {})
+priv fn check_trip_after(os: execution.MockOsState, action: protocol.ActionCommand, event: str) {
     let state = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
     defer { std.sync.Shared.release_mutex(move state) }
     let switch = std.sync.Shared.new(safety.KillSwitch.new())
     defer { std.sync.Shared.release(move switch) }
-    let action = protocol.ActionCommand.TypeText { text: "hello", target_ref: .Some("n2"), submit: true }
     let receipts: Vec<protocol.StepReceipt> = []
     provide { execution.MockOsBackend(state), execution.DenyAllSecretFiller(), execution.NoopBrowserExecutor(), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test } {
-        provide { TripAfter("type:hello", switch, state) } {
+        provide { TripAfter(event, switch, state) } {
             let outcome = switch.with { ks => checked_step(1, action, target_node(action, os.tree), os.tree, .Drive, ks, mut receipts) }
             assert !outcome.ok && outcome.detail == "kill switch tripped"
         }
     }
-    assert state.with_mutex { mut g => g.log.clone() } == ["type:hello"]
+    assert state.with_mutex { mut g => g.log.clone() } == [event.clone()]
+}
+
+test "a kill switch tripped before submit reports itself and never presses enter" {
+    let os = search_os("")
+    os.replace_at = 3
+    os.replacement = .Some(protocol.UiTreeSnapshot {})
+    let action = protocol.ActionCommand.TypeText { text: "hello", target_ref: .Some("n2"), submit: true }
+    check_trip_after(os, action, "type:hello")
+}
+
+test "batch stops when the kill switch trips during the observation between actions" {
+    let batch = protocol.ActionCommand.Batch { actions: [.Move { point: pt(10) }, .KeyCombo { keys: ["enter"] }] }
+    check_trip_after(search_os(""), batch, "move:10,10")
 }

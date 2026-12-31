@@ -78,7 +78,7 @@ priv fn clicks(state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>) ->
     let out: Vec<str> = []
     let log = state.with_mutex { mut g => g.log.clone() }
     for line in log {
-        if line != "reset_input" { out.push(line.clone()) }
+        if line != "reset_input" && !line.starts_with("cursor_speed:") { out.push(line.clone()) }
     }
     out
 }
@@ -162,10 +162,12 @@ test "every overlay command encodes to one tagged ndjson line" {
         protocol.OverlayCommand.Dismiss,
         protocol.OverlayCommand.VoiceState { state: .Listening },
         protocol.OverlayCommand.Guide { display: rect, step: step },
+        protocol.OverlayCommand.Annotate { display: rect, items: [protocol.Annotation { kind: .Circle }], ttl_ms: 4000 },
+        protocol.OverlayCommand.ClearAnnotations,
         protocol.OverlayCommand.Hide,
         protocol.OverlayCommand.Quit,
     ]
-    let tags = ["show", "summon", "dismiss", "voice_state", "guide", "hide", "quit"]
+    let tags = ["show", "summon", "dismiss", "voice_state", "guide", "annotate", "clear_annotations", "hide", "quit"]
     for i in 0..commands.len() {
         let line = encode_overlay_ndjson(commands[i])
         assert line.ends_with("\n")
@@ -639,15 +641,17 @@ test "a pending question accepts one answer" {
     provide { std.sys.SystemProcess } { release_driver(move driver) }
 }
 
-test "audio sources report and toggle their enabled state" {
-    let ring = std.sync.Shared.new(std.sync.Mutex.new(execution.AudioRingState { mic_enabled: false, loopback_enabled: false, segments: [] }))
-    defer { std.sync.Shared.release_mutex(move ring) }
+test "worker routes accept authenticated steering directly and stop clears the queue" {
     let state = mock_state()
     defer { std.sync.Shared.release_mutex(move state) }
     let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
     defer { std.sync.Shared.release_mutex(move events) }
-    let locks = execution.DisplayLockTable.new()
-    let kill = safety.KillSwitch.new()
+    let session = std.sync.Shared.new(Session.new())
+    defer { std.sync.Shared.release_with(move session) { move s => Session.close(move s) } }
+    let locks = std.sync.Shared.new(execution.DisplayLockTable.new())
+    defer { std.sync.Shared.release_with(move locks) { move l => execution.DisplayLockTable.close(move l) } }
+    let kill = std.sync.Shared.new(safety.KillSwitch.new())
+    defer { std.sync.Shared.release(move kill) }
     let driver = std.sync.Shared.new(OverlayDriver.buffer())
     provide {
         execution.MockOsBackend(state),
@@ -657,7 +661,50 @@ test "audio sources report and toggle their enabled state" {
         execution.DenyAllSecretFiller(),
         execution.NoopBrowserExecutor(),
         execution.NoopShellExecutor(),
-        execution.LocalAudioBridge(ring, protocol.AudioCapabilities { mic_available: true }),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        SharedExchange(ServerConfig { control_secret: "k3y" }, session, locks, kill, events, driver, false),
+    } {
+        let path = "/v1/starfall/steer"
+        let note = r#"{"text":"  save first  ","source":"voice"}"#
+        assert posted(path, note).status == 403
+        for invalid in ["{}", "{", r#"{"text":"  "}"#] {
+            assert http.call_exchange(http.TestReq.post(path).body_json(invalid).header("X-Starfall-Secret", "k3y")).status == 400
+        }
+        assert !session.with { s => s.steering.has_pending() }
+        let ok = http.call_exchange(http.TestReq.post(path).body_json(note).header("X-Starfall-Secret", "k3y"))
+        assert ok.status == 200
+        assert body_of(ok) == r#"{"ok":true,"queued":true}"#
+        assert session.with { s => s.steering.drain() } == ["save first"]
+        assert http.call_exchange(http.TestReq.post(path).body_json(note).header("X-Starfall-Secret", "k3y")).status == 200
+        assert http.call_exchange(http.TestReq.post("/v1/starfall/stop").header("X-Starfall-Secret", "k3y")).status == 200
+        assert !session.with { s => s.steering.has_pending() }
+        assert sent(driver) == [encode_overlay_ndjson(protocol.OverlayCommand.ClearAnnotations)]
+    }
+    provide { std.sys.SystemProcess } { release_driver(move driver) }
+}
+
+test "settings patch the backend and supply cursor defaults to run and ask" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
         execution.NoopPeerAgentBus(),
         engine.ScriptedPlanner([]),
         runtime.MemoryEventSink(events),
@@ -665,22 +712,87 @@ test "audio sources report and toggle their enabled state" {
         std.sys.SystemFs,
         std.sys.Env.Empty,
         std.sys.SystemProcess,
-        StarfallDrivenRoutes(ServerConfig {}, move locks, move kill, events, driver),
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        let path = "/v1/starfall/settings"
+        assert fetched(http.TestReq.get(path)) == r#"{"cursor_speed":"normal","voice_steer":false}"#
+        assert posted(path, r#"{"cursor_speed":"invalid"}"#).status == 400
+        assert body_of(posted(path, r#"{"voice_steer":true}"#)) == r#"{"cursor_speed":"normal","voice_steer":true}"#
+        assert state.with_mutex { mut g => g.log.is_empty() }
+        let updated = posted(path, r#"{"cursor_speed":"fast"}"#)
+        assert updated.status == 200
+        assert body_of(updated) == r#"{"cursor_speed":"fast","voice_steer":true}"#
+        assert state.with_mutex { mut g => g.cursor_speed } == protocol.CursorSpeed.Fast
+        assert fetched(http.TestReq.get(path)) == body_of(updated)
+        let override_body = r#"{"goal":"click Save","cursor_speed":"normal"}"#
+        assert status_of(posted("/v1/starfall/run", override_body)).state == protocol.RunState.Completed
+        assert state.with_mutex { mut g => g.cursor_speed } == protocol.CursorSpeed.Normal
+        assert status_of(posted("/v1/starfall/ask", r#"{"text":"scroll down"}"#)).state == protocol.RunState.Completed
+        assert state.with_mutex { mut g => g.cursor_speed } == protocol.CursorSpeed.Fast
+        assert posted("/run", override_body).status == 200
+        assert state.with_mutex { mut g => g.cursor_speed } == protocol.CursorSpeed.Normal
+        assert status_of(posted("/v1/starfall/run", r#"{"goal":"click Save"}"#)).state == protocol.RunState.Completed
+        assert state.with_mutex { mut g => g.cursor_speed } == protocol.CursorSpeed.Fast
+        assert body_of(posted(path, r#"{"voice_steer":false}"#)) == r#"{"cursor_speed":"fast","voice_steer":false}"#
+    }
+}
+
+test "audio reports only recent streaming transcripts while enabled" {
+    let ring = std.sync.Shared.new(std.sync.Mutex.new(execution.AudioRingState { mic_enabled: false, loopback_enabled: false, segments: [] }))
+    defer { std.sync.Shared.release_mutex(move ring) }
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.StreamingAudioBridge(ring, protocol.AudioCapabilities { mic_available: true }),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
     } {
         let before = fetched(http.TestReq.get("/v1/starfall/audio"))
         assert before.contains("\"mic_available\":true")
         assert before.contains("\"mic_enabled\":false")
         assert before.contains("\"loopback_enabled\":false")
+        assert before.contains(r#""transcript":[]"#)
         let on = posted("/v1/starfall/audio", "{\"source\":\"mic\",\"enabled\":true}")
         assert on.status == 200
         assert body_of(on).contains("\"mic_enabled\":true")
-        assert fetched(http.TestReq.get("/v1/starfall/audio")).contains("\"mic_enabled\":true")
+        let recent = protocol.AudioTranscriptSegment { source: .Mic, started_at_ms: 31000, ended_at_ms: 32000, text: "save first" }
+        state.with_mutex { mut g =>
+            g.pending_audio = [
+                protocol.AudioTranscriptSegment { source: .Mic, started_at_ms: 0, ended_at_ms: 1000, text: "old" },
+                recent.clone(),
+            ]
+        }
+        let live = std.json.decode<AudioStatus>(fetched(http.TestReq.get("/v1/starfall/audio")))?
+        assert live.mic_enabled
+        assert live.transcript == [recent]
+        let off = posted("/v1/starfall/audio", r#"{"source":"mic","enabled":false}"#)
+        assert off.status == 200
+        assert body_of(off).contains(r#""transcript":[]"#)
+        let disabled = fetched(http.TestReq.get("/v1/starfall/audio"))
+        assert disabled.contains(r#""transcript":[]"#)
+        assert !disabled.contains("save first")
         let denied = posted("/v1/starfall/audio", "{\"source\":\"system_loopback\",\"enabled\":true}")
         assert denied.status == 501
         assert body_of(denied).contains("error")
         assert posted("/v1/starfall/audio", "{\"source\":\"mic\"}").status == 400
     }
-    provide { std.sys.SystemProcess } { release_driver(move driver) }
 }
 
 test "overlay commands and guide runs reach the overlay driver" {
@@ -691,6 +803,7 @@ test "overlay commands and guide runs reach the overlay driver" {
     let locks = execution.DisplayLockTable.new()
     let kill = safety.KillSwitch.new()
     let driver = std.sync.Shared.new(OverlayDriver.buffer())
+    defer { provide { std.sys.SystemProcess } { release_driver(move driver) } }
     provide {
         execution.MockOsBackend(state),
         execution.AllowAllSurfacePolicy(),
@@ -726,8 +839,27 @@ test "overlay commands and guide runs reach the overlay driver" {
         assert guided.status == 200
         assert sent(driver).len() == 4
         assert sent(driver)[3].contains("Run step")
+
+        state.with_mutex { mut g => g.tree.display.origin_x = -1440 }
+        assert posted("/v1/starfall/annotate", "{}").status == 400
+        let automatic = posted("/v1/starfall/annotate", r#"{"items":[{"kind":"circle"}]}"#)
+        assert body_of(automatic) == r#"{"ok":true,"sent":true}"#
+        assert std.json.decode<protocol.OverlayCommand>(sent(driver)[4].trim())? == protocol.OverlayCommand.Annotate {
+            display: protocol.Rect.new(-1440, 0, 1440, 900),
+            items: [protocol.Annotation { kind: .Circle }],
+            ttl_ms: 4000,
+        }
+        let explicit = posted("/v1/starfall/annotate", r#"{"display":{"x":20,"y":10,"w":800,"h":600},"items":[{"kind":"box"}],"ttl_ms":875}"#)
+        assert explicit.status == 200
+        assert std.json.decode<protocol.OverlayCommand>(sent(driver)[5].trim())? == protocol.OverlayCommand.Annotate {
+            display: protocol.Rect.new(20, 10, 800, 600),
+            items: [protocol.Annotation { kind: .Box }],
+            ttl_ms: 875,
+        }
+        assert posted("/v1/starfall/stop", "{}").status == 200
+        assert sent(driver)[6] == encode_overlay_ndjson(protocol.OverlayCommand.ClearAnnotations)
+        assert fetched(http.TestReq.get("/v1/starfall/events")).contains("clear_annotations")
     }
-    provide { std.sys.SystemProcess } { release_driver(move driver) }
 }
 
 priv const HOVER_BRIDGE: str = r#"#!/bin/sh
@@ -1206,13 +1338,13 @@ test "a configured secret guards every mutating route and leaves reads open" {
         std.sys.SystemProcess,
         StarfallRoutes(ServerConfig { control_secret: "k3y" }, move locks, move kill, events),
     } {
-        for path in ["/run", "/stop", "/mode", "/v1/starfall/run", "/v1/starfall/ask", "/v1/starfall/stop", "/v1/starfall/mode", "/v1/starfall/peers/send", "/v1/starfall/approve", "/v1/starfall/respond", "/v1/starfall/overlay", "/v1/starfall/audio", "/v1/starfall/shield", "/v1/starfall/test"] {
+        for path in ["/run", "/stop", "/mode", "/v1/starfall/run", "/v1/starfall/ask", "/v1/starfall/stop", "/v1/starfall/mode", "/v1/starfall/peers/send", "/v1/starfall/approve", "/v1/starfall/respond", "/v1/starfall/overlay", "/v1/starfall/audio", "/v1/starfall/shield", "/v1/starfall/test", "/v1/starfall/steer", "/v1/starfall/settings", "/v1/starfall/annotate"] {
             let bare = posted(path, "{}")
             assert bare.status == 403
             assert body_of(bare).contains("auth_required")
             assert http.call_exchange(http.TestReq.post(path).body_json("{}").header("X-Starfall-Secret", "wrong")).status == 403
         }
-        for path in ["/health", "/doctor", "/observe", "/events", "/v1/starfall/peers", "/v1/starfall/audio", "/v1/starfall/approvals", "/v1/starfall/cursor-context", "/v1/starfall/summon", "/v1/starfall/capture", "/v1/starfall/repro"] {
+        for path in ["/health", "/doctor", "/observe", "/events", "/v1/starfall/peers", "/v1/starfall/audio", "/v1/starfall/approvals", "/v1/starfall/cursor-context", "/v1/starfall/summon", "/v1/starfall/capture", "/v1/starfall/repro", "/v1/starfall/settings"] {
             assert http.call_exchange(http.TestReq.get(path)).status == 200
         }
         assert clicks(state).is_empty()
@@ -1291,12 +1423,16 @@ test "answers and approvals resume with the full earlier history" {
         std.sys.SystemProcess,
         StarfallRoutes(ServerConfig {}, move locks, move kill, events),
     } {
+        assert posted("/v1/starfall/steer", r#"{"text":"previous run"}"#).status == 200
         let asked = run_goal("drive")
         assert asked.state == protocol.RunState.WaitingHumanInput
+        assert !joined(asks, 0).contains("previous run")
+        assert posted("/v1/starfall/steer", r#"{"text":"  keep a copy  "}"#).status == 200
         let reply = body_of(posted("/v1/starfall/respond", "{\"run_id\":\"${asked.run_id}\",\"answer\":\"notes.txt\"}"))
         assert reply.contains("waiting_confirmation")
         assert joined(asks, 2).contains("#0 Finder planner click [Save]")
         assert joined(asks, 2).contains("User answered: notes.txt")
+        assert joined(asks, 2).contains("User steering: keep a copy")
         let done = status_of(decide(asked.run_id, true))
         assert done.state == protocol.RunState.Completed
         assert joined(asks, 3).contains("#0 Finder planner click [Save]")

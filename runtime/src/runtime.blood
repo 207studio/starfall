@@ -48,6 +48,13 @@ fn clear_takeover() needs { execution.OsBackend } {
 
 fn performs_input(action: protocol.ActionCommand) -> bool {
     match action {
+        .Annotate { .. } => false,
+        .Batch { actions } => {
+            for sub in actions {
+                if performs_input(sub) { return true }
+            }
+            false
+        },
         .Done { .. } | .Abort { .. } | .AskUser { .. } | .Wait { .. } | .Assert { .. } | .AgentStatus { .. } | .BrowserClick { .. } | .BrowserType { .. } | .BrowserRead { .. } => false,
         _ => true,
     }
@@ -300,6 +307,104 @@ priv fn recentered(action: protocol.ActionCommand, node: Option<protocol.UiNode>
     action.clone()
 }
 
+fn evaluate_action(action: protocol.ActionCommand, node: Option<protocol.UiNode>, marked: protocol.UiTreeSnapshot, tripped: bool) -> protocol.SafetyVerdict {
+    if action is .Batch { actions } {
+        let sub_nodes: Vec<Option<protocol.UiNode>> = []
+        for sub in actions { sub_nodes.push(verify.target_node(sub, marked)) }
+        return safety.evaluate_batch(actions, sub_nodes, tripped)
+    }
+    safety.evaluate(action, node, tripped)
+}
+
+fn dispatch_points(action: protocol.ActionCommand, node: Option<protocol.UiNode>, marked: protocol.UiTreeSnapshot, mode: protocol.InputMode) -> Vec<protocol.Point> {
+    if action is .Batch { actions } { return verify.batch_touched_points(actions, marked, mode) }
+    verify.touched_points(action, node, mode)
+}
+
+priv fn annotate(action: protocol.ActionCommand, tree: protocol.UiTreeSnapshot) needs { EventSink } {
+    if action is .Annotate { items, ttl_ms } {
+        EventSink.emit(protocol.SessionEvent.Overlay {
+            command: protocol.OverlayCommand.Annotate { display: tree.display.bounds(), items: items.clone(), ttl_ms: ttl_ms },
+        })
+    }
+}
+
+priv fn batch_failure(step: u32, sub: protocol.ActionCommand, tree: protocol.UiTreeSnapshot, reason: str, mut receipts: Vec<protocol.StepReceipt>) -> execution.ExecOutcome {
+    let receipt = verify.evidence(step, sub, tree)
+    receipt.reason = reason.clone()
+    if reason == verify.STALE_TARGET { receipt.outcome = .Uncertain }
+    receipts.push(receipt.clone())
+    verify.refused(reason)
+}
+
+fn dispatch_checked(
+    step: u32,
+    action: protocol.ActionCommand,
+    node: Option<protocol.UiNode>,
+    tree: protocol.UiTreeSnapshot,
+    marked: protocol.UiTreeSnapshot,
+    mode: protocol.InputMode,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    steering: SteeringQueue,
+    mut batch_interrupted: bool,
+    mut receipts: Vec<protocol.StepReceipt>,
+) -> execution.ExecOutcome needs { execution.OsBackend, execution.SurfacePolicy, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
+    let .Batch { actions } = action else {
+        if !kill_switch.is_tripped() { annotate(action, tree) }
+        return verify.checked_step(step, action, node, tree, mode, kill_switch, mut receipts)
+    }
+    let batch_tree = tree.clone()
+    for i in 0..actions.len() {
+        if kill_switch.is_tripped() { return verify.refused("kill switch tripped") }
+        let sub = actions[i].clone()
+        let pending = i > 0 && steering.has_pending()
+        if i > 0 && !pending {
+            let observed = try execution.OsBackend.observe_tree()
+            let .Ok(next) = observed else {
+                return batch_failure(step, sub, batch_tree, "observe failed mid-batch", mut receipts)
+            }
+            batch_tree = next.clone()
+            if execution.SurfacePolicy.check_surface(batch_tree.app_name, batch_tree.window_title) == .Deny {
+                return batch_failure(step, sub, batch_tree, "surface denied by policy", mut receipts)
+            }
+        }
+        if kill_switch.is_tripped() { return verify.refused("kill switch tripped") }
+        if pending || (i > 0 && steering.has_pending()) {
+            batch_interrupted = true
+            return verify.refused("batch interrupted by user steering after ${i} actions")
+        }
+        let original = verify.target_node(sub, marked)
+        let sub_node = if i == 0 { original.clone() } else {
+            let live = perception.assign_som_marks(safety.redact_snapshot(batch_tree).0)
+            verify.target_node(sub, live.0)
+        }
+        let fresh = safety.evaluate(sub, sub_node, kill_switch.is_tripped())
+        if fresh.action == .Deny {
+            let reason = if fresh.rule_id == "stale_target" { verify.STALE_TARGET } else { fresh.reason.clone() }
+            return batch_failure(step, sub, batch_tree, reason, mut receipts)
+        }
+        if verify.explicit_ref(sub).is_some() && !engine.same_element(original, sub_node) {
+            return batch_failure(step, sub, batch_tree, verify.STALE_TARGET, mut receipts)
+        }
+        if fresh.action == .Confirm {
+            let initial = safety.evaluate(sub, original, false)
+            if initial.action != .Confirm || initial.rule_id != fresh.rule_id || !engine.same_element(original, sub_node) {
+                return batch_failure(step, sub, batch_tree, verify.STALE_TARGET, mut receipts)
+            }
+        }
+        for point in verify.touched_points(sub, sub_node, mode) {
+            if shield.is_shielded(point) {
+                return batch_failure(step, sub, batch_tree, "dispatch_shield", mut receipts)
+            }
+        }
+        annotate(sub, batch_tree)
+        let outcome = verify.checked_step(step, sub, sub_node, batch_tree, mode, kill_switch, mut receipts)
+        if !outcome.ok { return outcome }
+    }
+    verify.done_outcome("batch executed (${actions.len()} actions)")
+}
+
 priv fn drive_loop(
     cont: RunContinuation,
     run_id: str,
@@ -310,6 +415,7 @@ priv fn drive_loop(
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
+    steering: SteeringQueue,
     mut receipts: Vec<protocol.StepReceipt>,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let req = cont.req.clone()
@@ -327,14 +433,30 @@ priv fn drive_loop(
     let replay: Vec<protocol.ActionCommand> = []
     let replay_sigs: Vec<str> = []
     let replaying = false
+    let replan = false
 
-    if req.mode == protocol.InputMode.Drive { clear_takeover() }
+    if req.mode == protocol.InputMode.Drive {
+        clear_takeover()
+        let _ = try { execution.OsBackend.set_cursor_speed(req.cursor_speed)? } catch { _ => execution.ExecOutcome { ok: false, rung: .HidCoordinate } }
+    }
     if scripted && start_step.to_u64() >= script_len {
         return ending(.Completed, .Completed, "script completed", start_step)
     }
 
     for step in start_step..req.max_steps {
         if kill_switch.is_tripped() { return killed(step) }
+        let notes = steering.drain()
+        if replan || !notes.is_empty() {
+            replaying = false
+            cacheable = false
+            scripted = false
+            req.scripted_actions = []
+            replan = false
+        }
+        for note in notes {
+            EventSink.emit(protocol.SessionEvent.Steered { run_id: run_id.clone(), text: note.clone() })
+            history.push("User steering: ${note}")
+        }
         let observed: Result<protocol.UiTreeSnapshot, str> = try {
             Result.Ok(execution.OsBackend.observe_tree()?)
         } catch {
@@ -401,7 +523,7 @@ priv fn drive_loop(
                 via = "skill_cache"
             }
         }
-        if chosen.is_none() && step == 0 && !traversal && req.allow_reflex {
+        if chosen.is_none() && step == 0 && notes.is_empty() && !traversal && req.allow_reflex {
             if perception.match_reflex(req.goal, marked.0) is .Some(reflex) {
                 chosen = .Some(reflex.clone())
                 via = "reflex"
@@ -413,7 +535,7 @@ priv fn drive_loop(
                     return failed("engine '$wanted' is not available", step)
                 }
             }
-            if !history.is_empty() {
+            if !history.is_empty() && notes.is_empty() {
                 let last = history.len() - 1
                 for focused in redacted.0.nodes {
                     if focused.focused && !focused.secure && !focused.title.is_empty() {
@@ -476,7 +598,7 @@ priv fn drive_loop(
 
         let last_scripted = scripted && step.to_u64() + 1 == script_len
         let last_replayed = replaying && step.to_u64() + 1 == replay.len()
-        let verdict = safety.evaluate(action, node, kill_switch.is_tripped())
+        let verdict = evaluate_action(action, node, marked.0, kill_switch.is_tripped())
         match verdict.action {
             .Deny => {
                 EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: run_id.clone(), verdict: verdict.clone() })
@@ -535,7 +657,7 @@ priv fn drive_loop(
             .Allow => {},
         }
 
-        for point in verify.touched_points(action, node, req.mode) {
+        for point in dispatch_points(action, node, marked.0, req.mode) {
             if shield.is_shielded(point) {
                 EventSink.emit(protocol.SessionEvent.SafetyDecision {
                     run_id: run_id.clone(),
@@ -585,7 +707,8 @@ priv fn drive_loop(
         let driving = req.mode == protocol.InputMode.Drive && performs_input(action)
         if driving { EventSink.emit(protocol.SessionEvent.DriveStateChanged { run_id: run_id.clone(), driving: true }) }
         let exec_ns = std.sys.Clock.now()
-        let outcome = verify.checked_step(step, action, node, tree, req.mode, kill_switch, mut receipts)
+        let batch_interrupted = false
+        let outcome = dispatch_checked(step, action, node, tree, marked.0, req.mode, kill_switch, shield, steering, mut batch_interrupted, mut receipts)
         let exec_us = micros_since(exec_ns)
         if driving { EventSink.emit(protocol.SessionEvent.DriveStateChanged { run_id: run_id.clone(), driving: false }) }
 
@@ -603,27 +726,43 @@ priv fn drive_loop(
             detail: outcome.detail.clone(),
         })
 
-        let target: Option<protocol.Rect> = .None
-        if node is .Some(found) { target = .Some(found.bounds) }
-        let cursor_point: Option<protocol.Point> = .None
-        let ripple = false
-        if action is .Click { point, .. } {
-            cursor_point = verify.click_point(point, node)
-            ripple = outcome.ok
+        if batch_interrupted {
+            replan = true
+            record(run_id, step, .Blocked, outcome.detail)
+            history.push(outcome.detail.clone())
+            previous = .Some(redacted.0.clone())
+            continue
         }
-        let phase: protocol.OverlayPhase = if replaying { .SkillReplay } else { .Acting }
-        EventSink.emit(protocol.SessionEvent.Overlay {
-            command: protocol.OverlayCommand.Show {
-                display: tree.display.bounds(),
-                window: .Some(tree.window_bounds),
-                target: target,
-                cursor: cursor_point,
-                click_ripple: ripple,
-                phase: phase,
-                label: name.clone(),
-                elapsed_ms: micros_since(started_ns) / 1000,
-            },
-        })
+
+        let annotated = action is .Annotate { .. }
+        if action is .Batch { actions } {
+            for sub in actions {
+                if sub is .Annotate { .. } { annotated = true }
+            }
+        }
+        if !annotated {
+            let target: Option<protocol.Rect> = .None
+            if node is .Some(found) { target = .Some(found.bounds) }
+            let cursor_point: Option<protocol.Point> = .None
+            let ripple = false
+            if action is .Click { point, .. } {
+                cursor_point = verify.click_point(point, node)
+                ripple = outcome.ok
+            }
+            let phase: protocol.OverlayPhase = if replaying { .SkillReplay } else { .Acting }
+            EventSink.emit(protocol.SessionEvent.Overlay {
+                command: protocol.OverlayCommand.Show {
+                    display: tree.display.bounds(),
+                    window: .Some(tree.window_bounds),
+                    target: target,
+                    cursor: cursor_point,
+                    click_ripple: ripple,
+                    phase: phase,
+                    label: name.clone(),
+                    elapsed_ms: micros_since(started_ns) / 1000,
+                },
+            })
+        }
 
         if kill_switch.is_tripped() { return killed(step + 1) }
         if !outcome.ok {
@@ -638,7 +777,8 @@ priv fn drive_loop(
         record(run_id, step, .Executed, "$name via $via")
 
         let finished: Option<str> = .None
-        if last_scripted {
+        replan = (last_scripted || last_replayed || via == "reflex") && steering.has_pending()
+        if last_scripted && !replan {
             finished = .Some("script completed")
         } else if action is .Done(summary) {
             finished = .Some(summary.clone())
@@ -650,9 +790,9 @@ priv fn drive_loop(
                     signatures.push(node_signature(node))
                 }
             }
-            if via == "reflex" {
+            if via == "reflex" && !replan {
                 finished = .Some("reflex $name completed")
-            } else if last_replayed {
+            } else if last_replayed && !replan {
                 finished = .Some("skill replay completed")
             }
         }
@@ -691,6 +831,7 @@ priv fn drive_leased(
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
+    steering: SteeringQueue,
     mut receipts: Vec<protocol.StepReceipt>,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let start_step = cont.next_step
@@ -705,7 +846,7 @@ priv fn drive_leased(
         .Err(message) => return failed(message, start_step),
     }
     if lease_conflict(locks, display_id, run_id) is .Some(message) { return failed(message, start_step) }
-    let result = drive_loop(cont, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, mut receipts)
+    let result = drive_loop(cont, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, steering, mut receipts)
     let _ = locks.release(display_id, run_id)
     result
 }
@@ -720,6 +861,7 @@ priv fn run_from(
     approvals: ApprovalQueue,
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
+    steering: SteeringQueue,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let started_ns = std.sys.Clock.now()
     let req = cont.req.clone()
@@ -727,9 +869,9 @@ priv fn run_from(
     let result = if req.mode == protocol.InputMode.Guide {
         guide(req, run_id, kill_switch)
     } else if execution.DisplayLockTable.requires_lease(req.mode) {
-        drive_leased(cont, run_id, locks, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, mut receipts)
+        drive_leased(cont, run_id, locks, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, steering, mut receipts)
     } else {
-        drive_loop(cont, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, mut receipts)
+        drive_loop(cont, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, steering, mut receipts)
     }
     let status = protocol.TaskRunStatus {
         run_id: run_id.clone(),
@@ -787,9 +929,26 @@ pub fn run_task_managed(
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
+    let steering = SteeringQueue.new()
+    defer { SteeringQueue.close(move steering) }
+    run_task_steered(req, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering)
+}
+
+pub fn run_task_steered(
+    req: protocol.TaskRunRequest,
+    run_id: str,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    mut cache: SkillCache,
+    approvals: ApprovalQueue,
+    broker: HumanInputBroker,
+    suspensions: SuspensionStore,
+    steering: SteeringQueue,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     EventSink.emit(protocol.SessionEvent.RunStarted { run_id: run_id.clone(), goal: req.goal.clone(), mode: req.mode })
     let cont = RunContinuation { req: req.clone(), next_step: 0, history: [], receipts: [] }
-    run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions)
+    run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering)
 }
 
 pub fn resume_task_with_approvals(
@@ -818,5 +977,22 @@ pub fn resume_task_managed(
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
-    run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions)
+    let steering = SteeringQueue.new()
+    defer { SteeringQueue.close(move steering) }
+    resume_task_steered(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering)
+}
+
+pub fn resume_task_steered(
+    cont: RunContinuation,
+    run_id: str,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    mut cache: SkillCache,
+    approvals: ApprovalQueue,
+    broker: HumanInputBroker,
+    suspensions: SuspensionStore,
+    steering: SteeringQueue,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
+    run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering)
 }

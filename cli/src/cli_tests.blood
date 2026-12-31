@@ -45,6 +45,40 @@ test "parse_args handles up and stack flags" {
     assert parse_args(["up", "--nope"]) is .Invalid { .. }
 }
 
+test "run and serve parse every cursor speed" {
+    assert StackOptions {}.cursor_speed == protocol.CursorSpeed.Normal
+    assert usage_text().contains("[--cursor-speed slow|normal|fast|instant]")
+    for pair in [
+        ("slow", protocol.CursorSpeed.Slow),
+        ("normal", protocol.CursorSpeed.Normal),
+        ("fast", protocol.CursorSpeed.Fast),
+        ("instant", protocol.CursorSpeed.Instant),
+    ] {
+        assert parse_args(["run", "save", "--cursor-speed", pair.0.clone()]) == .Run {
+            goal: "save",
+            mode: .Drive,
+            allow_reflex: true,
+            stack: StackOptions { cursor_speed: pair.1 },
+        }
+        assert parse_args(["serve", "--cursor-speed", pair.0.clone()]) == .Serve {
+            host: "127.0.0.1",
+            port: 4317,
+            web_dir: "",
+            overlay_bin: "",
+            stack: StackOptions { cursor_speed: pair.1 },
+        }
+    }
+}
+
+test "cursor speed rejects unknown and missing values" {
+    let unknown = CliCommand.Invalid { message: "unknown cursor speed: bogus" }
+    let missing = CliCommand.Invalid { message: "missing value for --cursor-speed" }
+    assert parse_args(["run", "save", "--cursor-speed", "bogus"]) == unknown
+    assert parse_args(["run", "save", "--cursor-speed"]) == missing
+    assert parse_args(["serve", "--cursor-speed", "bogus"]) == unknown
+    assert parse_args(["serve", "--cursor-speed"]) == missing
+}
+
 test "discover_binary prefers explicit then first existing candidate" {
     provide { std.sys.MemFs } {
         try {
@@ -76,12 +110,28 @@ test "hud_url brackets the IPv6 loopback" {
 
 test "overlay_smoke_lines emit valid ndjson commands" {
     let lines = overlay_smoke_lines()
-    assert lines.len() == 5
+    assert lines.len() == 7
+    for line in lines {
+        assert line.ends_with("\n")
+        assert !line.trim().contains("\n")
+        let _ = std.json.decode<protocol.OverlayCommand>(line.trim())?
+    }
     assert lines[0].contains(r#""type":"summon""#)
     assert lines[1].contains(r#""type":"show""#)
     assert lines[2].contains(r#""type":"guide""#)
-    assert lines[3].contains(r#""type":"hide""#)
-    assert lines[4].contains(r#""type":"quit""#)
+    assert lines[3].contains(r#""type":"annotate""#)
+    assert lines[4].contains(r#""type":"clear_annotations""#)
+    assert lines[5].contains(r#""type":"hide""#)
+    assert lines[6].contains(r#""type":"quit""#)
+    let annotation = std.json.decode<protocol.OverlayCommand>(lines[3].trim())?
+    if annotation is .Annotate { items, .. } {
+        assert items.len() == 3
+        assert items[0].kind == .Circle
+        assert items[1].kind == .Arrow
+        assert items[2].kind == .Text
+    } else {
+        assert false
+    }
 }
 
 test "parse_args rejects unknown flags, missing values and port zero" {

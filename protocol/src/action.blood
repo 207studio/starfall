@@ -10,6 +10,15 @@ pub enum MouseButton {
 
 @derive(Copy, std.Eq, std.Show, std.Json)
 @std.Json(rename_all: "snake_case")
+pub enum CursorSpeed {
+    Slow,
+    Normal,
+    Fast,
+    Instant,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum Rung {
     AxAction,
     AxAttribute,
@@ -76,9 +85,102 @@ pub struct FillReceipt {
     pub note: str = "",
 }
 
-@derive(std.Eq, std.Show, std.Json)
-@std.Json(tag: "action", rename_all: "snake_case")
+@derive(std.Eq, std.Show)
 pub enum ActionCommand {
+    Click {
+        target_ref: Option<str> = Option.None,
+        point: Option<Point> = Option.None,
+        button: MouseButton = MouseButton.Left,
+        clicks: u32 = 1,
+        modifiers: Vec<str> = [],
+    },
+    Move { point: Point },
+    Drag {
+        from: Point,
+        to: Point,
+        button: MouseButton = MouseButton.Left,
+        modifiers: Vec<str> = [],
+    },
+    Scroll {
+        dx: i32 = 0,
+        dy: i32 = 0,
+        point: Option<Point> = Option.None,
+        modifiers: Vec<str> = [],
+    },
+    TypeText {
+        text: str,
+        target_ref: Option<str> = Option.None,
+        submit: bool = false,
+        clear: bool = false,
+    },
+    Paste {
+        text: str,
+        target_ref: Option<str> = Option.None,
+    },
+    KeyCombo {
+        keys: Vec<str>,
+    },
+    KeyHold {
+        key: str,
+        down: bool,
+    },
+    Assert {
+        target_ref: Option<str> = Option.None,
+        contains_text: Option<str> = Option.None,
+        expected_value: Option<str> = Option.None,
+        exists: bool = true,
+    },
+    OpenApp {
+        app_name: str,
+    },
+    OpenUrl {
+        url: str,
+    },
+    BrowserClick { selector: str },
+    BrowserType { selector: str, text: str },
+    BrowserRead { selector: str },
+    Wait {
+        ms: u64 = 500,
+        until_text: Option<str> = Option.None,
+    },
+    RunShell {
+        command: str,
+        cwd: Option<str> = Option.None,
+    },
+    FillSecret {
+        request: FillRequest,
+    },
+    AskUser {
+        prompt: str,
+        reason: str = "",
+    },
+    AgentStatus {
+        app: Option<str> = Option.None,
+    },
+    AgentMessage {
+        app: str,
+        session_id: Option<str> = Option.None,
+        text: str,
+        wait_reply: bool = false,
+    },
+    Done {
+        summary: str,
+    },
+    Abort {
+        reason: str,
+    },
+    Annotate {
+        items: Vec<Annotation>,
+        ttl_ms: u32 = 4000,
+    },
+    Batch {
+        actions: Vec<ActionCommand>,
+    },
+}
+
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "snake_case")
+priv enum ActionWire {
     Click {
         @std.Json(omit_empty: true) target_ref: Option<str> = Option.None,
         @std.Json(omit_empty: true) point: Option<Point> = Option.None,
@@ -161,6 +263,97 @@ pub enum ActionCommand {
     Abort {
         reason: str,
     },
+    Annotate {
+        items: Vec<Annotation>,
+        ttl_ms: u32 = 4000,
+    },
+    Batch {
+        actions: Vec<ActionCommand>,
+    },
+}
+
+priv fn action_wire(move cmd: ActionCommand) -> ActionWire {
+    match move cmd {
+        .Click { target_ref, point, button, clicks, modifiers } => .Click { target_ref, point, button, clicks, modifiers },
+        .Move { point } => .Move { point },
+        .Drag { from, to, button, modifiers } => .Drag { from, to, button, modifiers },
+        .Scroll { dx, dy, point, modifiers } => .Scroll { dx, dy, point, modifiers },
+        .TypeText { text, target_ref, submit, clear } => .TypeText { text, target_ref, submit, clear },
+        .Paste { text, target_ref } => .Paste { text, target_ref },
+        .KeyCombo { keys } => .KeyCombo { keys },
+        .KeyHold { key, down } => .KeyHold { key, down },
+        .Assert { target_ref, contains_text, expected_value, exists } => .Assert { target_ref, contains_text, expected_value, exists },
+        .OpenApp { app_name } => .OpenApp { app_name },
+        .OpenUrl { url } => .OpenUrl { url },
+        .BrowserClick { selector } => .BrowserClick { selector },
+        .BrowserType { selector, text } => .BrowserType { selector, text },
+        .BrowserRead { selector } => .BrowserRead { selector },
+        .Wait { ms, until_text } => .Wait { ms, until_text },
+        .RunShell { command, cwd } => .RunShell { command, cwd },
+        .FillSecret { request } => .FillSecret { request },
+        .AskUser { prompt, reason } => .AskUser { prompt, reason },
+        .AgentStatus { app } => .AgentStatus { app },
+        .AgentMessage { app, session_id, text, wait_reply } => .AgentMessage { app, session_id, text, wait_reply },
+        .Done { summary } => .Done { summary },
+        .Abort { reason } => .Abort { reason },
+        .Annotate { items, ttl_ms } => .Annotate { items, ttl_ms },
+        .Batch { actions } => .Batch { actions },
+    }
+}
+
+priv fn action_command(move wire: ActionWire) -> ActionCommand {
+    match move wire {
+        .Click { target_ref, point, button, clicks, modifiers } => .Click { target_ref, point, button, clicks, modifiers },
+        .Move { point } => .Move { point },
+        .Drag { from, to, button, modifiers } => .Drag { from, to, button, modifiers },
+        .Scroll { dx, dy, point, modifiers } => .Scroll { dx, dy, point, modifiers },
+        .TypeText { text, target_ref, submit, clear } => .TypeText { text, target_ref, submit, clear },
+        .Paste { text, target_ref } => .Paste { text, target_ref },
+        .KeyCombo { keys } => .KeyCombo { keys },
+        .KeyHold { key, down } => .KeyHold { key, down },
+        .Assert { target_ref, contains_text, expected_value, exists } => .Assert { target_ref, contains_text, expected_value, exists },
+        .OpenApp { app_name } => .OpenApp { app_name },
+        .OpenUrl { url } => .OpenUrl { url },
+        .BrowserClick { selector } => .BrowserClick { selector },
+        .BrowserType { selector, text } => .BrowserType { selector, text },
+        .BrowserRead { selector } => .BrowserRead { selector },
+        .Wait { ms, until_text } => .Wait { ms, until_text },
+        .RunShell { command, cwd } => .RunShell { command, cwd },
+        .FillSecret { request } => .FillSecret { request },
+        .AskUser { prompt, reason } => .AskUser { prompt, reason },
+        .AgentStatus { app } => .AgentStatus { app },
+        .AgentMessage { app, session_id, text, wait_reply } => .AgentMessage { app, session_id, text, wait_reply },
+        .Done { summary } => .Done { summary },
+        .Abort { reason } => .Abort { reason },
+        .Annotate { items, ttl_ms } => .Annotate { items, ttl_ms },
+        .Batch { actions } => .Batch { actions },
+    }
+}
+
+impl std.Json for ActionCommand {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x is .Batch { actions } {
+            std.json.put(mut out, mut at, r#"{"action":"batch","actions":"#)
+            std.Json.to_json(actions, mut out, mut at)
+            std.json.put(mut out, mut at, "}")
+            return
+        }
+        std.Json.to_json(action_wire(x.clone()), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        let wire: ActionWire = std.Json.from_json(bytes, mut at)?
+        action_command(move wire)
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let wire: ActionWire = std.Json.from_json_at(bytes, mut at, depth)?
+        action_command(move wire)
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ActionCommand", found: .Missing }
+    }
 }
 
 @derive(Copy, std.Eq, std.Show, std.Json)

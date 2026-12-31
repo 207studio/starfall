@@ -51,6 +51,22 @@ priv struct BridgeFailure {
 }
 
 @derive(std.Json)
+priv struct WaitFrameArgs {
+    since_hash: str,
+    timeout_ms: u64,
+}
+
+@derive(std.Json)
+priv struct CursorSpeedArgs {
+    speed: protocol.CursorSpeed,
+}
+
+@derive(std.Json)
+priv struct AudioSourceArgs {
+    source: protocol.AudioSourceKind,
+}
+
+@derive(std.Json)
 priv struct ClickArgs {
     x: i32,
     y: i32,
@@ -180,6 +196,22 @@ priv fn parse_frame(stdout: str) -> RawFrame fails { OsError } {
     try {
         let frame: RawFrame = std.json.decode(stdout)?
         frame
+    } catch {
+        std.json.Bad { .. } => fail reply_error(stdout),
+    }
+}
+
+priv fn parse_frame_change(stdout: str) -> FrameChange fails { OsError } {
+    try {
+        std.json.decode<FrameChange>(stdout)?
+    } catch {
+        std.json.Bad { .. } => fail reply_error(stdout),
+    }
+}
+
+priv fn parse_audio_poll(stdout: str) -> AudioPollReply fails { OsError } {
+    try {
+        std.json.decode<AudioPollReply>(stdout)?
     } catch {
         std.json.Bad { .. } => fail reply_error(stdout),
     }
@@ -379,7 +411,7 @@ priv fn exchange(mut link: BridgeLink, bin: str, request: str, replayable: bool)
 }
 
 priv fn replayable_op(op: str) -> bool {
-    op == "permissions" || op == "observe" || op == "capture" || op == "frame_hash" || op == "element_at" || op == "cursor_pos"
+    op == "permissions" || op == "observe" || op == "capture" || op == "frame_hash" || op == "wait_frame_change" || op == "audio_poll" || op == "element_at" || op == "cursor_pos"
 }
 
 pub fn PersistentBridge.new(bridge_bin: str) -> PersistentBridge {
@@ -467,6 +499,16 @@ pub fn query_cursor_element(bridge_bin: str) -> CursorElement needs { std.sys.Pr
     parse_cursor_element(text)?
 }
 
+priv fn PersistentBridge.frame_hash(bridge: PersistentBridge) -> str needs { std.sys.Process } fails { OsError } {
+    let reply = try {
+        PersistentBridge.request(bridge, "frame_hash", "{}")?
+    } catch {
+        OsError.Unsupported { .. } => return "",
+        e => fail e,
+    }
+    parse_frame(reply)?.content_hash
+}
+
 pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend needs { std.sys.Process } {
     let bridge: PersistentBridge = PersistentBridge.new(bridge_bin)
     defer PersistentBridge.close(move bridge)
@@ -491,17 +533,57 @@ pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend n
     }
 
     fn frame_hash() -> str fails { OsError } {
+        PersistentBridge.frame_hash(bridge)?
+    }
+
+    fn wait_frame_change(since_hash: str, timeout_ms: u64) -> FrameChange fails { OsError } {
+        let args = WaitFrameArgs { since_hash: since_hash.clone(), timeout_ms: timeout_ms }
         let reply = try {
-            PersistentBridge.request(bridge, "frame_hash", "{}")?
+            PersistentBridge.request(bridge, "wait_frame_change", std.json.encode(args))?
         } catch {
-            OsError.Unsupported { .. } => return "",
+            OsError.Unsupported { .. } => {
+                let h = PersistentBridge.frame_hash(bridge)?
+                return FrameChange { changed: !h.is_empty() && h != since_hash, content_hash: h }
+            },
             e => fail e,
         }
-        parse_frame(reply)?.content_hash
+        parse_frame_change(reply)?
     }
 
     fn capture_frame() -> RawFrame fails { OsError } {
         parse_frame(PersistentBridge.request(bridge, "capture", "{}")?)?
+    }
+
+    fn set_cursor_speed(speed: protocol.CursorSpeed) -> ExecOutcome fails { OsError } {
+        try {
+            PersistentBridge.outcome(bridge, "set_cursor_speed", std.json.encode(CursorSpeedArgs { speed: speed }))?
+        } catch {
+            OsError.Unsupported { .. } => ExecOutcome { ok: true, rung: .HidCoordinate, detail: "cursor speed unsupported by bridge" },
+            e => fail e,
+        }
+    }
+
+    fn audio_start(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "audio_start", std.json.encode(AudioSourceArgs { source: source }))?
+    }
+
+    fn audio_stop(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } {
+        try {
+            PersistentBridge.outcome(bridge, "audio_stop", std.json.encode(AudioSourceArgs { source: source }))?
+        } catch {
+            OsError.Unsupported { .. } => ExecOutcome { ok: true, rung: .HidCoordinate, detail: "audio stop unsupported by bridge" },
+            e => fail e,
+        }
+    }
+
+    fn audio_poll(source: protocol.AudioSourceKind) -> AudioPollReply fails { OsError } {
+        let reply = try {
+            PersistentBridge.request(bridge, "audio_poll", std.json.encode(AudioSourceArgs { source: source }))?
+        } catch {
+            OsError.Unsupported { .. } => return AudioPollReply {},
+            e => fail e,
+        }
+        parse_audio_poll(reply)?
     }
 
     fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
@@ -684,6 +766,49 @@ pub layer LocalAudioBridge(state: std.sync.Shared<std.sync.Mutex<AudioRingState>
                 if audible(ring, seg, source) && seg.ended_at_ms >= cutoff { found.push(seg.clone()) }
             }
             found
+        }
+    }
+}
+
+pub layer StreamingAudioBridge(state: std.sync.Shared<std.sync.Mutex<AudioRingState>>, caps: protocol.AudioCapabilities): AudioBridge needs { OsBackend, std.sys.Clock } {
+    fn capabilities() -> protocol.AudioCapabilities {
+        caps.clone()
+    }
+
+    fn set_enabled(source: protocol.AudioSourceKind, enabled: bool) fails { OsError } {
+        if enabled {
+            let available = match source {
+                .Mic => caps.mic_available,
+                .SystemLoopback => caps.loopback_available,
+            }
+            if !available { fail OsError.Unsupported { detail: "audio source unavailable" } }
+            try {
+                let _ = OsBackend.audio_start(source)?
+            } catch {
+                OsError.Unsupported { .. } => {},
+                e => fail e,
+            }
+        }
+        provide { LocalAudioBridge(state, caps) } {
+            AudioBridge.set_enabled(source, enabled)?
+        }
+        if !enabled {
+            let _ = try OsBackend.audio_stop(source)
+        }
+    }
+
+    fn is_enabled(source: protocol.AudioSourceKind) -> bool {
+        state.with_mutex { mut ring => source_enabled(ring, source) }
+    }
+
+    fn recent_transcript(source: Option<protocol.AudioSourceKind>, window_sec: u32) -> Vec<protocol.AudioTranscriptSegment> {
+        provide { LocalAudioBridge(state, caps) } {
+            if (source.is_none() || source == .Some(.Mic)) && AudioBridge.is_enabled(.Mic) {
+                if (try OsBackend.audio_poll(.Mic)) is .Ok(reply) {
+                    for seg in reply.segments { push_audio_segment(state, seg, 64) }
+                }
+            }
+            AudioBridge.recent_transcript(source, window_sec)
         }
     }
 }

@@ -150,6 +150,19 @@ pub struct TaskRunRequest {
     pub non_interactive: bool = false,
     pub scripted_actions: Vec<ActionCommand> = [],
     @std.Json(omit_empty: true) pub screenshot_dir: str = "",
+    pub cursor_speed: CursorSpeed = CursorSpeed.Normal,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SteerRequest {
+    pub text: str,
+    @std.Json(omit_empty: true) pub source: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RuntimeSettings {
+    pub cursor_speed: CursorSpeed = CursorSpeed.Normal,
+    pub voice_steer: bool = false,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -251,5 +264,9 @@ pub enum SessionEvent {
     },
     RunFinished {
         status: TaskRunStatus,
+    },
+    Steered {
+        run_id: str,
+        text: str,
     },
 }

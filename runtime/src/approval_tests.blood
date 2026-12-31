@@ -25,6 +25,7 @@ priv layer RecordingPeers(state: std.sync.Shared<std.sync.Mutex<execution.MockOs
 enum Decision {
     Leave,
     Approve,
+    ApproveShielded,
     ApproveTwice,
     Reject,
 }
@@ -44,7 +45,7 @@ struct Flow {
 fn without_resets(log: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for line in log {
-        if line != "reset_input" { out.push(line.clone()) }
+        if line != "reset_input" && !line.starts_with("cursor_speed:") { out.push(line.clone()) }
     }
     out
 }
@@ -115,6 +116,13 @@ priv fn run_flow_held(req: protocol.TaskRunRequest, steps: Vec<protocol.ActionCo
             .Approve => {
                 if approvals.take("run-a") is .Some(pending) {
                     second = .Some(execute_approved(pending, req.mode, locks, kill, DispatchShield.new()))
+                }
+            },
+            .ApproveShielded => {
+                if approvals.take("run-a") is .Some(pending) {
+                    let shield = DispatchShield.new()
+                    shield.add_rect(protocol.Rect.new(100, 100, 80, 32))
+                    second = .Some(execute_approved(pending, req.mode, locks, kill, shield))
                 }
             },
             .ApproveTwice => {
@@ -283,7 +291,7 @@ test "unknown engine id fails closed" {
 test "approved drive action clears takeover, brackets driving and releases the display" {
     let steps: Vec<protocol.ActionCommand> = [protocol.ActionCommand.RunShell { command: "ls" }]
     let flow = run_flow(drive_request("list the files here"), steps, .Approve)
-    assert flow.raw_log == ["reset_input", "reset_input", "shell:ls"]
+    assert flow.raw_log == ["reset_input", "cursor_speed:${protocol.CursorSpeed.Normal}", "reset_input", "shell:ls"]
     assert flow.drives == [true, false]
     assert flow.holder.is_none()
 }
@@ -314,6 +322,28 @@ test "approval refuses to act while another run holds the display" {
     assert flow.log.is_empty()
     assert flow.drives.is_empty()
     assert flow.holder == .Some("other-run")
+}
+
+test "approved batches resolve and shield later targets before executing any action" {
+    let req = drive_request("list the files and save")
+    let batch = protocol.ActionCommand.Batch { actions: [.RunShell { command: "ls" }, .Click { target_ref: .Some("n1") }] }
+    let allowed = run_flow(req, [batch.clone()], .Approve)
+    assert allowed.first.state == .WaitingConfirmation
+    assert (allowed.prompt ?? "").contains("batch (2 actions)")
+    let .Some(done) = allowed.second else {
+        assert false
+        return
+    }
+    assert done.state == .Completed && done.receipts.len() == 2
+    assert allowed.log == ["shell:ls", "click:140,116:1"]
+    let blocked = run_flow(req, [batch.clone()], .ApproveShielded)
+    let .Some(denied) = blocked.second else {
+        assert false
+        return
+    }
+    assert denied.stop_reason == .Some(.SafetyDenied)
+    assert denied.summary == "target is under a shielded HUD region"
+    assert blocked.log.is_empty() && blocked.drives.is_empty()
 }
 
 test "the same approval never executes twice" {

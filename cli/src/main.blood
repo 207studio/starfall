@@ -236,10 +236,17 @@ pub fn overlay_smoke_lines() -> Vec<str> {
         hint: "Click Save",
         advance_on: .ClickInRect,
     }
+    let items: Vec<protocol.Annotation> = [
+        protocol.Annotation { kind: .Circle, rect: .Some(step.rect) },
+        protocol.Annotation { kind: .Arrow, from: .Some(protocol.Point { x: 260, y: 116 }), to: .Some(protocol.Point { x: 180, y: 116 }) },
+        protocol.Annotation { kind: .Text, point: .Some(protocol.Point { x: 270, y: 116 }), text: .Some(step.hint.clone()) },
+    ]
     [
         server.encode_overlay_ndjson(.Summon { display: .Some(display), at: .Some(protocol.Point { x: 720, y: 450 }) }),
         server.encode_overlay_ndjson(.Show { display: display, phase: .Acting, label: "Starfall ready" }),
         server.encode_overlay_ndjson(.Guide { display: display, step: step }),
+        server.encode_overlay_ndjson(.Annotate { display: display, items: items }),
+        server.encode_overlay_ndjson(.ClearAnnotations),
         server.encode_overlay_ndjson(.Hide),
         server.encode_overlay_ndjson(.Quit),
     ]
@@ -503,6 +510,7 @@ priv fn server_config(host: str, port: u16, web_dir: str, bins: Binaries, stack:
         overlay_bin: bins.overlay.clone(),
         bridge_bin: bins.bridge.clone(),
         control_secret: env_text("STARFALL_SECRET"),
+        cursor_speed: stack.cursor_speed,
     }
 }
 
@@ -522,6 +530,7 @@ priv fn run_job(
                 mode: mode,
                 allow_reflex: allow_reflex,
                 vision: vision,
+                cursor_speed: stack.cursor_speed,
                 non_interactive: non_interactive || env_text("STARFALL_CI") == "1",
             }, "cli-run-1", mut cache)
             if status.state == .Completed { save_skills(cache, path) }
@@ -616,15 +625,19 @@ priv fn run_live(cmd: CliCommand, bins: Binaries, stack: StackOptions) -> u8 nee
             execution.MemoryLatchStore(),
             execution.MemoryReceiptSink(),
             execution.LocalShellExecutor(),
-            execution.LocalAudioBridge(audio, capabilities),
             execution.LocalPeerAgentBus(peer_endpoints),
             engine.LivePlanner(planner),
             runtime.MemoryEventSink(events),
         } {
-            if vault {
-                provide { execution.KeychainSecretFiller(bins.plat, env_text("STARFALL_VAULT_BIN")) } { run_browser_job(cmd, bins, events, cdp) }
-            } else {
-                provide { execution.DenyAllSecretFiller() } { run_browser_job(cmd, bins, events, cdp) }
+            if stack.cursor_speed != protocol.CursorSpeed.Normal && (cmd is .Serve { .. } || cmd is .Up { .. } || cmd is .Run { .. }) {
+                let _ = try execution.OsBackend.set_cursor_speed(stack.cursor_speed)
+            }
+            provide { execution.StreamingAudioBridge(audio, capabilities) } {
+                if vault {
+                    provide { execution.KeychainSecretFiller(bins.plat, env_text("STARFALL_VAULT_BIN")) } { run_browser_job(cmd, bins, events, cdp) }
+                } else {
+                    provide { execution.DenyAllSecretFiller() } { run_browser_job(cmd, bins, events, cdp) }
+                }
             }
         }
     }

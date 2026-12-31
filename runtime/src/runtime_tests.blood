@@ -28,13 +28,14 @@ priv layer ProbePlanner(steps: Vec<protocol.ActionCommand>, asks: std.sync.Share
     }
 }
 
-priv layer SceneClock(state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>, kill: std.sync.Shared<safety.KillSwitch>, front_on_sleep: Option<str>, trip_on_sleep: bool): std.sys.Clock {
+priv layer SceneClock(state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>, kill: std.sync.Shared<safety.KillSwitch>, front_on_sleep: Option<str>, trip_on_sleep: bool, steering: std.sync.Shared<SteeringQueue>, steer_on_sleep: str): std.sys.Clock {
     fn now() -> u64 { 0 }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
     fn sleep(_d: std.time.Duration) {
         if front_on_sleep is .Some(app) { state.with_mutex { mut g => g.tree.app_name = app.clone() } }
         if trip_on_sleep { kill.with { ks => ks.trip() } }
+        if !steer_on_sleep.is_empty() { steering.with { q => q.push(steer_on_sleep) } }
     }
 }
 
@@ -72,6 +73,7 @@ struct Scene {
     resume: Option<RunContinuation> = Option.None,
     front_on_sleep: Option<str> = Option.None,
     trip_on_sleep: bool = false,
+    steer_on_sleep: str = "",
     unmanaged: bool = false,
     browser_text: Option<str> = Option.None,
     blocked_dir: str = "",
@@ -102,6 +104,8 @@ priv fn run_scene(setup: Scene, req: protocol.TaskRunRequest, mut cache: SkillCa
     defer { std.sync.Shared.release_mutex(move asks) }
     let kill = std.sync.Shared.new(safety.KillSwitch.new())
     defer { std.sync.Shared.release(move kill) }
+    let steering = std.sync.Shared.new(SteeringQueue.new())
+    defer { std.sync.Shared.release_with(move steering) { move q => SteeringQueue.close(move q) } }
     let locks = execution.DisplayLockTable.new()
     defer { execution.DisplayLockTable.close(move locks) }
     let approvals = ApprovalQueue.new()
@@ -126,7 +130,7 @@ priv fn run_scene(setup: Scene, req: protocol.TaskRunRequest, mut cache: SkillCa
         execution.NoopPeerAgentBus(),
         ProbePlanner(setup.steps.clone(), asks, events),
         MemoryEventSink(events),
-        SceneClock(state, kill, setup.front_on_sleep.clone(), setup.trip_on_sleep),
+        SceneClock(state, kill, setup.front_on_sleep.clone(), setup.trip_on_sleep, steering, setup.steer_on_sleep.clone()),
         std.sys.MemFs,
     } {
         if !setup.blocked_dir.is_empty() { let _ = try std.sys.Fs.write(setup.blocked_dir, b"file") }
@@ -135,11 +139,15 @@ priv fn run_scene(setup: Scene, req: protocol.TaskRunRequest, mut cache: SkillCa
             if setup.resume is .Some(cont) {
                 if setup.unmanaged {
                     resume_task_with_approvals(cont, "run-1", locks, ks, setup.shield, mut cache, approvals, broker)
+                } else if !setup.steer_on_sleep.is_empty() {
+                    steering.with { q => resume_task_steered(cont, "run-1", locks, ks, setup.shield, mut cache, approvals, broker, suspensions, q) }
                 } else {
                     resume_task_managed(cont, "run-1", locks, ks, setup.shield, mut cache, approvals, broker, suspensions)
                 }
             } else if setup.unmanaged {
                 run_task(req, "run-1", locks, ks, setup.shield, mut cache)
+            } else if !setup.steer_on_sleep.is_empty() {
+                steering.with { q => run_task_steered(req, "run-1", locks, ks, setup.shield, mut cache, approvals, broker, suspensions, q) }
             } else {
                 run_task_managed(req, "run-1", locks, ks, setup.shield, mut cache, approvals, broker, suspensions)
             }
@@ -200,6 +208,144 @@ priv fn denial_rule(trace: Trace) -> str {
         if event is .SafetyDecision { verdict, .. } { return verdict.rule_id.clone() }
     }
     ""
+}
+
+test "steering queues trim notes and drain once in arrival order" {
+    let queue = SteeringQueue.new()
+    defer { SteeringQueue.close(move queue) }
+    queue.push("  \n")
+    assert !queue.has_pending()
+    queue.push("  first ")
+    queue.push("second\n")
+    assert queue.has_pending()
+    assert queue.drain() == ["first", "second"]
+    assert !queue.has_pending() && queue.drain().is_empty()
+    queue.push("discard")
+    queue.clear()
+    assert !queue.has_pending() && queue.drain().is_empty()
+}
+
+test "steering during replay sends the note to the planner and preserves the saved skill" {
+    let setup = scene()
+    setup.steer_on_sleep = "  stop here  "
+    setup.steps = [.Done { summary: "steered" }]
+    let req = request("file the report now", .Drive)
+    let cache = SkillCache.new(4)
+    cache.promote("Finder", req.goal, [.Wait { ms: 1 }, click_save()])
+    let trace = run_scene(setup, req, mut cache)
+    assert trace.status.state == .Completed && trace.status.summary == "steered"
+    assert via_of(trace) == ["skill_cache", "planner"]
+    assert trace.log.is_empty() && trace.asks.len() == 1
+    assert trace.asks[0].history.contains("User steering: stop here")
+    let notes: Vec<str> = []
+    for event in trace.events {
+        if event is .Steered { run_id, text } {
+            assert run_id == "run-1"
+            notes.push(text.clone())
+        }
+    }
+    assert notes == ["stop here"]
+    let .Some(saved) = cache.lookup("Finder", req.goal) else {
+        assert false
+        return
+    }
+    assert saved.hits == 1 && saved.actions.len() == 2
+}
+
+test "a note during the final cached action prevents early completion" {
+    let setup = scene()
+    setup.steer_on_sleep = "check again"
+    setup.steps = [.Done { summary: "replanned" }]
+    let req = request("file the report now", .Drive)
+    let cache = SkillCache.new(4)
+    cache.promote("Finder", req.goal, [.Wait { ms: 1 }])
+    let trace = run_scene(setup, req, mut cache)
+    assert trace.status.summary == "replanned" && trace.asks.len() == 1
+    assert trace.asks[0].history.contains("User steering: check again")
+}
+
+test "steering between batch actions on resume interrupts the script and replans immediately" {
+    let setup = scene()
+    setup.steer_on_sleep = "change course"
+    setup.steps = [.Done { summary: "new plan" }]
+    let req = request("file the report now", .Drive)
+    req.scripted_actions = [.Batch { actions: [.Wait { ms: 1 }, click_save()] }]
+    setup.resume = .Some(RunContinuation { req: req.clone(), next_step: 0, history: [], receipts: [] })
+    let trace = run_fresh(setup, req)
+    assert trace.status.state == .Completed && trace.status.summary == "new plan"
+    assert trace.status.steps_taken == 2 && trace.log.is_empty()
+    assert trace.asks.len() == 1 && !trace.asks[0].driving
+    assert trace.asks[0].history == ["batch interrupted by user steering after 1 actions", "User steering: change course"]
+    assert trace.status.receipts[0].action == "wait" && trace.status.receipts[0].outcome == .Verified
+    assert drive_flags(trace.events) == [true, false]
+}
+
+test "annotations remain visible without input or a replacement show overlay" {
+    let items: Vec<protocol.Annotation> = [protocol.Annotation { kind: .Circle, rect: .Some(protocol.Rect.new(100, 100, 80, 32)) }]
+    let note = protocol.ActionCommand.Annotate { items: items.clone(), ttl_ms: 875 }
+    for action in [note.clone(), protocol.ActionCommand.Batch { actions: [note.clone(), .Wait { ms: 0 }] }] {
+        let setup = scene()
+        let req = request("highlight the save button", .Drive)
+        req.scripted_actions = [action.clone()]
+        let trace = run_fresh(setup, req)
+        assert trace.status.state == .Completed && trace.log.is_empty()
+        assert drive_flags(trace.events).is_empty()
+        let receipt = trace.status.receipts[0].clone()
+        assert receipt.action == "annotate" && receipt.outcome == .Verified && receipt.pre_hash == receipt.post_hash
+        let overlays: Vec<protocol.OverlayCommand> = []
+        for event in trace.events {
+            if event is .Overlay { command } { overlays.push(command.clone()) }
+        }
+        assert overlays == [protocol.OverlayCommand.Annotate { display: setup.os.tree.display.bounds(), items: items.clone(), ttl_ms: 875 }]
+    }
+}
+
+test "one batch step verifies each input at the configured drive speed" {
+    let req = request("submit a search", .Drive)
+    req.cursor_speed = .Fast
+    req.max_steps = 1
+    req.scripted_actions = [.Batch { actions: [
+        .Click { target_ref: .Some("n2") },
+        .TypeText { target_ref: .Some("n2"), text: "report" },
+        .KeyCombo { keys: ["cmd", "a"] },
+    ] }]
+    let trace = run_fresh(scene(), req)
+    assert trace.status.state == .Completed && trace.status.steps_taken == 1
+    assert via_of(trace) == ["script"] && drive_flags(trace.events) == [true, false]
+    assert trace.raw_log == ["reset_input", "cursor_speed:${req.cursor_speed}", "click:300,116:1", "type:report", "keys:cmd+a"]
+    assert trace.status.receipts.len() == 3
+    for receipt in trace.status.receipts {
+        assert receipt.step_index == 0 && receipt.outcome == .Verified
+    }
+}
+
+test "batch preflight checks every resolved target against the dispatch shield" {
+    let setup = scene()
+    setup.shield.add_rect(setup.os.tree.nodes[1].bounds)
+    setup.steps = [.Batch { actions: [click_save(), .TypeText { target_ref: .Some("n2"), text: "report" }] }]
+    let trace = run_fresh(setup, request("file the report now", .Drive))
+    assert trace.status.stop_reason == .Some(.SafetyDenied)
+    assert denial_rule(trace) == "dispatch_shield" && trace.log.is_empty()
+}
+
+test "batch stops if the next field becomes secure or the kill switch trips" {
+    let setup = scene()
+    let changed = setup.os.tree.clone()
+    changed.nodes[1].secure = true
+    setup.os.replacement = .Some(changed)
+    setup.os.replace_at = 3
+    setup.steps = [.Batch { actions: [.Wait { ms: 0 }, .TypeText { target_ref: .Some("n2"), text: "report" }, click_save()] }]
+    let trace = run_fresh(setup, request("file the report now", .Drive))
+    assert trace.status.state == .Failed && trace.log.is_empty()
+    assert trace.status.summary == "Typing into a secure field is blocked"
+    assert trace.status.receipts.len() == 2 && trace.status.receipts[1].outcome == .Failed
+    assert trace.status.receipts[1].screenshot_path.is_none()
+    let stopped = scene()
+    stopped.trip_on_sleep = true
+    stopped.steps = [.Batch { actions: [.Wait { ms: 1 }, click_save()] }]
+    let cancelled = run_fresh(stopped, request("file the report now", .Drive))
+    assert cancelled.status.stop_reason == .Some(.KillSwitch) && cancelled.log.is_empty()
+    assert drive_flags(cancelled.events) == [true, false] && cancelled.holder.is_none()
 }
 
 test "drive run completes end to end on all three platforms" {
@@ -588,13 +734,13 @@ test "persistent duplicate traversal cannot issue another click" {
 test "drive runs and resumes clear a stale takeover before input" {
     let setup = scene()
     setup.steps = [click_save()]
-    assert run_fresh(setup, request("file the report now", .Drive)).raw_log == ["reset_input", "click:140,116:1"]
+    assert run_fresh(setup, request("file the report now", .Drive)).raw_log == ["reset_input", "cursor_speed:${protocol.CursorSpeed.Normal}", "click:140,116:1"]
     let resumed = scene()
     resumed.steps = [click_save()]
     resumed.unmanaged = true
     resumed.resume = .Some(RunContinuation { req: request("file the report now", .Drive), next_step: 2, history: [], receipts: [] })
     let trace = run_scene(resumed, request("ignored", .Drive), mut SkillCache.new(4))
-    assert trace.raw_log == ["reset_input", "click:140,116:1"]
+    assert trace.raw_log == ["reset_input", "cursor_speed:${protocol.CursorSpeed.Normal}", "click:140,116:1"]
     assert trace.status.state == .Completed && trace.status.steps_taken == 4
     let quiet = scene()
     quiet.steps = [click_save()]

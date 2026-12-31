@@ -18,6 +18,42 @@ test "mock os backend works across all 3 platforms" {
     }
 }
 
+test "mock frame waits report frame changes and cursor speed only updates the log" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let speed = protocol.CursorSpeed.Fast
+    provide { MockOsBackend(state) } {
+        let initial = OsBackend.frame_hash()?
+        assert state.with_mutex { mut g => g.cursor_speed } == protocol.CursorSpeed.Normal
+        assert OsBackend.set_cursor_speed(speed)?.ok
+        assert state.with_mutex { mut g => g.cursor_speed } == speed
+        assert state.with_mutex { mut g => g.log[0].clone() } == "cursor_speed:${speed}"
+        assert OsBackend.wait_frame_change(initial, 100)? == FrameChange { content_hash: initial.clone(), elapsed_ms: 1, seq: 1 }
+        assert OsBackend.move_cursor(protocol.Point { x: 2, y: 3 })?.ok
+        assert OsBackend.wait_frame_change(initial, 100)? == FrameChange { changed: true, content_hash: "frame-3", elapsed_ms: 1, seq: 2 }
+        state.with_mutex { mut g => g.frame.content_hash = "" }
+        assert !OsBackend.wait_frame_change(initial, 0)?.changed
+    }
+}
+
+test "mock audio drains pending segments once and discards leftovers on stop" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(MockOsState.for_platform(.Linux)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let source = protocol.AudioSourceKind.Mic
+    let seg = segment(source, 1000, "live")
+    provide { MockOsBackend(state) } {
+        assert OsBackend.audio_poll(source)? == AudioPollReply {}
+        assert OsBackend.audio_start(source)?.ok
+        state.with_mutex { mut g => g.pending_audio.push(seg.clone()) }
+        assert OsBackend.audio_poll(source)? == AudioPollReply { audio_level: 20, running: true, segments: [seg.clone()] }
+        assert OsBackend.audio_poll(source)? == AudioPollReply { audio_level: 20, running: true }
+        state.with_mutex { mut g => g.pending_audio.push(seg.clone()) }
+        assert OsBackend.audio_stop(source)?.ok
+        assert OsBackend.audio_poll(source)? == AudioPollReply {}
+    }
+    assert state.with_mutex { mut g => std.text.join(g.log, " ") } == "audio_start:${source} audio_stop:${source}"
+}
+
 test "display lock table enforces exclusivity only for drive mode" {
     assert DisplayLockTable.requires_lease(.Drive)
     assert !DisplayLockTable.requires_lease(.Background)

@@ -10,6 +10,7 @@ pub struct ServerConfig {
     pub overlay_bin: str = "",
     pub bridge_bin: str = "",
     pub control_secret: str = "",
+    pub cursor_speed: protocol.CursorSpeed = protocol.CursorSpeed.Normal,
 }
 
 @derive(std.Eq, std.Show)

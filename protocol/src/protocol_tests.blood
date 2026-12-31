@@ -233,3 +233,173 @@ test "repro packet defaults and roundtrips" {
     assert wire.contains(r#""screenshot":"/tmp/qa/shot.png""#)
     assert std.json.decode<ReproPacket>(wire)? == packet
 }
+
+test "annotation kinds roundtrip with snake case names" {
+    for pair in [
+        (AnnotationKind.Circle, r#""circle""#),
+        (AnnotationKind.Arrow, r#""arrow""#),
+        (AnnotationKind.Box, r#""box""#),
+        (AnnotationKind.Text, r#""text""#),
+    ] {
+        assert std.json.encode(pair.0) == pair.1
+        assert std.json.decode<AnnotationKind>(pair.1)? == pair.0
+    }
+}
+
+test "annotations roundtrip with default colors and optional fields" {
+    let circle = std.json.decode<Annotation>(r#"{"kind":"circle"}"#)?
+    assert circle == Annotation { kind: .Circle }
+    let wire = std.json.encode(circle)
+    assert wire == r##"{"kind":"circle","color":"#7b86eb","bg_color":"#111827cc"}"##
+    assert std.json.decode<Annotation>(wire)? == circle
+
+    let label = Annotation {
+        kind: .Text,
+        point: .Some(Point { x: 12, y: 34 }),
+        text: .Some("Save"),
+        color: "#ffffff",
+        bg_color: "#00000080",
+    }
+    let label_wire = std.json.encode(label)
+    assert label_wire == r##"{"kind":"text","point":{"x":12,"y":34},"text":"Save","color":"#ffffff","bg_color":"#00000080"}"##
+    assert std.json.decode<Annotation>(label_wire)? == label
+}
+
+test "overlay annotations roundtrip with display and lifetime" {
+    let cmd = std.json.decode<OverlayCommand>(r#"{"type":"annotate","display":{"x":-800,"y":0,"w":800,"h":600},"items":[{"kind":"box","rect":{"x":10,"y":20,"w":30,"h":40}}]}"#)?
+    assert cmd == OverlayCommand.Annotate {
+        display: Rect.new(-800, 0, 800, 600),
+        items: [Annotation { kind: .Box, rect: .Some(Rect.new(10, 20, 30, 40)) }],
+        ttl_ms: 4000,
+    }
+    let wire = std.json.encode(cmd)
+    assert wire.contains(r#""type":"annotate""#)
+    assert wire.contains(r#""ttl_ms":4000"#)
+    assert std.json.decode<OverlayCommand>(wire)? == cmd
+
+    let clear = std.json.encode(OverlayCommand.ClearAnnotations)
+    assert clear == r#"{"type":"clear_annotations"}"#
+    assert std.json.decode<OverlayCommand>(clear)? == .ClearAnnotations
+}
+
+test "cursor speeds roundtrip with snake case names" {
+    for pair in [
+        (CursorSpeed.Slow, r#""slow""#),
+        (CursorSpeed.Normal, r#""normal""#),
+        (CursorSpeed.Fast, r#""fast""#),
+        (CursorSpeed.Instant, r#""instant""#),
+    ] {
+        assert std.json.encode(pair.0) == pair.1
+        assert std.json.decode<CursorSpeed>(pair.1)? == pair.0
+    }
+}
+
+test "annotate action defaults and roundtrips with arrow endpoints" {
+    let minimal = std.json.decode<ActionCommand>(r#"{"action":"annotate","items":[]}"#)?
+    assert minimal == ActionCommand.Annotate { items: [], ttl_ms: 4000 }
+
+    let arrow = Annotation {
+        kind: .Arrow,
+        from: .Some(Point { x: 1, y: 2 }),
+        to: .Some(Point { x: 3, y: 4 }),
+    }
+    let cmd = ActionCommand.Annotate { items: [arrow], ttl_ms: 1250 }
+    let wire = std.json.encode(cmd)
+    assert wire.contains(r#""action":"annotate""#)
+    assert wire.contains(r#""from":{"x":1,"y":2},"to":{"x":3,"y":4}"#)
+    assert wire.contains(r#""ttl_ms":1250"#)
+    assert std.json.decode<ActionCommand>(wire)? == cmd
+}
+
+test "batch actions preserve order and roundtrip recursively" {
+    let batch = ActionCommand.Batch {
+        actions: [
+            ActionCommand.Click { target_ref: .Some("@f1"), point: .None, button: .Left, clicks: 1, modifiers: [] },
+            ActionCommand.TypeText { text: "draft", target_ref: .None, submit: false, clear: true },
+            ActionCommand.KeyCombo { keys: ["cmd", "s"] },
+        ],
+    }
+    let wire = std.json.encode(batch)
+    assert wire.contains(r#""action":"batch","actions":[{"action":"click""#)
+    assert wire.contains(r#""action":"type_text""#)
+    assert wire.contains(r#""action":"key_combo""#)
+    assert std.json.decode<ActionCommand>(wire)? == batch
+
+    let nested = ActionCommand.Batch { actions: [batch, ActionCommand.Batch { actions: [] }] }
+    assert std.text.show(nested).contains("draft")
+    assert std.json.decode<ActionCommand>(std.json.encode(nested))? == nested
+}
+
+test "planned steps stream nested batches with action defaults" {
+    let event = std.json.decode<SessionEvent>(r#"{"event":"step_planned","run_id":"r1","step_index":2,"action":{"action":"batch","actions":[{"action":"batch","actions":[{"action":"wait"}]},{"action":"annotate","items":[{"kind":"circle"}]}]},"via":"planner"}"#)?
+    assert event == SessionEvent.StepPlanned {
+        run_id: "r1",
+        step_index: 2,
+        action: ActionCommand.Batch {
+            actions: [
+                ActionCommand.Batch { actions: [ActionCommand.Wait { ms: 500, until_text: .None }] },
+                ActionCommand.Annotate { items: [Annotation { kind: .Circle }], ttl_ms: 4000 },
+            ],
+        },
+        via: "planner",
+    }
+    assert std.json.decode<SessionEvent>(std.json.encode(event))? == event
+}
+
+test "batches reject missing actions and invalid children" {
+    for wire in [
+        r#"{"action":"batch"}"#,
+        r#"{"action":"batch","actions":[{"action":"type_text"}]}"#,
+        r#"{"action":"batch","actions":[{"action":"batch","actions":[{"action":"unknown"}]}]}"#,
+    ] {
+        let rejected = try {
+            let _ = std.json.decode<ActionCommand>(wire)?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+        }
+        assert rejected
+    }
+}
+
+test "task run requests default to normal cursor speed and accept fast" {
+    let legacy = std.json.decode<TaskRunRequest>(r#"{"goal":"scroll down"}"#)?
+    assert legacy.cursor_speed == .Normal
+    assert std.json.decode<TaskRunRequest>(std.json.encode(legacy))? == legacy
+
+    let fast = std.json.decode<TaskRunRequest>(r#"{"goal":"scroll down","cursor_speed":"fast"}"#)?
+    assert fast.cursor_speed == .Fast
+    let wire = std.json.encode(fast)
+    assert wire.contains(r#""cursor_speed":"fast""#)
+    assert std.json.decode<TaskRunRequest>(wire)? == fast
+}
+
+test "steer requests roundtrip with optional source" {
+    let req = std.json.decode<SteerRequest>(r#"{"text":"pause here"}"#)?
+    assert req.source == .None
+    assert std.json.encode(req) == r#"{"text":"pause here"}"#
+
+    let voice = SteerRequest { text: "save first", source: .Some("voice") }
+    let wire = std.json.encode(voice)
+    assert wire == r#"{"text":"save first","source":"voice"}"#
+    assert std.json.decode<SteerRequest>(wire)? == voice
+}
+
+test "runtime settings default and roundtrip" {
+    let defaults = std.json.decode<RuntimeSettings>("{}")?
+    assert defaults.cursor_speed == .Normal
+    assert !defaults.voice_steer
+    assert std.json.decode<RuntimeSettings>(std.json.encode(defaults))? == defaults
+
+    let settings = RuntimeSettings { cursor_speed: .Instant, voice_steer: true }
+    let wire = std.json.encode(settings)
+    assert wire == r#"{"cursor_speed":"instant","voice_steer":true}"#
+    assert std.json.decode<RuntimeSettings>(wire)? == settings
+}
+
+test "steered session event roundtrips" {
+    let event = SessionEvent.Steered { run_id: "r1", text: "save first" }
+    let wire = std.json.encode(event)
+    assert wire == r#"{"event":"steered","run_id":"r1","text":"save first"}"#
+    assert std.json.decode<SessionEvent>(wire)? == event
+}

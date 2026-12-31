@@ -48,6 +48,7 @@ pub fn explicit_ref(action: protocol.ActionCommand) -> Option<str> {
 pub fn target_node(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
     if explicit_ref(action) is .Some(wanted) { return find_ref(snap, wanted) }
     match action {
+        .Batch { actions } => if actions.is_empty() { .None } else { target_node(actions[0], snap) },
         .Click { point, .. } => if point is .Some(p) { node_at(snap, p) } else { .None },
         .Drag { from, .. } => node_at(snap, from),
         .TypeText { .. } | .Paste { .. } | .KeyCombo { .. } | .KeyHold { .. } => focused_node(snap),
@@ -56,6 +57,12 @@ pub fn target_node(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot
 }
 
 pub fn is_stale_replay(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot) -> bool {
+    if action is .Batch { actions } {
+        for sub in actions {
+            if is_stale_replay(sub, snap) { return true }
+        }
+        return false
+    }
     let .Some(wanted) = explicit_ref(action) else { return false }
     find_ref(snap, wanted).is_none()
 }
@@ -94,6 +101,11 @@ pub fn click_point(point: Option<protocol.Point>, node: Option<protocol.UiNode>)
 pub fn touched_points(action: protocol.ActionCommand, node: Option<protocol.UiNode>, mode: protocol.InputMode) -> Vec<protocol.Point> {
     let points: Vec<protocol.Point> = []
     match action {
+        .Batch { actions } => {
+            for sub in actions {
+                for p in touched_points(sub, .None, mode) { points.push(p) }
+            }
+        },
         .Click { point, .. } => {
             if click_point(point, node) is .Some(p) { points.push(p) }
             if mode == protocol.InputMode.Background {
@@ -119,6 +131,15 @@ pub fn touched_points(action: protocol.ActionCommand, node: Option<protocol.UiNo
             if point is .Some(p) { points.push(p) }
         },
         _ => {},
+    }
+    points
+}
+
+pub fn batch_touched_points(actions: Vec<protocol.ActionCommand>, snap: protocol.UiTreeSnapshot, mode: protocol.InputMode) -> Vec<protocol.Point> {
+    let points: Vec<protocol.Point> = []
+    for sub in actions {
+        let node = target_node(sub, snap)
+        for p in touched_points(sub, node, mode) { points.push(p) }
     }
     points
 }

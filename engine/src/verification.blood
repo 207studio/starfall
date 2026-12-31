@@ -46,7 +46,13 @@ priv fn non_visual_combo(keys: Vec<str>) -> bool {
 pub fn expects_change(action: protocol.ActionCommand) -> bool {
     match action {
         .KeyCombo { keys } => !non_visual_combo(keys),
-        .Scroll { .. } | .Assert { .. } | .BrowserRead { .. } => false,
+        .Scroll { .. } | .Assert { .. } | .BrowserRead { .. } | .Annotate { .. } => false,
+        .Batch { actions } => {
+            for sub in actions {
+                if expects_change(sub) { return true }
+            }
+            false
+        },
         .KeyHold { .. } | .Click { .. } | .TypeText { .. } | .Paste { .. } | .Drag { .. } | .OpenApp { .. } | .OpenUrl { .. } | .FillSecret { .. } | .BrowserClick { .. } | .BrowserType { .. } => true,
         _ => false,
     }

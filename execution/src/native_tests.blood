@@ -32,6 +32,12 @@ while IFS= read -r request; do
     *'"op":"ax_action"'*) echo '{"ok":false,"rung":"ax_action","detail":"node not found: n9"}' ;;
     *'"op":"drag"'*) echo '{"ok":true,"rung":"hid_coordinate","detail":"bye"}'; exit 0 ;;
     *'"op":"key_combo"'*) exit 0 ;;
+    '{"op":"wait_frame_change","args":{"since_hash":"f1","timeout_ms":125}}') echo '{"changed":true,"content_hash":"f2","elapsed_ms":12,"seq":9}' ;;
+    '{"op":"set_cursor_speed","args":{"speed":"instant"}}') echo '{"ok":true,"rung":"hid_coordinate","detail":"instant"}' ;;
+    '{"op":"audio_start","args":{"source":"mic"}}') echo '{"ok":true,"rung":"hid_coordinate","detail":"started"}' ;;
+    '{"op":"audio_poll","args":{"source":"mic"}}') echo '{"audio_level":37,"running":true,"segments":[{"source":"mic","started_at_ms":500,"ended_at_ms":1000,"text":"live"}]}' ;;
+    '{"op":"audio_stop","args":{"source":"mic"}}') echo '{"ok":true,"rung":"hid_coordinate","detail":"stopped"}' ;;
+    *'"source":"system_loopback"'*) echo '{"ok":false,"error":"permission_denied","detail":"locked"}' ;;
     *) echo '{"ok":false,"error":"unknown_op","detail":"nope"}' ;;
   esac
 done
@@ -173,6 +179,44 @@ test "daemon bridge serves sequential calls from one process and recovers" {
     }
 }
 
+test "native live operations encode arguments and parse daemon replies" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("live", DAEMON_BRIDGE)?
+        provide { NativeOsBackend(bin, .Macos) } {
+            assert OsBackend.wait_frame_change("f1", 125)? == FrameChange { changed: true, content_hash: "f2", elapsed_ms: 12, seq: 9 }
+            assert OsBackend.set_cursor_speed(.Instant)? == ExecOutcome { ok: true, rung: .HidCoordinate, detail: "instant" }
+            assert OsBackend.audio_start(.Mic)?.detail == "started"
+            assert OsBackend.audio_poll(.Mic)? == AudioPollReply { audio_level: 37, running: true, segments: [segment(.Mic, 1000, "live")] }
+            assert OsBackend.audio_stop(.Mic)?.detail == "stopped"
+            assert (try OsBackend.audio_poll(.SystemLoopback)) == Result.Err(OsError.PermissionDenied { what: "locked" })
+        }
+        remove_script(bin)?
+    }
+}
+
+test "streaming audio handles unsupported starts and propagates permission denial" {
+    let state = empty_ring()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let caps = protocol.AudioCapabilities { mic_available: true, loopback_available: true }
+    provide { std.sys.SystemFs(), std.sys.SystemProcess(), std.sys.Clock.Fixed } {
+        let bin = install_script("audio-denied", DAEMON_BRIDGE)?
+        provide { NativeOsBackend(bin, .Macos), StreamingAudioBridge(state, caps) } {
+            assert (try AudioBridge.set_enabled(.SystemLoopback, true)) is .Err(OsError.PermissionDenied { .. })
+            assert !AudioBridge.is_enabled(.SystemLoopback)
+        }
+        remove_script(bin)?
+        let old = install_script("audio-old", MOCK_BRIDGE)?
+        provide { NativeOsBackend(old, .Linux), StreamingAudioBridge(state, caps) } {
+            AudioBridge.set_enabled(.Mic, true)?
+            assert AudioBridge.is_enabled(.Mic)
+            assert AudioBridge.recent_transcript(.None, 30).is_empty()
+            AudioBridge.set_enabled(.Mic, false)?
+            assert !AudioBridge.is_enabled(.Mic)
+        }
+        remove_script(old)?
+    }
+}
+
 test "bridge without daemon mode falls back to one-shot rpc and probes once" {
     provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
         let bin = install_script("usage", USAGE_BRIDGE)?
@@ -245,6 +289,64 @@ priv fn texts(segments: Vec<protocol.AudioTranscriptSegment>) -> str {
 
 priv fn empty_ring() -> std.sync.Shared<std.sync.Mutex<AudioRingState>> {
     std.sync.Shared.new(std.sync.Mutex.new(AudioRingState { mic_enabled: false, loopback_enabled: false, segments: [] }))
+}
+
+test "streaming audio polls only requested live mic segments and wipes them on disable" {
+    let os = std.sync.Shared.new(std.sync.Mutex.new(MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move os) }
+    let state = empty_ring()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let caps = protocol.AudioCapabilities { mic_available: true, loopback_available: true }
+    provide { MockOsBackend(os), std.sys.Clock.Fixed } {
+        provide { StreamingAudioBridge(state, caps) } {
+            assert AudioBridge.capabilities() == caps
+            assert !AudioBridge.is_enabled(.Mic)
+            os.with_mutex { mut g => g.pending_audio = [segment(.Mic, 1000, "old"), segment(.Mic, 9000, "live")] }
+            assert AudioBridge.recent_transcript(.None, 60).is_empty()
+            AudioBridge.set_enabled(.SystemLoopback, true)?
+            push_audio_segment(state, segment(.SystemLoopback, 5000, "loop"), 64)
+            AudioBridge.set_enabled(.Mic, true)?
+            assert AudioBridge.is_enabled(.Mic)
+            assert texts(AudioBridge.recent_transcript(.Some(.SystemLoopback), 60)) == "loop"
+            assert os.with_mutex { mut g => g.pending_audio.len() } == 2
+            assert texts(AudioBridge.recent_transcript(.Some(.Mic), 2)) == "live"
+            assert os.with_mutex { mut g => g.pending_audio.is_empty() }
+            os.with_mutex { mut g => g.pending_audio.push(segment(.Mic, 10000, "next")) }
+            assert texts(AudioBridge.recent_transcript(.None, 60)) == "loop,old,live,next"
+            os.with_mutex { mut g => g.pending_audio.push(segment(.Mic, 11000, "unread")) }
+            AudioBridge.set_enabled(.Mic, false)?
+            assert !AudioBridge.is_enabled(.Mic)
+            assert os.with_mutex { mut g => !g.audio_running && g.pending_audio.is_empty() }
+            assert state.with_mutex { mut ring => texts(ring.segments) } == "loop"
+            AudioBridge.set_enabled(.Mic, true)?
+            assert AudioBridge.recent_transcript(.Some(.Mic), 60).is_empty()
+        }
+    }
+}
+
+test "streaming audio retains the last 64 segments and rejects unavailable sources" {
+    let os = std.sync.Shared.new(std.sync.Mutex.new(MockOsState.for_platform(.Linux)))
+    defer { std.sync.Shared.release_mutex(move os) }
+    let state = empty_ring()
+    defer { std.sync.Shared.release_mutex(move state) }
+    provide { MockOsBackend(os), std.sys.Clock.Fixed } {
+        provide { StreamingAudioBridge(state, protocol.AudioCapabilities { mic_available: true }) } {
+            assert (try AudioBridge.set_enabled(.SystemLoopback, true)) is .Err(OsError.Unsupported { .. })
+            assert os.with_mutex { mut g => g.log.is_empty() }
+            AudioBridge.set_enabled(.Mic, true)?
+            os.with_mutex { mut g =>
+                let i: i64 = 0
+                while i < 65 {
+                    g.pending_audio.push(segment(.Mic, 1000 + i, "${i}"))
+                    i += 1
+                }
+            }
+            let recent = AudioBridge.recent_transcript(.None, 60)
+            assert recent.len() == 64
+            assert recent[0].text == "1"
+            assert recent[63].text == "64"
+        }
+    }
 }
 
 test "local audio bridge is opt-in and keeps a bounded rolling window" {
@@ -418,9 +520,28 @@ case "$request" in
     if [ -e "$0.denied" ]; then echo '{"ok":false,"error":"permission_denied","detail":"locked"}'; exit 1; fi
     if [ -e "$0.old" ]; then echo '{"ok":false,"error":"unsupported","detail":"frame_hash"}'; exit 1; fi
     echo '{"width":48,"height":30,"content_hash":"f1"}' ;;
+  *'"op":"wait_frame_change"'*|*'"op":"set_cursor_speed"'*|*'"op":"audio_poll"'*|*'"op":"audio_stop"'*)
+    echo '{"ok":false,"error":"unsupported"}'; exit 1 ;;
   *) echo '{"ok":true,"rung":"hid_coordinate","detail":"done"}' ;;
 esac
 "#
+
+test "unsupported live operations fall back to one hash read and safe defaults" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("legacy", INPUT_BRIDGE)?
+        provide { NativeOsBackend(bin, .Windows) } {
+            assert OsBackend.wait_frame_change("f0", 150)? == FrameChange { changed: true, content_hash: "f1" }
+            assert std.sys.Fs.read_text("${bin}.log")?.split(r#""op":"frame_hash""#).len() == 2
+            assert OsBackend.wait_frame_change("f1", 150)? == FrameChange { content_hash: "f1" }
+            std.sys.write_text("${bin}.old", "")?
+            assert OsBackend.wait_frame_change("f1", 150)? == FrameChange {}
+            assert OsBackend.set_cursor_speed(.Fast)? == ExecOutcome { ok: true, rung: .HidCoordinate, detail: "cursor speed unsupported by bridge" }
+            assert OsBackend.audio_poll(.Mic)? == AudioPollReply {}
+            assert OsBackend.audio_stop(.Mic)?.ok
+        }
+        remove_script(bin)?
+    }
+}
 
 test "native input forwards buttons, modifiers and holds" {
     provide { std.sys.SystemFs(), std.sys.SystemProcess() } {

@@ -12,6 +12,9 @@ pub struct MockOsState {
     pub replace_at: u64 = 0,
     pub replacement: Option<protocol.UiTreeSnapshot> = Option.None,
     pub ax_supported: bool,
+    pub cursor_speed: protocol.CursorSpeed = protocol.CursorSpeed.Normal,
+    pub audio_running: bool = false,
+    pub pending_audio: Vec<protocol.AudioTranscriptSegment> = [],
 }
 
 pub fn MockOsState.for_platform(platform: protocol.Platform) -> MockOsState {
@@ -109,8 +112,51 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
         state.with_mutex { mut g => g.frame.content_hash.clone() }
     }
 
+    fn wait_frame_change(since_hash: str, _timeout_ms: u64) -> FrameChange fails { OsError } {
+        state.with_mutex { mut g =>
+            let h = g.frame.content_hash.clone()
+            FrameChange { changed: !h.is_empty() && h != since_hash, content_hash: h, elapsed_ms: 1, seq: g.log.len() }
+        }
+    }
+
     fn capture_frame() -> RawFrame fails { OsError } {
         state.with_mutex { mut g => g.frame.clone() }
+    }
+
+    fn set_cursor_speed(speed: protocol.CursorSpeed) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.cursor_speed = speed
+            g.log.push("cursor_speed:${speed}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate }
+    }
+
+    fn audio_start(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.audio_running = true
+            g.log.push("audio_start:${source}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate }
+    }
+
+    fn audio_stop(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            g.audio_running = false
+            g.pending_audio = []
+            g.log.push("audio_stop:${source}")
+        }
+        ExecOutcome { ok: true, rung: .HidCoordinate }
+    }
+
+    fn audio_poll(_source: protocol.AudioSourceKind) -> AudioPollReply fails { OsError } {
+        state.with_mutex { mut g =>
+            let running = g.audio_running
+            AudioPollReply {
+                audio_level: if running { 20 } else { 0 },
+                running: running,
+                segments: std.mem.replace(mut g.pending_audio, []),
+            }
+        }
     }
 
     fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {

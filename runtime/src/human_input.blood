@@ -1,5 +1,35 @@
 namespace runtime
 
+pub struct SteeringQueue {
+    items: std.sync.Mutex<Vec<str>>,
+}
+
+pub fn SteeringQueue.new() -> SteeringQueue {
+    SteeringQueue { items: std.sync.Mutex.new([]) }
+}
+
+pub fn SteeringQueue.close(move q: SteeringQueue) {
+    let _ = std.sync.Mutex.into_inner(move q.items)
+}
+
+pub fn SteeringQueue.push(q: SteeringQueue, text: str) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return }
+    q.items.with { mut g => g.push(trimmed.clone()) }
+}
+
+pub fn SteeringQueue.drain(q: SteeringQueue) -> Vec<str> {
+    q.items.with { mut g => std.mem.replace(mut g, []) }
+}
+
+pub fn SteeringQueue.has_pending(q: SteeringQueue) -> bool {
+    q.items.with { mut g => !g.is_empty() }
+}
+
+pub fn SteeringQueue.clear(q: SteeringQueue) {
+    q.items.with { mut g => g = [] }
+}
+
 struct BrokerState {
     prompts: Map<str, str>,
     answers: Map<str, str>,

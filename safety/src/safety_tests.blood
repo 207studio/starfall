@@ -23,6 +23,158 @@ fn shell(command: str) -> protocol.ActionCommand {
     protocol.ActionCommand.RunShell { command: command.clone() }
 }
 
+fn annotate() -> protocol.ActionCommand {
+    protocol.ActionCommand.Annotate { items: [protocol.Annotation { kind: .Circle }] }
+}
+
+fn batch(actions: Vec<protocol.ActionCommand>) -> protocol.ActionCommand {
+    protocol.ActionCommand.Batch { actions: actions.clone() }
+}
+
+test "annotation stays read only even over an irreversible button" {
+    let target = node("Delete", false)
+    let verdict = evaluate(annotate(), .Some(target.clone()), false)
+    assert verdict.action == .Allow
+    assert verdict.effect == .ReadOnly
+    assert verdict.rule_id == "read_only"
+    assert verdict.reason == "Screen annotation"
+    assert !high_impact(annotate(), .Some(target.clone()))
+    assert evaluate(annotate(), .None, true).rule_id == "kill_switch"
+}
+
+test "kill switch takes precedence over batch validation and effects" {
+    for verdict in [evaluate_batch([], [], true), evaluate(batch([shell("rm -rf /")]), .None, true)] {
+        assert verdict.action == .Deny
+        assert verdict.effect == .ReadOnly
+        assert verdict.rule_id == "kill_switch"
+        assert verdict.reason == "Kill switch is tripped"
+    }
+}
+
+test "batches must contain one to eight actions" {
+    let empty = evaluate(batch([]), .None, false)
+    assert empty.action == .Deny
+    assert empty.effect == .ReadOnly
+    assert empty.rule_id == "empty_batch"
+    assert classify_effect(batch([]), .None) == .ReadOnly
+    let actions: Vec<protocol.ActionCommand> = []
+    for i in 0..8 {
+        actions.push(protocol.ActionCommand.Wait { ms: i })
+    }
+    assert evaluate(batch(actions), .None, false).action == .Allow
+    actions.push(annotate())
+    let large = evaluate(batch(actions), .None, false)
+    assert large.action == .Deny
+    assert large.effect == .StateMutating
+    assert large.rule_id == "batch_too_large"
+}
+
+test "nested batch is blocked even after a pending confirmation" {
+    let verdict = evaluate(batch([shell("ls"), batch([annotate()])]), .None, false)
+    assert verdict.action == .Deny
+    assert verdict.effect == .StateMutating
+    assert verdict.rule_id == "nested_batch"
+}
+
+test "navigation and annotation batch allows the strongest effect" {
+    let cmd = batch([
+        protocol.ActionCommand.Move { point: protocol.Point { x: 1, y: 2 } },
+        protocol.ActionCommand.Scroll { dy: 3 },
+        annotate(),
+    ])
+    let verdict = evaluate(cmd, .None, false)
+    assert verdict.action == .Allow
+    assert verdict.effect == .ReversibleUi
+    assert verdict.rule_id == "batch_action"
+    assert verdict.reason == "Batch action allowed"
+    assert classify_effect(cmd, .None) == .ReversibleUi
+    assert !high_impact(cmd, .None)
+}
+
+test "single batch target applies only to the first action" {
+    let target = node("Delete", false)
+    let first = batch([click(), annotate()])
+    assert classify_effect(first, .Some(target.clone())) == .Irreversible
+    assert high_impact(first, .Some(target.clone()))
+    let resolved = evaluate(first, .Some(target.clone()), false)
+    assert resolved.action == .Confirm
+    assert resolved.effect == .Irreversible
+    assert resolved.rule_id == "irreversible_ui"
+    let later = batch([annotate(), click()])
+    assert classify_effect(later, .Some(target.clone())) == .ReversibleUi
+    assert !high_impact(later, .Some(target.clone()))
+    let missing = evaluate(later, .Some(target.clone()), false)
+    assert missing.action == .Deny
+    assert missing.rule_id == "stale_target"
+}
+
+test "batch keeps the first confirmation and the strongest effect" {
+    let cmd = batch([annotate(), shell("ls"), browser_click("#delete"), annotate()])
+    let verdict = evaluate(cmd, .None, false)
+    assert verdict.action == .Confirm
+    assert verdict.effect == .Irreversible
+    assert verdict.rule_id == "shell_command"
+    assert verdict.reason == "Confirm shell command"
+    assert classify_effect(cmd, .None) == .Irreversible
+}
+
+test "batch denial overrides confirmation and stops at the first denial" {
+    let cmd = batch([shell("ls"), shell("rm -rf /"), browser_type("#password", "x")])
+    let verdict = evaluate(cmd, .None, false)
+    assert verdict.action == .Deny
+    assert verdict.effect == .Irreversible
+    assert verdict.rule_id == "destructive_shell"
+    assert verdict.reason == "Destructive shell command"
+    assert classify_effect(cmd, .None) == .CredentialAccess
+    let stale = evaluate(batch([shell("ls"), click()]), .None, false)
+    assert stale.action == .Deny
+    assert stale.effect == .ExternalSideEffect
+    assert stale.rule_id == "stale_target"
+}
+
+test "batch resolves each node and treats missing entries as unresolved" {
+    let button = node("Edit", false)
+    button.som_mark = .Some("@e1")
+    let field = node("Notes", false)
+    field.id = "n2"
+    field.role = .TextField
+    field.som_mark = .Some("@e2")
+    let actions: Vec<protocol.ActionCommand> = [
+        protocol.ActionCommand.Click { target_ref: .Some("@e1") },
+        protocol.ActionCommand.TypeText { text: "hello", target_ref: .Some("@e2") },
+        protocol.ActionCommand.KeyCombo { keys: ["enter"] },
+    ]
+    let nodes: Vec<Option<protocol.UiNode>> = [.Some(button.clone()), .Some(field.clone())]
+    let missing = evaluate_batch(actions, nodes, false)
+    assert missing.action == .Confirm
+    assert missing.effect == .StateMutating
+    assert missing.rule_id == "unresolved_target"
+    nodes.push(.Some(field.clone()))
+    let resolved = evaluate_batch(actions, nodes, false)
+    assert resolved.action == .Allow
+    assert resolved.effect == .StateMutating
+    nodes[2] = .Some(node("Send", false))
+    let send = evaluate_batch(actions, nodes, false)
+    assert send.action == .Confirm
+    assert send.effect == .Irreversible
+    assert send.rule_id == "irreversible_ui"
+    field.secure = true
+    nodes[1] = .Some(field.clone())
+    let blocked = evaluate_batch(actions, nodes, false)
+    assert blocked.action == .Deny
+    assert blocked.effect == .CredentialAccess
+    assert blocked.rule_id == "secure_field_input"
+}
+
+test "batch detects high impact submit and enter after harmless actions" {
+    let submit = protocol.ActionCommand.TypeText { text: "hello", submit: true }
+    let enter = protocol.ActionCommand.KeyCombo { keys: ["enter"] }
+    for cmd in [batch([annotate(), submit]), batch([annotate(), enter])] {
+        assert classify_effect(cmd, .None) == .StateMutating
+        assert high_impact(cmd, .None)
+    }
+}
+
 test "english and korean irreversible labels require confirmation" {
     for label in ["Send", "Submit", "Confirm", "전송", "제출", "Delete", "Permanently delete", "Remove Account", "Purge", "Transfer", "Wire", "Pay", "Purchase", "Checkout", "Buy now", "Place order", "Send money", "Format disk", "Factory reset", "DELETE_ALL", "Payment", "삭제", "영구 삭제", "계정 삭제", "송금하기", "결제", "구매", "주문 확정", "주문확정", "초기화", "포맷", "Order", "Unsubscribe", "Cancel subscription", "Revoke", "Publish", "Deploy", "Close account", "Deactivate", "Withdraw", "Pay now", "Approve", "주문하기", "이체하기", "출금", "보내기", "구독하기", "회원탈퇴", "해지", "예매하기", "예약", "발송", "승인", "차단", "신고", "배포", "발행"] {
         assert is_irreversible_label(label)

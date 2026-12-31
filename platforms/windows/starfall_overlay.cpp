@@ -2,6 +2,8 @@
 #include <objidl.h>
 #include <shellscalingapi.h>
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 namespace Gdiplus {
 using std::max;
 using std::min;
@@ -373,15 +375,86 @@ public:
     double text_width(const std::string& text, Font font) override { return face.width(text, font); }
 };
 
+void paint_annotations(Gdiplus::Graphics& g, const std::vector<Annotation>& items, const Area& screen, const Typeface& face) {
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    for (const auto& item : items) {
+        const Gdiplus::Color ink(parse_hex_rgba(item.color, 0xff7b86ebu));
+        Gdiplus::Pen pen(ink, 3.0f);
+        switch (item.kind) {
+            case AnnotationKind::Circle: {
+                const Area bounds = item.rect ? item.rect->area() : Area{item.point->x, item.point->y, 0, 0}.grown(28);
+                g.DrawEllipse(&pen, rectf(bounds));
+                break;
+            }
+            case AnnotationKind::Box: {
+                Gdiplus::GraphicsPath path;
+                rounded_path(path, item.rect->area(), 9);
+                Gdiplus::SolidBrush fill(color(ink.GetValue(), ink.GetA() / 1530.0));
+                g.FillPath(&fill, &path);
+                g.DrawPath(&pen, &path);
+                break;
+            }
+            case AnnotationKind::Arrow: {
+                const Vec2 a = *item.from, b = *item.to, delta = b - a;
+                const double length = std::hypot(delta.x, delta.y);
+                if (length == 0) break;
+                const Vec2 head = delta * std::min(1.0, 16.0 / length);
+                const Vec2 base = b - head, side{-head.y * 0.48, head.x * 0.48};
+                const auto pt = [](Vec2 v) { return Gdiplus::PointF(float(v.x), float(v.y)); };
+                const Gdiplus::PointF triangle[] = {pt(b), pt(base + side), pt(base - side)};
+                Gdiplus::SolidBrush fill(ink);
+                g.DrawLine(&pen, pt(a), pt(base));
+                g.FillPolygon(&fill, triangle, 3);
+                break;
+            }
+            case AnnotationKind::Text: {
+                if (screen.w < 32 || screen.h < 40) break;
+                const Vec2 at = item.point ? *item.point : item.rect->area().corner();
+                const auto wide = sfw::widen(*item.text);
+                Gdiplus::StringFormat format;
+                format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+                format.SetAlignment(Gdiplus::StringAlignmentCenter);
+                format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                const auto* font = face.font(Font::Title);
+                Gdiplus::RectF measured;
+                g.MeasureString(wide.c_str(), -1, font, Gdiplus::PointF(0, 0), &format, &measured);
+                const Area bounds = Area{at.x, at.y, std::min(screen.w - 4, std::ceil(double(measured.Width)) + 24), 34}
+                                        .held_in(screen.grown(-2));
+                Gdiplus::GraphicsPath path;
+                rounded_path(path, bounds, 17);
+                Gdiplus::SolidBrush fill(Gdiplus::Color(parse_hex_rgba(item.bg_color, 0xcc111827u)));
+                Gdiplus::SolidBrush white(color(0xffffff));
+                pen.SetWidth(1.5f);
+                g.FillPath(&fill, &path);
+                g.DrawPath(&pen, &path);
+                g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+                g.DrawString(wide.c_str(), -1, font, rectf(bounds.grown(-5)), &format, &white);
+                break;
+            }
+        }
+    }
+}
+
 struct Panes {
-    Pane halo, card, ripple, star;
+    Pane halo, card, ripple, star, annotations;
 
     bool open(HINSTANCE instance) {
-        return halo.open(instance) && card.open(instance) && ripple.open(instance) && star.open(instance);
+        return halo.open(instance) && card.open(instance) && ripple.open(instance) && star.open(instance) && annotations.open(instance);
     }
 
     void present(const Overlay& o, const Desktop& desktop, double now) {
-        const double opacity = o.opacity(now);
+        if (o.annotations.empty()) {
+            annotations.hide();
+        } else {
+            const Area screen = o.annotations_display.area;
+            const double fade = o.annotations_ttl <= 0
+                ? 1.0
+                : std::clamp((o.annotations_since + o.annotations_ttl - now) / std::min(o.annotations_ttl, 0.18), 0.0, 1.0);
+            annotations.show(screen, fade, std::to_string(o.annotations_generation),
+                             [&](Gdiplus::Graphics& g) { paint_annotations(g, o.annotations, screen, desktop.face); });
+        }
+        const double opacity = o.annotations_only ? 0 : o.opacity(now);
         if (opacity <= 0) {
             halo.hide();
             card.hide();
@@ -558,11 +631,26 @@ int self_test() {
     const bool drew_card = !overlay.guide.card.empty() &&
                            card.draw(Area{0, 0, overlay.guide.card.size.x * unit, overlay.guide.card.size.y * unit},
                                      [&](Gdiplus::Graphics& g) { paint_card(g, overlay.guide.card, {0, 0}, unit, desktop.face); });
+    Surface marks;
+    const Area screen{0, 0, 320, 200};
+    const bool annotated = parse_command(
+        R"({"type":"annotate","display":{"x":0,"y":0,"w":320,"h":200},"items":[)"
+        R"({"kind":"circle","point":{"x":40,"y":40}},{"kind":"arrow","from":{"x":10,"y":110},"to":{"x":80,"y":110}},)"
+        R"({"kind":"box","rect":{"x":90,"y":30,"w":60,"h":60}},{"kind":"text","point":{"x":310,"y":190},"text":"Mark"}]})",
+        command);
+    if (annotated) overlay.apply(command, desktop, 2);
+    const bool drawn = annotated && marks.draw(screen, [&](Gdiplus::Graphics& g) {
+        paint_annotations(g, overlay.annotations, screen, desktop.face);
+    });
+    const bool cleared = parse_command(R"({"type":"clear_annotations"})", command);
+    if (cleared) overlay.apply(command, desktop, 3);
     GdiFlush();
     const auto alpha = [](const Surface& s, double x, double y) {
         return s.bits[static_cast<std::size_t>(y) * s.size.cx + static_cast<std::size_t>(x)] >> 24;
     };
-    const bool pixels = drew_star && drew_card && alpha(star, 56 * unit, 56 * unit) == 255 && alpha(star, 1, 1) == 0 &&
+    const bool pixels = drawn && cleared && overlay.annotations.empty() && overlay.guided && alpha(marks, 40, 12) &&
+                        alpha(marks, 35, 110) && alpha(marks, 120, 60) && alpha(marks, 300, 180) &&
+                        drew_star && drew_card && alpha(star, 56 * unit, 56 * unit) == 255 && alpha(star, 1, 1) == 0 &&
                         alpha(card, card.size.cx / 2.0, card.size.cy / 2.0) == 255;
     const HANDLE timer = precise_timer();
     std::printf("parse=%d pixels=%d high_resolution_timer=%d\n", int(parsed), int(pixels), int(timer != nullptr));

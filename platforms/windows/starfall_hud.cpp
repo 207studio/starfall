@@ -99,6 +99,7 @@ private:
 constexpr UINT kToggleMessage = WM_APP + 7;
 constexpr UINT kInterveneMessage = WM_APP + 8;
 constexpr UINT kBridgeReplyMessage = WM_APP + 9;
+constexpr UINT kDoubleEscMessage = WM_APP + 10;
 constexpr UINT_PTR kPickTimer = 1;
 constexpr UINT kPickDelay = 3000;
 constexpr std::size_t kReplyLimit = 8 * 1024 * 1024;
@@ -106,6 +107,8 @@ constexpr double kSafeInteger = 9007199254740991.0;
 
 HWND g_window = nullptr;
 bool g_chord_latched = false;
+sfo::DoubleEscDetector g_escape;
+bool g_escape_down = false;
 ICoreWebView2Controller* g_controller = nullptr;
 ICoreWebView2* g_view = nullptr;
 const wchar_t* g_notice = L"Loading Starfall\x2026";
@@ -133,6 +136,7 @@ INPUT key_input(WORD vk, WORD scan, DWORD flags) {
     in.ki.wVk = vk;
     in.ki.wScan = scan;
     in.ki.dwFlags = flags;
+    in.ki.dwExtraInfo = sfo::kInputMarker;
     return in;
 }
 
@@ -176,7 +180,10 @@ bool click(int x, int y, const std::string& button) {
         return false;
     }
     std::vector<INPUT> inputs(3);
-    for (auto& in : inputs) in.type = INPUT_MOUSE;
+    for (auto& in : inputs) {
+        in.type = INPUT_MOUSE;
+        in.mi.dwExtraInfo = sfo::kInputMarker;
+    }
     inputs[0].mi.dx = sfo::absolute_coordinate(x, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN));
     inputs[0].mi.dy = sfo::absolute_coordinate(y, GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
     inputs[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
@@ -258,10 +265,14 @@ void restore() {
     if (g_was_visible && !IsWindowVisible(g_window)) ShowWindow(g_window, SW_SHOWNOACTIVATE);
 }
 
-void intervene() {
-    if (!g_agent_running) return;
+void intervene(bool emergency = false) {
+    if (!emergency && !g_agent_running) return;
     g_agent_running = false;
-    PostMessageW(g_window, kInterveneMessage, 0, 0);
+    if (HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, sfo::kStopEvent)) {
+        SetEvent(stop);
+        CloseHandle(stop);
+    }
+    PostMessageW(g_window, emergency ? kDoubleEscMessage : kInterveneMessage, 0, 0);
 }
 
 LRESULT CALLBACK mouse(int code, WPARAM wparam, LPARAM lparam) {
@@ -1000,11 +1011,17 @@ void toggle() {
 LRESULT CALLBACK keyboard(int code, WPARAM wparam, LPARAM lparam) {
     if (code == HC_ACTION) {
         const KBDLLHOOKSTRUCT& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
-        if (g_agent_running && !(key.flags & LLKHF_INJECTED) && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN) &&
-            GetForegroundWindow() != g_window)
-            intervene();
+        if (key.dwExtraInfo == sfo::kInputMarker || (key.flags & LLKHF_INJECTED))
+            return CallNextHookEx(nullptr, code, wparam, lparam);
+        const bool down = wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN;
+        const bool repeat = key.vkCode == VK_ESCAPE && g_escape_down;
+        if (key.vkCode == VK_ESCAPE) g_escape_down = down;
+        if (down && !repeat) {
+            if (g_escape.on_key_down(key.vkCode, static_cast<double>(key.time) / 1000.0)) intervene(true);
+            else if (GetForegroundWindow() != g_window) intervene();
+        }
         const bool shift = key.vkCode == VK_LSHIFT || key.vkCode == VK_RSHIFT;
-        if (shift && !(key.flags & LLKHF_INJECTED) && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN)) {
+        if (shift && down) {
             const int other = key.vkCode == VK_LSHIFT ? VK_RSHIFT : VK_LSHIFT;
             if (!(GetAsyncKeyState(other) & 0x8000)) {
                 g_chord_latched = false;
@@ -1024,10 +1041,14 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         case kToggleMessage:
             toggle();
             return 0;
+        case kDoubleEscMessage:
         case kInterveneMessage: {
             set_running(false);
-            const std::string script =
-                "window.__starfallUserIntervened && window.__starfallUserIntervened(" + std::to_string(++g_generation) + ")";
+            const std::string generation = std::to_string(++g_generation);
+            const std::string fallback = "window.__starfallUserIntervened && window.__starfallUserIntervened(" + generation + ")";
+            const std::string script = message == kDoubleEscMessage
+                ? "window.__starfallDoubleEsc ? window.__starfallDoubleEsc(" + generation + ") : (" + fallback + ")"
+                : fallback;
             if (g_view) g_view->ExecuteScript(sfw::widen(script).c_str(), nullptr);
             return 0;
         }

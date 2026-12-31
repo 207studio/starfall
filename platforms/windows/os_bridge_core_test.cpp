@@ -30,6 +30,74 @@ sfo::Json json(const std::string& source) {
     return out;
 }
 
+void realtime() {
+    auto r = request(R"({"op":"wait_frame_change"})");
+    CHECK(r.op == sfb::Op::WaitFrameChange && !r.since_hash && r.timeout_ms == 400);
+    r = request(R"({"op":"wait_frame_change","args":{"since_hash":"abc","timeout_ms":12345}})");
+    CHECK(r.since_hash == "abc" && r.timeout_ms == 10000);
+    CHECK(request(R"({"op":"wait_frame_change","args":{"timeout_ms":-2}})").timeout_ms == 0);
+    CHECK(request(R"({"op":"wait_frame_change","args":{"timeout_ms":2.5}})").timeout_ms == 2);
+    const auto result = json(sfb::change_json(true, "abcdef", 17, 33));
+    CHECK(result.get("changed")->boolean && result.get("seq")->number == 33 && result.get("elapsed_ms")->number == 17);
+    CHECK(result.get("content_hash")->text == "abcdef");
+    const std::uint8_t pixel[] = {50, 30, 20, 255};
+    std::vector<unsigned char> bgra;
+    for (int i = 0; i < 48 * 30; ++i) bgra.insert(bgra.end(), std::begin(pixel), std::end(pixel));
+    CHECK(sfb::desktop_hash(pixel, 1, 1) == sfb::gray_hash(bgra.data(), 48 * 30));
+    bgra[0] = 255;
+    CHECK(sfb::desktop_hash(pixel, 1, 1) != sfb::desktop_hash(bgra.data(), 48, 30));
+    CHECK(sfb::desktop_hash(nullptr, 0, 0).empty());
+    CHECK(request(R"({"op":"audio_start","args":{"source":"mic"}})").op == sfb::Op::AudioStart);
+    CHECK(request(R"({"op":"audio_stop"})").op == sfb::Op::AudioStop);
+    CHECK(request(R"({"op":"audio_poll"})").op == sfb::Op::AudioPoll);
+    CHECK(sfb::audio_poll_json(0, false, {}) == R"({"audio_level":0,"running":false,"segments":[]})");
+    const auto audio = json(sfb::audio_poll_json(81, true, {{1, 2, "a\""}, {3, 4, "b"}}));
+    CHECK(audio.get("running")->boolean && audio.get("audio_level")->number == 81);
+    CHECK(audio.get("segments")->items.size() == 2 && audio.get("segments")->items[0].get("text")->text == "a\"");
+    const std::int16_t samples[] = {-16384, 16384};
+    CHECK(sfb::pcm_rms(samples, 2) == 0.5 && sfb::pcm_rms(nullptr, 88) == 0);
+    CHECK(sfb::audio_level(0) == 0 && sfb::audio_level(0.001) == 0);
+    CHECK(sfb::audio_level(1) == 100 && sfb::audio_level(2) == 100);
+    CHECK(sfb::audio_level(0.5) > sfb::audio_level(0.1));
+    sfb::VoiceActivity vad;
+    CHECK(!vad.append(29, 8000) && !vad.length);
+    CHECK(!vad.append(30, 160) && vad.length == 160);
+    CHECK(!vad.append(0, 7999) && vad.quiet == 7999);
+    CHECK(!vad.append(55, 160) && !vad.quiet);
+    CHECK(!vad.append(0, 7999) && vad.append(0, 1));
+    vad = {};
+    CHECK(!vad.append(100, 12 * sfb::kMicRate - 1) && vad.append(100, 1));
+    CHECK(json(sfb::audio_json(true, false, true)).get("local_stt_ready")->boolean);
+    CHECK(!request(R"({"op":"click","args":{"x":1,"y":2}})").speed);
+    r = request(R"({"op":"set_cursor_speed","args":{"speed":"slow"}})");
+    CHECK(r.op == sfb::Op::SetCursorSpeed && r.speed->steps == 28 && r.speed->duration_ms == 320);
+    r = request(R"({"op":"click","args":{"x":1,"y":2,"speed":"normal"}})");
+    CHECK(r.speed->steps == 16 && r.speed->duration_ms == 160);
+    r = request(R"({"op":"drag","args":{"from_x":1,"from_y":2,"to_x":3,"to_y":4,"speed":"fast"}})");
+    CHECK(r.speed->steps == 8 && r.speed->duration_ms == 70);
+    r = request(R"({"op":"move_cursor","args":{"x":0,"y":10,"speed":"instant"}})");
+    CHECK(!r.speed->steps && !r.speed->duration_ms);
+    CHECK(!sfb::parse_cursor_speed("quick"));
+    const auto points = sfb::glide_points({-32, 64}, {32, 0}, 4);
+    CHECK(points.size() == 4 && points[0].x == 5 && points[1].y == 8 && points[2].x == 31);
+    CHECK(points.back().x == 32 && points.back().y == 0);
+    CHECK(sfb::glide_points({}, {}, 0).empty());
+    const auto negative = sfb::glide_points({0, 5}, {-100, 5}, 8);
+    CHECK(negative.back().x == -100 && negative.back().y == 5);
+    for (std::size_t i = 1; i < negative.size(); ++i)
+        CHECK(negative[i].x <= negative[i - 1].x && negative[i].y == 5);
+    for (const char* bad : {R"({"op":"audio_start"})", R"({"op":"audio_start","args":{"source":"speaker"}})",
+                            R"({"op":"audio_start","args":{"source":2}})", R"({"op":"wait_frame_change","args":{"since_hash":3}})",
+                            R"({"op":"wait_frame_change","args":{"timeout_ms":"5"}})", R"({"op":"set_cursor_speed"})",
+                            R"({"op":"set_cursor_speed","args":{"speed":"turbo"}})", R"({"op":"click","args":{"x":0,"y":1,"speed":2}})",
+                            R"({"op":"move_cursor","args":{"x":0,"y":1,"speed":"bad"}})",
+                            R"({"op":"drag","args":{"from_x":0,"from_y":1,"to_x":2,"to_y":3,"speed":"bad"}})"}) {
+        std::string error, op;
+        CHECK(!sfb::parse_request(bad, r, error, &op));
+        CHECK(sfb::rejection_json(op, error).find("invalid arguments") != std::string::npos);
+    }
+}
+
 void parsing() {
     for (const char* op : {"permissions", "observe", "capture", "audio_caps", "frame_hash", "reset_input"})
         request(std::string("{\"op\":\"") + op + "\"}");
@@ -247,6 +315,7 @@ void cursor_aware() {
 }
 
 int main() {
+    realtime();
     parsing();
     guards();
     keys();

@@ -32,6 +32,89 @@ Command command(const std::string& line) {
     return c;
 }
 
+void annotations() {
+    CHECK(parse_hex_rgba("#aBcDEF", 0) == 0xffabcdefu);
+    CHECK(parse_hex_rgba("#11223344", 0) == 0x44112233u);
+    CHECK(parse_hex_rgba("#00000000", 1) == 0);
+    for (const auto* bad : {"", "#fff", "aaaaaaa", "#12345g", "#ffabcd0", "#abcd ef", "#ffffffgg"})
+        CHECK(parse_hex_rgba(bad, 42) == 42);
+    const std::string prefix = R"({"type":"annotate","display":{"x":-1280,"y":0,"w":1280,"h":800},"items":)";
+    const Command marks = command(prefix +
+        R"([{"kind":"circle","point":{"x":-200,"y":44}},{"kind":"circle","rect":{"x":1,"y":2,"w":3,"h":4}},)"
+        R"({"kind":"arrow","from":{"x":7,"y":8},"to":{"x":9,"y":10},"color":"#ffff00"},)"
+        R"({"kind":"box","rect":{"x":0,"y":1,"w":3,"h":4}},)"
+        R"({"kind":"text","text":"Hello","point":{"x":11,"y":12},"bg_color":"#223344aa"}]})");
+    CHECK(marks.kind == CommandKind::Annotate && marks.has_display && marks.items.size() == 5 && marks.ttl_ms == 4000);
+    CHECK(marks.items[0].kind == AnnotationKind::Circle && marks.items[0].point->x == -200 && !marks.items[0].rect);
+    CHECK(marks.items[0].color == "#7b86eb" && marks.items[0].bg_color == "#111827cc");
+    CHECK(marks.items[1].rect->w == 3 && !marks.items[1].point);
+    CHECK(marks.items[2].kind == AnnotationKind::Arrow && marks.items[2].from->y == 8 && marks.items[2].to->x == 9);
+    CHECK(marks.items[2].color == "#ffff00" && marks.items[3].kind == AnnotationKind::Box && marks.items[3].rect->h == 4);
+    CHECK(marks.items[4].kind == AnnotationKind::Text && marks.items[4].text == "Hello" && marks.items[4].bg_color == "#223344aa");
+    Command rejected;
+    CHECK(!parse_command(R"({"type":"annotate","items":[]})", rejected));
+    for (const char* bad : {"{}}", R"([],"ttl_ms":-1})", R"([],"ttl_ms":1.5})", R"([{"kind":"bogus"}]})",
+                            R"([{"kind":"box"}]})", R"([{"kind":"text","point":{"x":1,"y":1}}]})",
+                            R"([{"kind":"circle","point":{"x":1}}]})", R"([{"kind":"arrow","from":{"x":1,"y":2}}]})"})
+        CHECK(!parse_command(prefix + bad, rejected));
+    Desk desk;
+    Stage stage;
+    stage.apply(marks, desk, 10);
+    CHECK(stage.visible && stage.annotations_only && stage.annotations_display.area.x == -1280 && stage.wake(13.9) > 0);
+    stage.settle(14);
+    CHECK(!stage.visible && stage.annotations.empty() && stage.wake(14) == kNeverWake);
+    const auto clear = command(R"({"type":"clear_annotations"})");
+    CHECK(clear.kind == Kind::ClearAnnotations);
+    for (const auto kind : {Kind::ClearAnnotations, Kind::Hide, Kind::Dismiss, Kind::Quit}) {
+        Stage alone;
+        alone.apply(marks, desk, 1);
+        Command end;
+        end.kind = kind;
+        alone.apply(end, desk, 2);
+        CHECK(alone.annotations.empty() && !alone.visible && !alone.fading);
+    }
+    stage.apply(marks, desk, 20);
+    stage.apply(command(R"({"type":"summon"})"), desk, 21);
+    stage.apply(clear, desk, 22);
+    CHECK(stage.visible && !stage.annotations_only && stage.annotations.empty());
+    stage.apply(command(prefix + R"([{"kind":"circle","point":{"x":1,"y":2}}],"ttl_ms":250})"), desk, 30);
+    CHECK(stage.annotations.size() == 1 && stage.wake(30.2) > 0);
+    stage.settle(30.25);
+    CHECK(stage.visible && stage.annotations.empty());
+    stage.apply(marks, desk, 32);
+    stage.apply(command(prefix + "[]}"), desk, 33);
+    CHECK(stage.annotations.empty() && stage.visible);
+    stage.apply(command(R"({"type":"hide"})"), desk, 34);
+    stage.apply(command(prefix + R"([{"kind":"circle","point":{"x":1,"y":2}}],"ttl_ms":0})"), desk, 35);
+    CHECK(!stage.visible && stage.annotations.empty());
+    stage.apply(marks, desk, 36);
+    stage.apply(marks, desk, 39);
+    CHECK(stage.annotations_since == 39 && stage.annotations_ttl == 4 && stage.wake(40) > 0);
+    CHECK(stage.wake(43) == kNeverWake && !stage.visible);
+}
+
+void double_escape() {
+    DoubleEscDetector detector;
+    CHECK(!detector.on_key_down(27, 0));
+    CHECK(detector.on_key_down(27, 0.4));
+    CHECK(!detector.on_key_down(27, 0.5));
+    CHECK(!detector.on_key_down(27, 0.901));
+    CHECK(detector.on_key_down(27, 1));
+    CHECK(!detector.on_key_down(27, 2));
+    CHECK(!detector.on_key_down(65, 2.1));
+    CHECK(!detector.on_key_down(27, 2.2));
+    CHECK(detector.on_key_down(27, 2.6));
+    CHECK(!detector.on_key_down(27, 3));
+    CHECK(!detector.on_key_down(27, 2));
+    CHECK(detector.on_key_down(27, 2));
+    CHECK(!detector.on_key_down(13, 4));
+    CHECK(!detector.on_key_down(27, 5));
+    CHECK(detector.on_key_down(27, 5.3999));
+    CHECK(!detector.on_key_down(27, 5.4));
+    CHECK(!detector.on_key_down(27, 5.8001));
+    CHECK(detector.on_key_down(27, 5.9));
+}
+
 void parsing() {
     Command c = command(R"({"type":"show","display":{"x":-1920,"y":0,"w":1920,"h":1080},"window":null,"target":{"x":1,"y":2,"w":3,"h":4},"cursor":{"x":-5,"y":6},"click_ripple":true,"gaze":{"x":7,"y":8},"phase":"skill_replay","label":"a\n\"b\"","elapsed_ms":12})");
     CHECK(c.kind == Kind::Show && c.display.x == -1920 && !c.has_window && c.has_target && c.target.h == 4);
@@ -385,6 +468,8 @@ void picking() {
 }
 
 int main() {
+    annotations();
+    double_escape();
     parsing();
     queueing();
     summoning();

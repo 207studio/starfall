@@ -1,22 +1,57 @@
 #pragma once
 #include "overlay_core.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace sfb {
 
 enum class Op {
     Permissions, Observe, Capture, Click, MoveCursor, Drag, Scroll, TypeText, Paste, KeyCombo,
-    OpenApp, OpenUrl, AxAction, AxSetValue, AudioCaps, CursorPos, ElementAt, Quit, FrameHash, KeyHold, ResetInput
+    OpenApp, OpenUrl, AxAction, AxSetValue, AudioCaps, CursorPos, ElementAt, Quit, FrameHash, KeyHold, ResetInput,
+    WaitFrameChange, SetCursorSpeed, AudioStart, AudioStop, AudioPoll
 };
 
 static const char* const kOps[] = {"permissions", "observe", "capture", "click", "move_cursor", "drag", "scroll", "type_text",
                                    "paste", "key_combo", "open_app", "open_url", "ax_action", "ax_set_value", "audio_caps",
-                                   "cursor_pos", "element_at", "quit", "frame_hash", "key_hold", "reset_input"};
+                                   "cursor_pos", "element_at", "quit", "frame_hash", "key_hold", "reset_input",
+                                   "wait_frame_change", "set_cursor_speed", "audio_start", "audio_stop", "audio_poll"};
 
 enum class Button { Left, Right, Middle };
 
 struct Point {
     std::int32_t x = 0, y = 0;
 };
+
+struct CursorSpeed {
+    std::uint32_t duration_ms = 0, steps = 0;
+};
+
+inline std::optional<CursorSpeed> parse_cursor_speed(const std::string& speed) {
+    if (speed == "slow") return CursorSpeed{320, 28};
+    if (speed == "normal") return CursorSpeed{160, 16};
+    if (speed == "fast") return CursorSpeed{70, 8};
+    if (speed == "instant") return CursorSpeed{};
+    return std::nullopt;
+}
+
+inline std::vector<Point> glide_points(Point from, Point to, std::uint32_t steps) {
+    std::vector<Point> points;
+    points.reserve(steps);
+    for (std::uint32_t i = 0; i < steps; ++i) {
+        const double left = 1.0 - (i + 1.0) / steps;
+        const auto at = [left](double a, double b) {
+            return static_cast<std::int32_t>(std::lround(a + (b - a) * (1.0 - left * left * left)));
+        };
+        points.push_back({at(from.x, to.x), at(from.y, to.y)});
+    }
+    return points;
+}
 
 struct Request {
     Op op = Op::Permissions;
@@ -28,6 +63,9 @@ struct Request {
     bool submit = false, down = false;
     std::string text, app_name, url, node_id, action, value, key;
     std::vector<std::string> keys, modifiers;
+    std::optional<CursorSpeed> speed;
+    std::optional<std::string> since_hash;
+    std::uint32_t timeout_ms = 400;
 };
 
 constexpr std::size_t kMaxRequest = 1u << 20;
@@ -103,7 +141,35 @@ inline bool build_request(const std::string& op, const sfo::Json& args, Request&
         if (!ok) error = "modifiers must be a list of modifier key names";
         return ok;
     };
+    if (out.op == Op::SetCursorSpeed ||
+        ((out.op == Op::Click || out.op == Op::MoveCursor || out.op == Op::Drag) && args.get("speed"))) {
+        std::string speed;
+        if (text("speed", speed)) out.speed = parse_cursor_speed(speed);
+        if (!out.speed) {
+            error = "speed must be slow, normal, fast or instant";
+            return false;
+        }
+    }
     switch (out.op) {
+    case Op::WaitFrameChange:
+        if (args.get("since_hash") && !text("since_hash", out.since_hash.emplace())) return false;
+        if (const auto* timeout = args.get("timeout_ms")) {
+            if (timeout->type != sfo::Json::Number) {
+                error = "timeout_ms must be a number";
+                return false;
+            }
+            out.timeout_ms = static_cast<std::uint32_t>(std::clamp(timeout->number, 0.0, 10000.0));
+        }
+        return true;
+    case Op::AudioStart: {
+        std::string source;
+        if (text("source", source) && source == "mic") return true;
+        error = "source must be mic";
+        return false;
+    }
+    case Op::AudioStop:
+    case Op::AudioPoll:
+    case Op::SetCursorSpeed:
     case Op::Permissions:
     case Op::Observe:
     case Op::Capture:
@@ -512,9 +578,10 @@ inline std::string permissions_json(bool desktop, bool elevated) {
            ",\"input_monitoring\":" + boolean(desktop) + ",\"note\":" + sfo::quote_json(note) + "}";
 }
 
-inline std::string audio_json(bool mic, bool loopback) {
+inline std::string audio_json(bool mic, bool loopback, bool ready = false) {
     return std::string("{\"mic_available\":") + boolean(mic) + ",\"loopback_available\":" + boolean(loopback) +
-           ",\"local_stt_ready\":false,\"note\":\"WASAPI default endpoints; local speech-to-text is not bundled\"}";
+           ",\"local_stt_ready\":" + boolean(ready) + ",\"note\":\"WASAPI default endpoints; " +
+           (ready ? "local speech-to-text configured" : "local speech-to-text is not bundled") + "\"}";
 }
 
 inline std::string base64(const unsigned char* data, std::size_t size) {
@@ -546,11 +613,69 @@ inline std::string frame_json(std::uint32_t width, std::uint32_t height, double 
 
 constexpr int kHashWidth = 48, kHashHeight = 30;
 
+inline std::string change_json(bool changed, const std::string& hash, std::uint64_t elapsed, std::uint64_t seq) {
+    return std::string("{\"changed\":") + boolean(changed) + ",\"content_hash\":" + sfo::quote_json(hash) +
+           ",\"elapsed_ms\":" + std::to_string(elapsed) + ",\"seq\":" + std::to_string(seq) + "}";
+}
+
+struct Transcript {
+    std::int64_t start, end;
+    std::string text;
+};
+
+inline std::string audio_poll_json(std::uint8_t level, bool running, const std::deque<Transcript>& segments) {
+    std::string out = "{\"audio_level\":" + std::to_string(level) + ",\"running\":" + boolean(running) + ",\"segments\":[";
+    for (const auto& segment : segments) {
+        if (out.back() != '[') out += ',';
+        out += "{\"source\":\"mic\",\"started_at_ms\":" + std::to_string(segment.start) +
+               ",\"ended_at_ms\":" + std::to_string(segment.end) + ",\"text\":" + sfo::quote_json(segment.text) + "}";
+    }
+    return out + "]}";
+}
+
+inline double pcm_rms(const std::int16_t* samples, std::size_t count) {
+    if (!samples || !count) return 0;
+    double energy = 0;
+    for (std::size_t i = 0; i < count; ++i) energy += double(samples[i]) * samples[i];
+    return std::sqrt(energy / static_cast<double>(count)) / 32768.0;
+}
+
+inline std::uint8_t audio_level(double rms) {
+    if (!(rms > 0)) return 0;
+    return static_cast<std::uint8_t>(std::clamp((60 + 20 * std::log10(rms)) * 100 / 60, 0.0, 100.0));
+}
+
+constexpr std::uint32_t kMicRate = 16000;
+
+struct VoiceActivity {
+    std::uint32_t length = 0, quiet = 0;
+
+    bool append(std::uint8_t level, std::uint32_t frames) {
+        if (level < 30 && !length) return false;
+        length += frames;
+        quiet = level < 30 ? quiet + frames : 0;
+        return length >= kMicRate * 12 || quiet >= kMicRate / 2;
+    }
+};
+
 inline std::string gray_hash(const unsigned char* bgra, std::size_t pixels) {
     std::vector<unsigned char> gray(pixels);
     for (std::size_t i = 0; i < pixels; ++i, bgra += 4)
         gray[i] = static_cast<unsigned char>((bgra[0] * 29 + bgra[1] * 150 + bgra[2] * 77) >> 8);
     return hex64(fnv1a(gray.data(), gray.size()));
+}
+
+inline std::string desktop_hash(const std::uint8_t* bgra, int width, int height) {
+    if (!bgra || width <= 0 || height <= 0) return {};
+    std::uint8_t sample[kHashWidth * kHashHeight * 4];
+    for (int y = 0; y < kHashHeight; ++y) {
+        const auto row = static_cast<std::size_t>((2 * y + 1) * height / (2 * kHashHeight)) * width;
+        for (int x = 0; x < kHashWidth; ++x) {
+            const auto col = (2 * x + 1) * width / (2 * kHashWidth);
+            std::memcpy(sample + (y * kHashWidth + x) * 4, bgra + (row + col) * 4, 4);
+        }
+    }
+    return gray_hash(sample, kHashWidth * kHashHeight);
 }
 
 inline std::string outcome_json(bool ok, const char* rung, const std::string& detail) {
@@ -565,6 +690,8 @@ inline const char* rung_of(Op op) {
     switch (op) {
     case Op::OpenApp: return "post_to_pid";
     case Op::OpenUrl: return "browser";
+    case Op::AudioStart:
+    case Op::AudioStop:
     case Op::AxAction: return "ax_action";
     case Op::AxSetValue: return "ax_attribute";
     default: return "hid_coordinate";

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -291,12 +292,54 @@ enum class Phase { Observing, Thinking, Acting, SkillReplay, Confirming, Done, E
 enum class Voice { Idle, Listening, Thinking, Speaking, Guiding, Muted };
 inline bool lively(Voice v) { return v != Voice::Idle && v != Voice::Muted; }
 enum class Advance { ClickInRect, TreeChanged, ManualNext };
-enum class Kind { Show, Summon, Dismiss, VoiceState, Guide, Hide, Quit };
+enum class CommandKind { Show, Summon, Dismiss, VoiceState, Guide, Hide, Quit, Annotate, ClearAnnotations };
+using Kind = CommandKind;
+
+inline constexpr std::uintptr_t kInputMarker = 0x5346414cu;
+inline constexpr wchar_t kStopEvent[] = L"Local\\StarfallStopInput";
+
+class DoubleEscDetector {
+public:
+    static constexpr double kWindow = 0.4;
+    bool on_key_down(std::uint32_t vk, double now_sec) {
+        const bool trigger = vk == 0x1B && last && now_sec >= *last && now_sec <= *last + kWindow;
+        if (vk == 0x1B && !trigger) last = now_sec;
+        else last.reset();
+        return trigger;
+    }
+
+private:
+    std::optional<double> last;
+};
+
+inline std::uint32_t parse_hex_rgba(const std::string& hex, std::uint32_t fallback_argb) {
+    if ((hex.size() != 7 && hex.size() != 9) || hex.front() != '#') return fallback_argb;
+    std::uint32_t value = 0;
+    for (std::size_t i = 1; i < hex.size(); ++i) {
+        const char c = hex[i];
+        value <<= 4;
+        if (c >= '0' && c <= '9') value |= static_cast<unsigned>(c - '0');
+        else if (c >= 'a' && c <= 'f') value |= static_cast<unsigned>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') value |= static_cast<unsigned>(c - 'A' + 10);
+        else return fallback_argb;
+    }
+    return hex.size() == 7 ? 0xff000000u | value : (value >> 8) | (value << 24);
+}
 
 struct Rect {
     std::int32_t x = 0, y = 0;
     std::uint32_t w = 0, h = 0;
     Area area() const { return {double(x), double(y), double(w), double(h)}; }
+};
+
+enum class AnnotationKind { Circle, Arrow, Box, Text };
+
+struct Annotation {
+    AnnotationKind kind = AnnotationKind::Circle;
+    std::optional<Rect> rect;
+    std::optional<Vec2> from, to, point;
+    std::optional<std::string> text;
+    std::string color = "#7b86eb", bg_color = "#111827cc";
 };
 
 struct GuideStep {
@@ -320,6 +363,8 @@ struct Command {
     bool has_level = false;
     double level = 0;
     GuideStep step;
+    std::vector<Annotation> items;
+    std::uint32_t ttl_ms = 4000;
 };
 
 namespace read {
@@ -365,8 +410,30 @@ bool name(const Json* j, const char* const (&names)[N], E& out) {
 
 }
 
+inline bool parse_annotation(const Json& j, Annotation& item) {
+    static const char* const names[] = {"circle", "arrow", "box", "text"};
+    const auto field = [&](const char* key, auto& value, auto reader) {
+        const Json* found = j.get(key);
+        return !found || found->type == Json::Null || reader(*found, value.emplace());
+    };
+    if (!read::name(j.get("kind"), names, item.kind) || !field("rect", item.rect, read::rect) ||
+        !field("from", item.from, read::point) || !field("to", item.to, read::point) ||
+        !field("point", item.point, read::point) ||
+        !field("text", item.text, [](const Json& v, std::string& t) { return read::text(&v, t); }) ||
+        (j.get("color") && !read::text(j.get("color"), item.color)) ||
+        (j.get("bg_color") && !read::text(j.get("bg_color"), item.bg_color))) return false;
+    switch (item.kind) {
+        case AnnotationKind::Circle: return item.rect || item.point;
+        case AnnotationKind::Box: return item.rect.has_value();
+        case AnnotationKind::Arrow: return item.from && item.to;
+        case AnnotationKind::Text: return item.text && (item.point || item.rect);
+    }
+    return false;
+}
+
 inline bool parse_command(const std::string& line, Command& out) {
-    static const char* const kinds[] = {"show", "summon", "dismiss", "voice_state", "guide", "hide", "quit"};
+    static const char* const kinds[] = {"show", "summon", "dismiss", "voice_state", "guide", "hide", "quit",
+                                        "annotate", "clear_annotations"};
     static const char* const phases[] = {"observing", "thinking", "acting", "skill_replay", "confirming", "done", "error"};
     static const char* const voices[] = {"idle", "listening", "thinking", "speaking", "guiding", "muted"};
     static const char* const advances[] = {"click_in_rect", "tree_changed", "manual_next"};
@@ -374,6 +441,18 @@ inline bool parse_command(const std::string& line, Command& out) {
     out = Command();
     if (!JsonParser::parse(line, j) || j.type != Json::Object || !read::name(j.get("type"), kinds, out.kind)) return false;
     switch (out.kind) {
+        case Kind::Annotate: {
+            const Json* display = j.get("display");
+            const Json* items = j.get("items");
+            double ttl = out.ttl_ms;
+            if (!display || !read::rect(*display, out.display) || !items || items->type != Json::Array ||
+                (j.get("ttl_ms") && !read::integer(j.get("ttl_ms"), 0, UINT32_MAX, ttl))) return false;
+            out.has_display = true;
+            out.ttl_ms = static_cast<std::uint32_t>(ttl);
+            for (const auto& item : items->items)
+                if (!parse_annotation(item, out.items.emplace_back())) return false;
+            return true;
+        }
         case Kind::Show: {
             const Json* display = j.get("display");
             if (!display || !read::rect(*display, out.display) || !read::name(j.get("phase"), phases, out.phase) ||
@@ -441,7 +520,7 @@ public:
         } else if (command.kind == Kind::Dismiss || command.kind == Kind::Hide) {
             items.clear();
         } else if (!items.empty() && items.back().kind == command.kind &&
-                   (command.kind == Kind::VoiceState || command.kind == Kind::Guide ||
+                   (command.kind == Kind::VoiceState || command.kind == Kind::Guide || command.kind == Kind::Annotate ||
                     (command.kind == Kind::Show && !items.back().click_ripple))) {
             items.back() = std::move(command);
             return;
@@ -671,7 +750,7 @@ struct Ripple {
     double began = 0, lasts = 0, from = 0, to = 0;
 };
 
-class Overlay {
+class Stage {
 public:
     bool quit = false;
     bool visible = false;
@@ -685,6 +764,11 @@ public:
     Layout guide;
     Ripple ripple;
     unsigned guide_generation = 0;
+    std::vector<Annotation> annotations;
+    double annotations_since = 0, annotations_ttl = 0;
+    Display annotations_display;
+    unsigned annotations_generation = 0;
+    bool annotations_only = false;
 
     Vec2 tip(double now) const {
         const double left = 1 - progress(now, glide_began, kGlideTime);
@@ -702,6 +786,23 @@ public:
     void apply(const Command& c, Host& host, double now) {
         roused = now;
         switch (c.kind) {
+            case Kind::Annotate:
+                annotations = c.items;
+                annotations_since = now;
+                annotations_ttl = c.ttl_ms / 1000.0;
+                ++annotations_generation;
+                if (annotations.empty() || !c.ttl_ms) {
+                    clear_annotations();
+                    break;
+                }
+                annotations_display = resolve(c.has_display, c.display, host, host.pointer());
+                if (!visible || annotations_only) {
+                    display = annotations_display;
+                    annotations_only = visible = true;
+                    fading = false;
+                }
+                break;
+            case Kind::ClearAnnotations: clear_annotations(); break;
             case Kind::Show: show(c, host, now); break;
             case Kind::Summon: summon(c, host, now); break;
             case Kind::Guide: start_guide(c, host, now); break;
@@ -712,6 +813,7 @@ public:
                 heard = now;
                 break;
             case Kind::Dismiss:
+                clear_annotations();
                 if (visible) {
                     fading = true;
                     faded = now;
@@ -722,19 +824,27 @@ public:
                 end_session();
                 break;
             case Kind::Hide:
+                clear_annotations();
                 silence();
                 hide();
                 break;
-            case Kind::Quit: quit = true; break;
+            case Kind::Quit: clear_annotations(); quit = true; break;
         }
     }
 
-    double wake(double now) {
+    void settle(double now) {
+        if (!annotations.empty() && now >= annotations_since + annotations_ttl) clear_annotations();
         if (fading && now - faded >= kFadeTime) fading = false;
+    }
+
+    double wake(double now) {
+        settle(now);
         if (fading) return kFastFrame;
         if (!visible) return kNeverWake;
+        if (!annotations.empty() && annotations_only) return std::min(kCalmFrame, annotations_since + annotations_ttl - now);
         if (now - glide_began < kGlideTime || now - since < kAppearTime || rippling(now)) return kFastFrame;
         if (voice == Voice::Listening || voice == Voice::Thinking || voice == Voice::Speaking) return kVoiceFrame;
+        if (!annotations.empty()) return std::min(kCalmFrame, annotations_since + annotations_ttl - now);
         const bool working = phase == Phase::Thinking || phase == Phase::Acting || phase == Phase::SkillReplay;
         if (working || guided || lively(voice)) return kCalmFrame;
         const double left = kRestAfter - (now - roused);
@@ -745,6 +855,11 @@ private:
     Vec2 from, to;
     double glide_began = -1e9, since = -1e9, faded = -1e9, roused = -1e9, heard = -1e9;
     bool summoned = false;
+
+    void clear_annotations() {
+        annotations.clear();
+        if (annotations_only) visible = annotations_only = false;
+    }
 
     void silence() {
         voice = Voice::Idle;
@@ -767,6 +882,7 @@ private:
         return host.display_at(around);
     }
     void appear(const Display& on, Vec2 goal, double now) {
+        if (annotations_only) visible = annotations_only = false;
         Vec2 start = goal;
         if (!visible) {
             if (now - heard > kVoiceHold) silence();
@@ -790,9 +906,10 @@ private:
             silence();
         }
         phase = c.phase;
-        Vec2 goal = c.has_cursor ? c.cursor : c.has_target ? c.target.area().center() : visible ? tip(now) : host.pointer();
+        const bool showing = visible && !annotations_only;
+        Vec2 goal = c.has_cursor ? c.cursor : c.has_target ? c.target.area().center() : showing ? tip(now) : host.pointer();
         const Display on = resolve(true, c.display, host, goal);
-        if (!c.has_cursor && !c.has_target && !(visible && display == on)) goal = held_tip(on, goal);
+        if (!c.has_cursor && !c.has_target && !(showing && display == on)) goal = held_tip(on, goal);
         appear(on, goal, now);
         if (c.click_ripple) {
             const std::uint32_t color = c.phase == Phase::Confirming || c.phase == Phase::Error ? kCoral
@@ -802,7 +919,7 @@ private:
     }
     void summon(const Command& c, Host& host, double now) {
         const Display on = resolve(c.has_display, c.display, host, c.has_at ? c.at : host.pointer());
-        const bool in_place = !c.has_at && visible && !guided && display == on;
+        const bool in_place = !c.has_at && visible && !annotations_only && !guided && display == on;
         summoned = true;
         phase = Phase::Observing;
         if (guided) {
@@ -825,6 +942,8 @@ private:
         guided = true;
     }
 };
+
+using Overlay = Stage;
 
 inline bool same_origin(const std::string& url, const std::string& origin) {
     if (url.compare(0, origin.size(), origin) != 0) return false;

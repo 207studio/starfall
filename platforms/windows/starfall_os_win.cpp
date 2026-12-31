@@ -1,14 +1,31 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
 #include <shellapi.h>
 #include <objidl.h>
 #include <uiautomation.h>
 #include <fcntl.h>
 #include <io.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <deque>
 #include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
 namespace Gdiplus {
 using std::max;
 using std::min;
@@ -57,6 +74,18 @@ bool has_endpoint(IMMDeviceEnumerator* enumerator, EDataFlow flow) {
     return true;
 }
 
+std::wstring stt_program() {
+    const DWORD size = GetEnvironmentVariableW(L"STARFALL_STT_CMD", nullptr, 0);
+    if (!size) return {};
+    std::wstring path(size, L'\0');
+    const DWORD length = GetEnvironmentVariableW(L"STARFALL_STT_CMD", path.data(), size);
+    if (!length || length >= size) return {};
+    path.resize(length);
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    return path;
+}
+
 std::string audio_caps() {
     bool mic = false, loopback = false;
     const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -68,7 +97,7 @@ std::string audio_caps() {
         enumerator->Release();
     }
     if (SUCCEEDED(init)) CoUninitialize();
-    return sfb::audio_json(mic, loopback);
+    return sfb::audio_json(mic, loopback, !stt_program().empty());
 }
 
 sfb::Bounds bounds_of(HWND window) {
@@ -558,7 +587,7 @@ Reply ax_set_value(const sfb::Request& r) {
     return settle(r, result, "value set", "node does not support a value: " + r.node_id);
 }
 
-std::vector<unsigned char> encode_jpeg(int width, int height, void* pixels) {
+std::vector<unsigned char> encode_jpeg(int width, int height, void* pixels, int target_width, int target_height) {
     static const CLSID jpeg = {0x557CF401, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x1E}};
     std::vector<unsigned char> out;
     Gdiplus::GdiplusStartupInput startup;
@@ -567,6 +596,16 @@ std::vector<unsigned char> encode_jpeg(int width, int height, void* pixels) {
     IStream* stream = nullptr;
     if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) {
         Gdiplus::Bitmap image(width, height, width * 4, PixelFormat32bppRGB, static_cast<BYTE*>(pixels));
+        std::unique_ptr<Gdiplus::Bitmap> scaled;
+        if (width != target_width) {
+            scaled.reset(new Gdiplus::Bitmap(target_width, target_height, PixelFormat32bppRGB));
+            Gdiplus::Graphics graphics(scaled.get());
+            graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+            if (graphics.DrawImage(&image, 0, 0, target_width, target_height) != Gdiplus::Ok) {
+                stream->Release();
+                stream = nullptr;
+            }
+        }
         ULONG quality = 70;
         Gdiplus::EncoderParameters parameters{};
         parameters.Count = 1;
@@ -576,7 +615,8 @@ std::vector<unsigned char> encode_jpeg(int width, int height, void* pixels) {
         parameters.Parameter[0].Value = &quality;
         STATSTG stat{};
         HGLOBAL memory = nullptr;
-        if (image.Save(stream, &jpeg, &parameters) == Gdiplus::Ok && SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) &&
+        if (stream && (scaled ? scaled.get() : &image)->Save(stream, &jpeg, &parameters) == Gdiplus::Ok &&
+            SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) &&
             SUCCEEDED(GetHGlobalFromStream(stream, &memory))) {
             const auto* bytes = static_cast<const unsigned char*>(GlobalLock(memory));
             if (bytes) {
@@ -584,70 +624,247 @@ std::vector<unsigned char> encode_jpeg(int width, int height, void* pixels) {
                 GlobalUnlock(memory);
             }
         }
-        stream->Release();
+        if (stream) stream->Release();
     }
     Gdiplus::GdiplusShutdown(token);
     return out;
 }
 
-template <class Use>
-void grab(const RECT& area, int width, int height, Use use) {
+struct DesktopFrame {
+    int width = 0, height = 0;
+    std::vector<std::uint8_t> pixels;
+    std::string hash;
+    std::uint64_t seq = 0;
+
+    void copy(int w, int h, const void* source, std::size_t pitch) {
+        width = w;
+        height = h;
+        const auto stride = static_cast<std::size_t>(w) * 4;
+        pixels.resize(stride * h);
+        const auto* bytes = static_cast<const std::uint8_t*>(source);
+        for (int y = 0; y < h; ++y)
+            std::memcpy(pixels.data() + y * stride, bytes + y * pitch, stride);
+        hash = sfb::desktop_hash(pixels.data(), w, h);
+    }
+};
+
+using Frame = std::shared_ptr<DesktopFrame>;
+
+Frame gdi_frame(bool hash_only) {
+    const int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    if (w <= 0 || h <= 0) return {};
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
     const HDC screen = GetDC(nullptr);
+    if (!screen) return {};
     const HDC memory = CreateCompatibleDC(screen);
     void* pixels = nullptr;
     const HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    Frame frame;
     if (memory && bitmap && pixels) {
         const HGDIOBJ previous = SelectObject(memory, bitmap);
-        SetStretchBltMode(memory, HALFTONE);
-        SetBrushOrgEx(memory, 0, 0, nullptr);
-        if (StretchBlt(memory, 0, 0, width, height, screen, area.left, area.top, area.right - area.left, area.bottom - area.top,
-                       SRCCOPY | CAPTUREBLT)) {
+        if (previous && BitBlt(memory, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT)) {
             GdiFlush();
-            use(pixels);
+            frame = std::make_shared<DesktopFrame>();
+            if (hash_only) frame->hash = sfb::desktop_hash(static_cast<const std::uint8_t*>(pixels), w, h);
+            else frame->copy(w, h, pixels, static_cast<std::size_t>(w) * 4);
         }
         SelectObject(memory, previous);
     }
     if (bitmap) DeleteObject(bitmap);
     if (memory) DeleteDC(memory);
     ReleaseDC(nullptr, screen);
+    return frame;
 }
 
-Reply capture() {
-    const int screen_width = GetSystemMetrics(SM_CXSCREEN), screen_height = GetSystemMetrics(SM_CYSCREEN);
-    const Reply failed{false, sfb::failure_json("failed", "screen capture failed")};
-    if (screen_width <= 0 || screen_height <= 0) return failed;
-    const int width = std::min(screen_width, 1920);
-    const int height = std::max(1, screen_height * width / screen_width);
-    std::vector<unsigned char> jpeg;
-    grab({0, 0, screen_width, screen_height}, width, height, [&](void* pixels) { jpeg = encode_jpeg(width, height, pixels); });
-    if (jpeg.empty()) return failed;
-    return {true, sfb::frame_json(static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
-                                  static_cast<double>(width) / screen_width, jpeg)};
-}
+class Duplication {
+    Held<ID3D11Device> device;
+    Held<ID3D11DeviceContext> context;
+    Held<IDXGIOutputDuplication> duplication;
+    Held<ID3D11Texture2D> staging;
+    int width = 0, height = 0;
 
-Reply frame_hash() {
-    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const RECT desktop{x, y, x + GetSystemMetrics(SM_CXVIRTUALSCREEN), y + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
-    const HWND window = GetForegroundWindow();
-    RECT frame{}, area{};
-    if (!window || IsIconic(window) || !GetWindowRect(window, &frame) || !IntersectRect(&area, &frame, &desktop))
-        area = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    std::string hash;
-    grab(area, sfb::kHashWidth, sfb::kHashHeight, [&](const void* pixels) {
-        hash = sfb::gray_hash(static_cast<const unsigned char*>(pixels), static_cast<std::size_t>(sfb::kHashWidth) * sfb::kHashHeight);
-    });
-    if (hash.empty()) return {false, sfb::failure_json("failed", "fingerprint unavailable")};
-    return {true, sfb::frame_json(sfb::kHashWidth, sfb::kHashHeight, 1, std::string(), hash)};
-}
+public:
+    bool open() {
+        Held<IDXGIDevice> dxgi;
+        Held<IDXGIAdapter> adapter;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                     nullptr, 0, D3D11_SDK_VERSION, device.put(), nullptr, context.put())) ||
+            FAILED(device->QueryInterface(__uuidof(IDXGIDevice), dxgi.raw())) ||
+            FAILED(dxgi->GetAdapter(adapter.put()))) return false;
+        for (UINT index = 0;; ++index) {
+            Held<IDXGIOutput> output;
+            DXGI_OUTPUT_DESC desc{};
+            if (FAILED(adapter->EnumOutputs(index, output.put()))) return false;
+            if (FAILED(output->GetDesc(&desc)) || !desc.AttachedToDesktop ||
+                desc.DesktopCoordinates.left || desc.DesktopCoordinates.top) continue;
+            if (desc.Rotation != DXGI_MODE_ROTATION_IDENTITY) return false;
+            Held<IDXGIOutput1> output1;
+            if (FAILED(output->QueryInterface(__uuidof(IDXGIOutput1), output1.raw())) ||
+                FAILED(output1->DuplicateOutput(device.get(), duplication.put()))) return false;
+            width = desc.DesktopCoordinates.right;
+            height = desc.DesktopCoordinates.bottom;
+            D3D11_TEXTURE2D_DESC texture{};
+            texture.Width = static_cast<UINT>(width);
+            texture.Height = static_cast<UINT>(height);
+            texture.MipLevels = texture.ArraySize = texture.SampleDesc.Count = 1;
+            texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            texture.Usage = D3D11_USAGE_STAGING;
+            texture.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            return SUCCEEDED(device->CreateTexture2D(&texture, nullptr, staging.put()));
+        }
+    }
 
-bool send(std::vector<INPUT>& inputs) {
+    HRESULT next(DesktopFrame& frame, bool have_frame) {
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        Held<IDXGIResource> resource;
+        HRESULT hr = duplication->AcquireNextFrame(100, &info, resource.put());
+        if (FAILED(hr)) return hr;
+        if (have_frame && !info.LastPresentTime.QuadPart) {
+            hr = duplication->ReleaseFrame();
+            return FAILED(hr) ? hr : S_FALSE;
+        }
+        Held<ID3D11Texture2D> desktop;
+        hr = resource->QueryInterface(__uuidof(ID3D11Texture2D), desktop.raw());
+        if (SUCCEEDED(hr)) context->CopyResource(staging.get(), desktop.get());
+        const HRESULT released = duplication->ReleaseFrame();
+        if (FAILED(hr)) return hr;
+        if (FAILED(released)) return released;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        hr = context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr)) return hr;
+        frame.copy(width, height, mapped.pData, mapped.RowPitch);
+        context->Unmap(staging.get(), 0);
+        return S_OK;
+    }
+};
+
+class DxgiFrameStream {
+    using Clock = std::chrono::steady_clock;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<bool> stopping{false};
+    std::thread worker;
+    Frame latest;
+    std::string last_hash;
+    std::uint64_t seq = 0;
+
+    void stamp(DesktopFrame& frame) {
+        if (last_hash != frame.hash) {
+            last_hash = frame.hash;
+            ++seq;
+            changed.notify_all();
+        }
+        frame.seq = seq;
+    }
+
+    void stream() {
+        Frame spare;
+        while (!stopping) {
+            bool lost = false;
+            {
+                Duplication source;
+                if (source.open()) {
+                    while (!stopping) {
+                        if (!spare || spare.use_count() != 1) spare = std::make_shared<DesktopFrame>();
+                        const HRESULT hr = source.next(*spare, latest != nullptr);
+                        if (hr == DXGI_ERROR_WAIT_TIMEOUT || hr == S_FALSE) continue;
+                        if (FAILED(hr)) {
+                            lost = hr == DXGI_ERROR_ACCESS_LOST;
+                            break;
+                        }
+                        const std::lock_guard<std::mutex> lock(mutex);
+                        stamp(*spare);
+                        latest.swap(spare);
+                    }
+                }
+            }
+            std::unique_lock<std::mutex> lock(mutex);
+            latest.reset();
+            changed.notify_all();
+            changed.wait_for(lock, std::chrono::milliseconds(lost ? 100 : 3000), [&] { return stopping.load(); });
+        }
+    }
+
+    Frame current(std::unique_lock<std::mutex>& lock, bool hash_only) {
+        if (latest) return latest;
+        lock.unlock();
+        Frame fallback = gdi_frame(hash_only);
+        lock.lock();
+        if (latest) return latest;
+        if (fallback) stamp(*fallback);
+        return fallback;
+    }
+
+public:
+    void start() {
+        try {
+            worker = std::thread(&DxgiFrameStream::stream, this);
+        } catch (const std::system_error&) {
+            stopping = true;
+        }
+    }
+
+    ~DxgiFrameStream() { stop(); }
+
+    void stop() {
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+        }
+        changed.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    Reply capture(bool hash_only) {
+        std::unique_lock<std::mutex> lock(mutex);
+        const auto frame = current(lock, hash_only);
+        lock.unlock();
+        if (!frame) return {false, sfb::failure_json("failed", "screen capture failed")};
+        if (hash_only) return {true, sfb::frame_json(sfb::kHashWidth, sfb::kHashHeight, 1, {}, frame->hash)};
+        const int w = std::min(frame->width, 1920);
+        const int h = std::max(1, frame->height * w / frame->width);
+        const auto jpeg = encode_jpeg(frame->width, frame->height, frame->pixels.data(), w, h);
+        if (jpeg.empty()) return {false, sfb::failure_json("failed", "JPEG encoding failed")};
+        return {true, sfb::frame_json(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h),
+                                      static_cast<double>(w) / frame->width, sfb::base64(jpeg.data(), jpeg.size()), frame->hash)};
+    }
+
+    Reply wait_frame_change(const sfb::Request& request) {
+        const auto start = Clock::now();
+        const auto deadline = start + std::chrono::milliseconds(request.timeout_ms);
+        std::unique_lock<std::mutex> lock(mutex);
+        auto frame = current(lock, true);
+        const auto baseline = request.since_hash.value_or("");
+        while ((!frame || frame->hash == baseline) && Clock::now() < deadline) {
+            frame.reset();
+            if (latest) {
+                changed.wait_until(lock, deadline, [&] { return !latest || latest->hash != baseline; });
+            } else {
+                changed.wait_until(lock, std::min(deadline, Clock::now() + std::chrono::milliseconds(40)),
+                                   [&] { return latest != nullptr; });
+            }
+            frame = current(lock, true);
+        }
+        if (!frame) return {false, sfb::failure_json("failed", "fingerprint unavailable")};
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+        return {true, sfb::change_json(frame->hash != baseline, frame->hash, static_cast<std::uint64_t>(elapsed), frame->seq)};
+    }
+};
+
+DxgiFrameStream g_frames;
+
+std::atomic<bool> g_cancelled{false};
+std::mutex g_input_mutex;
+sfb::CursorSpeed g_speed;
+
+bool send(std::vector<INPUT>& inputs, bool cleanup = false) {
+    if (!cleanup && g_cancelled) return false;
     return inputs.empty() || SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) == inputs.size();
 }
 
@@ -656,6 +873,7 @@ INPUT mouse_input(DWORD flags, DWORD data = 0) {
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = flags;
     in.mi.mouseData = data;
+    in.mi.dwExtraInfo = sfo::kInputMarker;
     return in;
 }
 
@@ -677,6 +895,7 @@ INPUT key_input(WORD vk, WORD scan, DWORD flags) {
     in.ki.wVk = vk;
     in.ki.wScan = scan;
     in.ki.dwFlags = flags;
+    in.ki.dwExtraInfo = sfo::kInputMarker;
     return in;
 }
 
@@ -694,20 +913,52 @@ INPUT button_input(sfb::Button button, bool down) {
 }
 
 std::vector<sfb::Key> g_held;
+std::optional<sfb::Button> g_drag;
 
 std::vector<sfb::Key>::iterator held_key(const sfb::Key& key) {
     return std::find_if(g_held.begin(), g_held.end(), [&](const sfb::Key& other) { return other.vk == key.vk; });
 }
 
 bool release_held() {
+    const std::lock_guard<std::mutex> lock(g_input_mutex);
     std::vector<INPUT> inputs;
+    if (g_drag) inputs.push_back(button_input(*g_drag, false));
     for (auto key = g_held.rbegin(); key != g_held.rend(); ++key) inputs.push_back(key_event(*key, false));
-    if (!send(inputs)) return false;
+    if (!send(inputs, true)) return false;
+    g_drag.reset();
     g_held.clear();
     return true;
 }
 
+class InputStop {
+    HANDLE signal = CreateEventW(nullptr, TRUE, FALSE, sfo::kStopEvent);
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread watcher;
+
+public:
+    InputStop() {
+        if (!signal || !done) return;
+        watcher = std::thread([this] {
+            const HANDLE events[] = {done, signal};
+            while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+                g_cancelled = true;
+                release_held();
+                ResetEvent(signal);
+            }
+        });
+    }
+    ~InputStop() {
+        if (watcher.joinable()) {
+            SetEvent(done);
+            watcher.join();
+        }
+        if (signal) CloseHandle(signal);
+        if (done) CloseHandle(done);
+    }
+};
+
 Reply key_hold(const sfb::Request& r) {
+    const std::lock_guard<std::mutex> lock(g_input_mutex);
     sfb::Key key;
     if (!sfb::map_key(r.key, key) || sfb::media(key)) return outcome(r.op, false, "invalid arguments: key must be a known key name");
     std::vector<INPUT> inputs{key_event(key, r.down)};
@@ -723,13 +974,39 @@ Reply reset_input(const sfb::Request& r) {
     return outcome(r.op, ok, ok ? "released" : "SendInput was blocked");
 }
 
+bool glide(sfb::Point from, sfb::Point to, sfb::CursorSpeed speed) {
+    const auto points = sfb::glide_points(from, to, speed.steps);
+    const ULONGLONG start = GetTickCount64();
+    std::uint32_t step = 0;
+    for (const auto& p : points) {
+        const ULONGLONG due = start + static_cast<ULONGLONG>(speed.duration_ms) * ++step / speed.steps;
+        const ULONGLONG now = GetTickCount64();
+        if (due > now) Sleep(static_cast<DWORD>(due - now));
+        if (g_cancelled || (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) return false;
+        INPUT move = move_input(p);
+        if (SendInput(1, &move, sizeof(INPUT)) != 1) return false;
+    }
+    return true;
+}
+
 Reply pointer(const sfb::Request& r) {
     const bool drag = r.op == sfb::Op::Drag;
     if (drag ? !on_screen(r.from) || !on_screen(r.to) : r.has_point && !on_screen(r.point))
         return outcome(r.op, false, "point is outside the desktop");
     std::vector<INPUT> inputs, release;
-    if (r.has_point || drag) inputs.push_back(move_input(drag ? r.from : r.point));
+    const auto speed = r.op == sfb::Op::Scroll ? sfb::CursorSpeed{} : r.speed.value_or(g_speed);
+    if (r.has_point || drag) {
+        const auto target = drag ? r.from : r.point;
+        if (speed.steps) {
+            POINT start{};
+            if (!GetCursorPos(&start) || !glide({start.x, start.y}, target, speed))
+                return outcome(r.op, false, "cursor glide interrupted");
+        } else {
+            inputs.push_back(move_input(target));
+        }
+    }
     for (const auto& name : r.modifiers) {
+        const std::lock_guard<std::mutex> lock(g_input_mutex);
         sfb::Key key;
         if (!sfb::map_key(name, key) || held_key(key) != g_held.end()) continue;
         inputs.push_back(key_event(key, true));
@@ -757,23 +1034,26 @@ Reply pointer(const sfb::Request& r) {
         }
     } else if (drag) {
         inputs.push_back(button_input(r.button, true));
-        ok = send(inputs);
-        constexpr int steps = 16;
-        for (int i = 1; ok && i <= steps; ++i) {
-            Sleep(10);
-            const auto at = [i, steps](std::int32_t a, std::int32_t b) {
-                return static_cast<std::int32_t>(a + (static_cast<long long>(b) - a) * i / steps);
-            };
-            inputs = {move_input({at(r.from.x, r.to.x), at(r.from.y, r.to.y)})};
+        {
+            const std::lock_guard<std::mutex> lock(g_input_mutex);
+            ok = send(inputs);
+            if (ok) g_drag = r.button;
+        }
+        if (ok && speed.steps) ok = glide(r.from, r.to, speed);
+        else if (ok) {
+            inputs = {move_input(r.to)};
             ok = send(inputs);
         }
-        Sleep(30);
-        inputs = {button_input(r.button, false)};
-        ok = send(inputs) && ok;
+        const std::lock_guard<std::mutex> lock(g_input_mutex);
+        if (g_drag) {
+            inputs = {button_input(r.button, false)};
+            if (send(inputs, true)) g_drag.reset();
+            else ok = false;
+        }
     } else {
         ok = send(inputs);
     }
-    ok = send(release) && ok;
+    ok = send(release, true) && ok && !g_cancelled;
     return outcome(r.op, ok, ok ? "sent" : "SendInput was blocked");
 }
 
@@ -788,7 +1068,7 @@ bool tap_combo(const sfb::Stroke& stroke) {
     if (send(inputs)) return true;
     for (const auto& key : stroke.keys) release.push_back(key_event(key, false));
     for (const auto& key : stroke.modifiers) release.push_back(key_event(key, false));
-    send(release);
+    send(release, true);
     return false;
 }
 
@@ -950,16 +1230,323 @@ Reply open_url(const sfb::Request& r) {
     return outcome(r.op, ok, ok ? "opened " + r.url : "no handler opened the URL");
 }
 
+struct Handle {
+    HANDLE value = nullptr;
+    explicit Handle(HANDLE h = nullptr) : value(h) {}
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    void close() {
+        if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+        value = nullptr;
+    }
+    ~Handle() { close(); }
+};
+
+struct Utterance {
+    std::int64_t start = 0, end = 0;
+    std::vector<std::int16_t> pcm;
+    Utterance() { pcm.reserve(13 * sfb::kMicRate); }
+    ~Utterance() {
+        if (!pcm.empty()) SecureZeroMemory(pcm.data(), pcm.size() * sizeof(std::int16_t));
+    }
+
+    bool write_wav(HANDLE pipe) const {
+        const DWORD bytes = static_cast<DWORD>(pcm.size() * sizeof(std::int16_t));
+        const DWORD size = bytes + 36;
+        const DWORD rate = sfb::kMicRate, per_second = rate * 2;
+        char header[] = "RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0........\x02\0\x10\0data....";
+        static_assert(sizeof(header) == 45);
+        std::memcpy(header + 4, &size, 4);
+        std::memcpy(header + 24, &rate, 4);
+        std::memcpy(header + 28, &per_second, 4);
+        std::memcpy(header + 40, &bytes, 4);
+        DWORD written = 0;
+        return WriteFile(pipe, header, 44, &written, nullptr) && written == 44 &&
+               WriteFile(pipe, pcm.data(), bytes, &written, nullptr) && written == bytes;
+    }
+};
+
+std::string transcribe(const std::wstring& path, const Utterance& audio, const std::atomic<bool>& stopping) {
+    SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    Handle input, writer, reader, output;
+    if (!CreatePipe(&input.value, &writer.value, &inherit, 0) || !CreatePipe(&reader.value, &output.value, &inherit, 0) ||
+        !SetHandleInformation(writer.value, HANDLE_FLAG_INHERIT, 0) ||
+        !SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0)) return {};
+    Handle errors(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr));
+    Handle job(CreateJobObjectW(nullptr, nullptr));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (errors.value == INVALID_HANDLE_VALUE || !job.value ||
+        !SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return {};
+    STARTUPINFOEXW extended{};
+    STARTUPINFOW& startup = extended.StartupInfo;
+    startup.cb = sizeof(extended);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = input.value;
+    startup.hStdOutput = output.value;
+    startup.hStdError = errors.value;
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    if (!size) return {};
+    std::vector<BYTE> storage(size);
+    extended.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    if (!InitializeProcThreadAttributeList(extended.lpAttributeList, 1, 0, &size)) return {};
+    HANDLE handles[] = {input.value, output.value, errors.value};
+    const BOOL restricted = UpdateProcThreadAttribute(extended.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                       handles, sizeof(handles), nullptr, nullptr);
+    const auto name = path.substr(path.find_last_of(L"\\/") + 1);
+    std::wstring command = L"\"" + path + L"\"";
+    if (CompareStringOrdinal(name.c_str(), -1, L"whisper-cli.exe", -1, TRUE) == CSTR_EQUAL)
+        command += L" -f - --no-timestamps";
+    PROCESS_INFORMATION child{};
+    const BOOL launched = restricted && CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE,
+                                                       CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                                                       nullptr, nullptr, &startup, &child);
+    DeleteProcThreadAttributeList(extended.lpAttributeList);
+    if (!launched) return {};
+    Handle process(child.hProcess), primary(child.hThread);
+    input.close();
+    output.close();
+    if (!AssignProcessToJobObject(job.value, process.value) || ResumeThread(primary.value) == MAXDWORD) {
+        TerminateProcess(process.value, 1);
+        return {};
+    }
+    bool sent = false;
+    std::thread feed;
+    try {
+        feed = std::thread([&] {
+            sent = audio.write_wav(writer.value);
+            writer.close();
+        });
+    } catch (const std::system_error&) {
+        return {};
+    }
+    const ULONGLONG start = GetTickCount64();
+    std::string text;
+    constexpr std::size_t limit = 16384;
+    text.reserve(limit);
+    bool success = false;
+    while (!stopping && GetTickCount64() - start < 15000 && text.size() < limit) {
+        const bool exited = WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0;
+        DWORD pending = 0;
+        if (PeekNamedPipe(reader.value, nullptr, 0, nullptr, &pending, nullptr) && pending) {
+            char buffer[1024];
+            DWORD count = 0;
+            if (!ReadFile(reader.value, buffer, std::min<DWORD>(pending, sizeof(buffer)), &count, nullptr) || !count) break;
+            text.append(buffer, count);
+            SecureZeroMemory(buffer, sizeof(buffer));
+        } else if (exited) {
+            DWORD exit_code = 1;
+            success = GetExitCodeProcess(process.value, &exit_code) && exit_code == 0;
+            break;
+        } else {
+            WaitForSingleObject(process.value, 15);
+        }
+    }
+    job.close();
+    feed.join();
+    if (!success || !sent || stopping) return {};
+    const auto first = text.find_first_not_of(" \r\n\t");
+    if (first == std::string::npos || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                                                          static_cast<int>(text.size()), nullptr, 0)) return {};
+    return text.substr(first, text.find_last_not_of(" \r\n\t") - first + 1);
+}
+
+class WasapiMicStream {
+    std::thread capture, recognizer;
+    std::atomic<bool> stopping{false};
+    std::mutex mutex;
+    std::condition_variable ready;
+    HRESULT status = E_FAIL;
+    bool initialized = false, running = false;
+    std::uint8_t level = 0;
+    std::wstring program;
+    std::deque<std::unique_ptr<Utterance>> pending;
+    std::deque<sfb::Transcript> segments;
+
+    static HRESULT open(Held<IAudioClient>& client, Held<IAudioCaptureClient>& source) {
+        Held<IMMDeviceEnumerator> enumerator;
+        Held<IMMDevice> mic;
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                      enumerator.raw());
+        if (FAILED(hr)) return hr;
+        hr = enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, mic.put());
+        if (FAILED(hr)) return hr;
+        hr = mic->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, client.raw());
+        if (FAILED(hr)) return hr;
+        WAVEFORMATEX format{};
+        format.wFormatTag = WAVE_FORMAT_PCM;
+        format.nChannels = 1;
+        format.nSamplesPerSec = sfb::kMicRate;
+        format.wBitsPerSample = 16;
+        format.nBlockAlign = 2;
+        format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                1000000, 0, &format, nullptr);
+        if (FAILED(hr)) return hr;
+        hr = client->GetService(__uuidof(IAudioCaptureClient), source.raw());
+        if (FAILED(hr)) return hr;
+        return client->Start();
+    }
+
+    void listen() {
+        Apartment apartment;
+        Held<IAudioClient> client;
+        Held<IAudioCaptureClient> source;
+        const HRESULT result = FAILED(apartment.entered) ? apartment.entered : open(client, source);
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            status = result;
+            initialized = true;
+            running = SUCCEEDED(status);
+        }
+        ready.notify_all();
+        if (FAILED(result)) return;
+        sfb::VoiceActivity voice;
+        std::unique_ptr<Utterance> chunk;
+        ULONGLONG last = GetTickCount64();
+        while (!stopping) {
+            BYTE* data = nullptr;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            const HRESULT hr = source->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            if (FAILED(hr)) break;
+            if (hr == AUDCLNT_S_BUFFER_EMPTY) {
+                if (GetTickCount64() - last > 100) {
+                    const std::lock_guard<std::mutex> lock(mutex);
+                    level = 0;
+                }
+                Sleep(5);
+                continue;
+            }
+            last = GetTickCount64();
+            const auto* samples = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : reinterpret_cast<const std::int16_t*>(data);
+            const auto value = sfb::audio_level(sfb::pcm_rms(samples, frames));
+            const bool complete = voice.append(value, frames);
+            if (voice.length && !program.empty()) {
+                if (!chunk) {
+                    chunk = std::make_unique<Utterance>();
+                    chunk->start = unix_ms() - static_cast<std::int64_t>(frames) * 1000 / sfb::kMicRate;
+                }
+                if (samples) chunk->pcm.insert(chunk->pcm.end(), samples, samples + frames);
+                else chunk->pcm.insert(chunk->pcm.end(), frames, 0);
+                if (value >= 30) chunk->end = unix_ms();
+            }
+            if (FAILED(source->ReleaseBuffer(frames))) break;
+            const std::lock_guard<std::mutex> lock(mutex);
+            level = value;
+            if (complete) {
+                voice = {};
+                if (chunk) {
+                    if (pending.size() == 4) pending.pop_front();
+                    pending.push_back(std::move(chunk));
+                    ready.notify_all();
+                }
+            }
+        }
+        client->Stop();
+        client->Reset();
+        const std::lock_guard<std::mutex> lock(mutex);
+        running = false;
+        level = 0;
+    }
+
+    void recognize() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            ready.wait(lock, [&] { return stopping || !pending.empty(); });
+            if (stopping) return;
+            auto chunk = std::move(pending.front());
+            pending.pop_front();
+            lock.unlock();
+            auto text = transcribe(program, *chunk, stopping);
+            lock.lock();
+            if (!text.empty() && !stopping) {
+                if (segments.size() == 64) segments.pop_front();
+                segments.push_back({chunk->start, chunk->end, std::move(text)});
+            }
+        }
+    }
+
+    void clear_segments() {
+        for (auto& item : segments) SecureZeroMemory(item.text.data(), item.text.size());
+        segments.clear();
+    }
+
+public:
+    ~WasapiMicStream() { stop(); }
+
+    Reply start() {
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (running) return outcome(sfb::Op::AudioStart, true, "audio started");
+        }
+        stop();
+        stopping = false;
+        initialized = false;
+        program = stt_program();
+        try {
+            capture = std::thread(&WasapiMicStream::listen, this);
+            if (!program.empty()) recognizer = std::thread(&WasapiMicStream::recognize, this);
+        } catch (const std::system_error&) {
+            stop();
+            return {false, sfb::failure_json("unsupported", "audio worker unavailable")};
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        ready.wait(lock, [&] { return initialized; });
+        if (running) return outcome(sfb::Op::AudioStart, true, "audio started");
+        const bool denied = status == E_ACCESSDENIED;
+        lock.unlock();
+        stop();
+        return {false, sfb::failure_json(denied ? "permission_denied" : "unsupported",
+                                         denied ? "microphone access denied" : "default microphone unavailable")};
+    }
+
+    void stop() {
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+        }
+        ready.notify_all();
+        if (capture.joinable()) capture.join();
+        if (recognizer.joinable()) recognizer.join();
+        pending.clear();
+        clear_segments();
+        level = 0;
+        running = false;
+    }
+
+    Reply poll() {
+        const std::lock_guard<std::mutex> lock(mutex);
+        auto json = sfb::audio_poll_json(level, running, segments);
+        clear_segments();
+        return {true, std::move(json)};
+    }
+};
+
+WasapiMicStream g_microphone;
+
 Reply run(const sfb::Request& r) {
+    g_cancelled = false;
     switch (r.op) {
     case sfb::Op::Permissions: return {true, sfb::permissions_json(desktop_available(), elevated())};
     case sfb::Op::AudioCaps: return {true, audio_caps()};
+    case sfb::Op::AudioStart: return g_microphone.start();
+    case sfb::Op::AudioPoll: return g_microphone.poll();
+    case sfb::Op::AudioStop:
+        g_microphone.stop();
+        return outcome(r.op, true, "audio stopped");
     case sfb::Op::CursorPos: return cursor_pos();
     case sfb::Op::ElementAt: return element_at(r);
     case sfb::Op::Quit: return {true, sfb::quit_json()};
     case sfb::Op::Observe: return observe();
-    case sfb::Op::Capture: return capture();
-    case sfb::Op::FrameHash: return frame_hash();
+    case sfb::Op::Capture: return g_frames.capture(false);
+    case sfb::Op::FrameHash: return g_frames.capture(true);
+    case sfb::Op::WaitFrameChange: return g_frames.wait_frame_change(r);
+    case sfb::Op::SetCursorSpeed:
+        g_speed = *r.speed;
+        return outcome(r.op, true, "cursor speed updated");
     case sfb::Op::Click:
     case sfb::Op::MoveCursor:
     case sfb::Op::Drag:
@@ -998,6 +1585,10 @@ int self_test() {
           "permissions");
     check(sfo::JsonParser::parse(audio_caps(), parsed) && parsed.get("mic_available") && parsed.get("loopback_available"),
           "audio_caps");
+    check(!sfb::parse_request(R"({"op":"audio_start","args":{"source":"bad"}})", request, error), "invalid audio_start");
+    check(sfb::parse_request(R"({"op":"audio_stop"})", request, error) && run(request).ok, "audio_stop");
+    check(sfb::parse_request(R"({"op":"audio_poll"})", request, error) &&
+          run(request).json == sfb::audio_poll_json(0, false, {}), "audio_poll");
     if (!failures) std::puts("self-test: ok");
     return failures ? 1 : 0;
 }
@@ -1023,9 +1614,11 @@ bool read_line(std::string& line, bool& oversized) {
 }
 
 int daemon() {
+    InputStop stop;
+    g_frames.start();
     _setmode(_fileno(stdin), _O_BINARY);
     std::string line;
-    bool oversized = false;
+    bool oversized = false, lost = false;
     while (read_line(line, oversized)) {
         if (!oversized && line.find_first_not_of(" \t\r") == std::string::npos) continue;
         sfb::Request request;
@@ -1040,14 +1633,13 @@ int daemon() {
             quit = request.op == sfb::Op::Quit;
         }
         std::printf("%s\n", json.c_str());
-        const bool lost = std::fflush(stdout) != 0;
-        if (lost || quit) {
-            release_held();
-            return lost ? 1 : 0;
-        }
+        lost = std::fflush(stdout) != 0;
+        if (lost || quit) break;
     }
     release_held();
-    return 0;
+    g_microphone.stop();
+    g_frames.stop();
+    return lost ? 1 : 0;
 }
 
 std::vector<std::string> arguments() {
@@ -1096,6 +1688,7 @@ int main() {
         std::printf("%s\n", sfb::rejection_json(op, error).c_str());
         return 1;
     }
+    InputStop stop;
     const Reply reply = run(request);
     std::printf("%s\n", reply.json.c_str());
     return reply.ok ? 0 : 1;

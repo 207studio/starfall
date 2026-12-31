@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <deque>
 #include <functional>
 #include <map>
@@ -612,14 +613,30 @@ private:
     bool started = false;
 };
 
+bool find_encoder(const wchar_t* mime, CLSID& out) {
+    UINT count = 0, bytes = 0;
+    if (Gdiplus::GetImageEncodersSize(&count, &bytes) != Gdiplus::Ok || !count || !bytes) return false;
+    std::vector<BYTE> storage(bytes);
+    auto* info = reinterpret_cast<Gdiplus::ImageCodecInfo*>(storage.data());
+    if (Gdiplus::GetImageEncoders(count, bytes, info) != Gdiplus::Ok) return false;
+    for (UINT i = 0; i < count; ++i) {
+        if (info[i].MimeType && std::wcscmp(info[i].MimeType, mime) == 0) {
+            out = info[i].Clsid;
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string encode_png(int width, int height, void* pixels) {
-    static const CLSID png = {0x557CF406, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x1E}};
+    CLSID png = {0x557CF406, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E}};
     static std::mutex gdiplus_mutex;
     const std::lock_guard<std::mutex> lock(gdiplus_mutex);
     std::string out;
     const GdiplusSession session;
     IStream* stream = nullptr;
     if (!session || FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return out;
+    find_encoder(L"image/png", png);
     {
         Gdiplus::Bitmap image(width, height, width * 4, PixelFormat32bppRGB, static_cast<BYTE*>(pixels));
         STATSTG stat{};

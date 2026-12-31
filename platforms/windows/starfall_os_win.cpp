@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <cwchar>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -587,12 +588,28 @@ Reply ax_set_value(const sfb::Request& r) {
     return settle(r, result, "value set", "node does not support a value: " + r.node_id);
 }
 
+bool find_encoder(const wchar_t* mime, CLSID& out) {
+    UINT count = 0, bytes = 0;
+    if (Gdiplus::GetImageEncodersSize(&count, &bytes) != Gdiplus::Ok || !count || !bytes) return false;
+    std::vector<BYTE> storage(bytes);
+    auto* info = reinterpret_cast<Gdiplus::ImageCodecInfo*>(storage.data());
+    if (Gdiplus::GetImageEncoders(count, bytes, info) != Gdiplus::Ok) return false;
+    for (UINT i = 0; i < count; ++i) {
+        if (info[i].MimeType && std::wcscmp(info[i].MimeType, mime) == 0) {
+            out = info[i].Clsid;
+            return true;
+        }
+    }
+    return false;
+}
+
 std::vector<unsigned char> encode_jpeg(int width, int height, void* pixels, int target_width, int target_height) {
-    static const CLSID jpeg = {0x557CF401, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x1E}};
+    CLSID jpeg = {0x557CF401, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E}};
     std::vector<unsigned char> out;
     Gdiplus::GdiplusStartupInput startup;
     ULONG_PTR token = 0;
     if (Gdiplus::GdiplusStartup(&token, &startup, nullptr) != Gdiplus::Ok) return out;
+    find_encoder(L"image/jpeg", jpeg);
     IStream* stream = nullptr;
     if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) {
         Gdiplus::Bitmap image(width, height, width * 4, PixelFormat32bppRGB, static_cast<BYTE*>(pixels));
@@ -1589,6 +1606,10 @@ int self_test() {
     check(sfb::parse_request(R"({"op":"audio_stop"})", request, error) && run(request).ok, "audio_stop");
     check(sfb::parse_request(R"({"op":"audio_poll"})", request, error) &&
           run(request).json == sfb::audio_poll_json(0, false, {}), "audio_poll");
+    std::vector<std::uint8_t> sample(4 * 4 * 4, 0x7f);
+    const auto jpeg = encode_jpeg(4, 4, sample.data(), 4, 4);
+    check(jpeg.size() > 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 && jpeg[jpeg.size() - 2] == 0xFF && jpeg[jpeg.size() - 1] == 0xD9,
+          "jpeg encoder");
     if (!failures) std::puts("self-test: ok");
     return failures ? 1 : 0;
 }

@@ -21,10 +21,19 @@
   const bridge = window.webkit?.messageHandlers?.starfallHud;
   const regionBtn = $("btn-region");
   const pickBtn = $("btn-pick");
+  const speedBtn = $("btn-speed");
   const micBtn = $("btn-mic");
   const waveBtn = $("btn-wave");
   const tray = $("composer-tray");
-  let placeholder = input.placeholder;
+  let placeholder = input.placeholder || "별채에게 메시지 보내기";
+  const speeds = [
+    ["slow", "느리게", "0.5×"],
+    ["normal", "보통", "1×"],
+    ["fast", "빠르게", "2×"],
+    ["instant", "즉시", "⚡"],
+  ];
+  let cursorSpeed = "normal";
+  let speedChanged = false;
 
   const face = window.BotFace
     ? window.BotFace.mount($("bar-face"), { shape: "star", color: "#7b86eb", size: 36, state: "idle" })
@@ -37,7 +46,14 @@
   let replyId = null;
   let fadeTimer = 0;
   let faceTimer = 0;
-  let voiceOn = false;
+  let voiceMode = null;
+  let voiceSeq = 0;
+  let audioTimer = 0;
+  let audioPoll = null;
+  let lastTranscript = -1;
+  let steerSeq = 0;
+  let lastEscape = null;
+  let lastEscapeStop = null;
   let lastCursorContext = null;
   let selectedTargets = [];
   let request = null;
@@ -98,7 +114,7 @@
       }
       const title = (look && look.title) ? `키위 · ${look.title}에게 메시지 보내기` : "키위에게 메시지 보내기";
       placeholder = title;
-      if (!replyId) input.placeholder = title;
+      if (!busy && !replyId) input.placeholder = title;
       input.setAttribute("aria-label", title);
     } catch {
       cstlConnected = false;
@@ -257,13 +273,14 @@
     return { summary: "별채 대화창에서 이어서 진행 중이에요." };
   }
 
-  async function api(path, body) {
+  async function api(path, body, signal) {
     const options = body === undefined
       ? { cache: "no-store" }
       : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
     const secret = window.STARFALL_SECRET;
     if (options.headers && typeof secret === "string" && secret) options.headers["X-Starfall-Secret"] = secret;
     if (request && ["ask", "run", "observe", "events", "respond", "approve"].includes(path)) options.signal = request.signal;
+    if (signal) options.signal = signal;
     const res = await fetch(`${apiBase}/v1/starfall/${path}`, options);
     if (res.status === 204) return {};
     const data = await res.json().catch(() => null);
@@ -286,10 +303,33 @@
     return data || {};
   }
 
+  function showSpeed(speed) {
+    const option = speeds.find(([name]) => name === speed);
+    if (!option) return;
+    cursorSpeed = speed;
+    speedBtn.textContent = option[2];
+    speedBtn.title = `커서 속도: ${option[1]}`;
+    speedBtn.setAttribute("aria-label", speedBtn.title);
+    speedBtn.setAttribute("data-speed", speed);
+  }
+
+  async function loadSpeed() {
+    showSpeed(cursorSpeed);
+    const data = await api("settings").catch(() => null);
+    if (!speedChanged) showSpeed(data?.cursor_speed ?? data?.cursorSpeed);
+  }
+
+  function cycleSpeed() {
+    speedChanged = true;
+    const index = speeds.findIndex(([name]) => name === cursorSpeed);
+    showSpeed(speeds[(index + 1) % speeds.length][0]);
+    api("settings", { cursor_speed: cursorSpeed }).catch(() => {});
+  }
+
   function setFace(state, settleMs) {
     clearTimeout(faceTimer);
     if (face) face.update({ state });
-    if (settleMs) faceTimer = setTimeout(() => setFace(voiceOn ? "listening" : "idle"), settleMs);
+    if (settleMs) faceTimer = setTimeout(() => setFace(voiceMode ? "listening" : "idle"), settleMs);
   }
 
   function progress(label) {
@@ -305,12 +345,16 @@
     bannerText.textContent = "";
   }
 
-  function showWhisper(text, fadeMs) {
+  function updateWhisper(text) {
     clearTimeout(fadeTimer);
-    actions.hidden = runActions.hidden = true;
     bannerText.textContent = text;
     bannerText.scrollTop = 0;
     banner.classList.add("show");
+  }
+
+  function showWhisper(text, fadeMs) {
+    actions.hidden = runActions.hidden = true;
+    updateWhisper(text);
     if (fadeMs) fadeTimer = setTimeout(hideWhisper, fadeMs);
   }
 
@@ -319,7 +363,7 @@
   function clearPrompts() {
     confirmId = null;
     replyId = null;
-    input.placeholder = placeholder;
+    if (!busy) input.placeholder = placeholder;
     yesBtn.disabled = false;
     noBtn.disabled = false;
   }
@@ -481,6 +525,8 @@
 
   function setRunning(running) {
     busy = running;
+    if (running) input.placeholder = "진행 중 방향 수정 입력... (Esc×2 정지)";
+    else if (!replyId) input.placeholder = placeholder;
     progress(running ? "확인 중" : "");
     request = running ? new AbortController() : null;
     pickBtn.disabled = regionBtn.disabled = running;
@@ -517,12 +563,26 @@
     });
   }
 
+  async function steer(text, mic = false) {
+    const current = turn;
+    const seq = ++steerSeq;
+    const sent = await api("steer", mic ? { text, source: "mic" } : { text }).catch(() => null);
+    if (current !== turn || !busy || seq !== steerSeq || confirmId || replyId) return;
+    if (!sent) return updateWhisper("방향 수정을 전달하지 못했어요.");
+    updateWhisper(`${mic ? "음성 방향 수정" : "방향 수정 전달됨"}: ${text}`);
+  }
+
   async function submit(resume = false) {
     const text = resume ? lastGoal : input.value.trim();
-    if (!text || busy || stopping || picking) return;
+    if (!text || stopping || picking) return;
     if (confirmId) {
       yesBtn.focus();
       return;
+    }
+    if (busy) {
+      if (resume) return;
+      input.value = "";
+      return steer(text);
     }
     const current = ++turn;
     const runId = replyId;
@@ -609,48 +669,87 @@
     }
   }
 
-  function showVoice(on) {
-    voiceOn = on;
-    micBtn.setAttribute("aria-pressed", String(on));
-    waveBtn.setAttribute("aria-pressed", String(on));
-    waveBtn.classList.toggle("active", on);
+  function readTranscript(data, live) {
+    if (!Array.isArray(data?.transcript)) return;
+    const segments = data.transcript.filter(seg => Number.isFinite(seg?.ended_at_ms) &&
+      (!seg.source || seg.source === "mic") && typeof seg.text === "string" && seg.text.trim());
+    segments.sort((a, b) => a.ended_at_ms - b.ended_at_ms);
+    for (const seg of segments) {
+      if (seg.ended_at_ms <= lastTranscript) continue;
+      lastTranscript = seg.ended_at_ms;
+      if (!live || confirmId || stopping || picking) continue;
+      const text = seg.text.trim();
+      if (busy) steer(text, true);
+      else {
+        input.value = text;
+        if (voiceMode === "wave") submit();
+      }
+    }
   }
 
-  async function setVoice(on) {
-    const current = turn;
+  async function pollAudio() {
+    const poll = new AbortController();
+    audioPoll = poll;
+    const data = await api("audio", undefined, poll.signal).catch(() => null);
+    if (poll.signal.aborted || !voiceMode) return;
+    audioPoll = null;
+    if (data?.mic_enabled === false) return showVoice(null);
+    readTranscript(data, true);
+    audioTimer = setTimeout(pollAudio, 1200);
+  }
+
+  function showVoice(mode) {
+    voiceMode = mode;
+    micBtn.setAttribute("aria-pressed", String(mode === "mic"));
+    waveBtn.setAttribute("aria-pressed", String(mode === "wave"));
+    waveBtn.classList.toggle("active", mode === "wave");
+    clearTimeout(audioTimer);
+    audioPoll?.abort();
+    audioPoll = null;
+    if (mode) audioTimer = setTimeout(pollAudio, 1200);
+  }
+
+  async function toggleVoice(mode) {
+    if (voiceMode && voiceMode !== mode) return showVoice(mode);
+    const on = !voiceMode;
+    if (on && (confirmId || replyId)) return;
+    const seq = ++voiceSeq;
+    if (!on) showVoice(null);
     micBtn.disabled = true;
     waveBtn.disabled = true;
     try {
       const data = await api("audio", { source: "mic", enabled: on });
       const enabled = typeof data.mic_enabled === "boolean" ? data.mic_enabled : on;
-      if (current !== turn) {
+      if (seq !== voiceSeq) {
         if (enabled) await api("audio", { source: "mic", enabled: false });
         return;
       }
-      showVoice(enabled);
+      readTranscript(data, false);
+      showVoice(enabled ? mode : null);
+      if (busy || confirmId || replyId) return;
       if (enabled) showWhisper("듣고 있어요. 편하게 말씀해 주세요...");
       else hideWhisper();
       setFace(enabled ? "listening" : "idle");
     } catch (err) {
-      if (current === turn) fail(err);
+      if (seq === voiceSeq && !confirmId && !replyId) {
+        if (busy) updateWhisper(err.permission ? err.message : "마이크 설정을 변경하지 못했어요.");
+        else fail(err);
+      }
     } finally {
       micBtn.disabled = false;
       waveBtn.disabled = false;
     }
   }
 
-  function toggleVoice() {
-    if (confirmId || replyId || busy) return;
-    setVoice(!voiceOn);
-  }
-
   async function loadAudio() {
+    const seq = voiceSeq;
     const data = await api("audio").catch(() => null);
-    if (!data) return;
+    if (!data || seq !== voiceSeq) return;
     const missing = data.mic_available === false;
     micBtn.disabled = missing;
     waveBtn.disabled = missing;
-    showVoice(data.mic_enabled === true);
+    readTranscript(data, false);
+    showVoice(data.mic_enabled === true ? "mic" : null);
   }
 
   function stop(paused = false) {
@@ -662,8 +761,9 @@
     setRunning(false);
     clearPrompts();
     hideWhisper();
-    const wasListening = voiceOn;
-    showVoice(false);
+    const wasListening = voiceMode;
+    voiceSeq += 1;
+    showVoice(null);
     setFace(paused ? "waiting" : "idle");
     if (wasListening) api("audio", { source: "mic", enabled: false }).catch(() => {});
     if (paused) {
@@ -674,11 +774,32 @@
     stopping = api("stop", {}).then(() => {
       if (seq === stopSeq) resumeBtn.disabled = false;
     }).catch(() => {
-      if (seq === stopSeq) showWhisper("중지를 확인하지 못했어요. 작업 상태를 확인해 주세요.");
+      if (seq !== stopSeq) return;
+      lastEscapeStop = null;
+      showWhisper("중지를 확인하지 못했어요. 작업 상태를 확인해 주세요.");
     }).finally(() => {
       if (seq === stopSeq) stopping = null;
     });
   }
+
+  function clearAnnotations() {
+    api("overlay", { type: "clear_annotations" }).catch(() => {});
+  }
+
+  window.__starfallDoubleEsc = (gen) => {
+    if (Number.isSafeInteger(gen)) {
+      if (gen <= generation) return;
+      generation = gen;
+    }
+    const now = Date.now();
+    const stopped = lastEscapeStop?.turn === turn && now - lastEscapeStop.at <= 400 && !voiceMode;
+    if (stopped && lastEscapeStop.emergency) return;
+    clearAnnotations();
+    if (!stopped) stop();
+    lastEscapeStop = { turn, at: now, emergency: true };
+    tray.hidden = false;
+    showWhisper("긴급 정지 (Esc×2)");
+  };
 
   window.__starfallUserIntervened = (id = generation + 1) => {
     if (!Number.isSafeInteger(id) || id <= generation) return;
@@ -808,6 +929,22 @@
     ev.preventDefault();
     if (!ev.repeat) submit();
   });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") {
+      lastEscape = null;
+      return;
+    }
+    if (ev.repeat || ev.isComposing) return;
+    const now = ev.timeStamp ?? Date.now();
+    if (lastEscape !== null && now >= lastEscape && now - lastEscape <= 400) {
+      lastEscape = null;
+      ev.preventDefault();
+      ev.stopPropagation?.();
+      window.__starfallDoubleEsc();
+    } else {
+      lastEscape = now;
+    }
+  });
   window.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || ev.repeat || ev.isComposing) return;
     ev.preventDefault();
@@ -819,8 +956,9 @@
     }
     if (picking) {
       bridge?.postMessage({ op: "restoreFocus" });
-    } else if (busy || confirmId || replyId || voiceOn) {
+    } else if (busy || confirmId || replyId || voiceMode) {
       stop();
+      lastEscapeStop = { turn, at: Date.now(), emergency: false };
     } else if (selectedTargets.length) {
       removeTarget(selectedTargets.length - 1);
       showWhisper("최근 선택을 뺐어요", 1600);
@@ -833,20 +971,29 @@
   });
   yesBtn.addEventListener("click", () => approve(true));
   noBtn.addEventListener("click", () => approve(false));
-  micBtn.addEventListener("click", toggleVoice);
-  waveBtn.addEventListener("click", toggleVoice);
-  cancelBtn.addEventListener("click", () => stop());
+  speedBtn.addEventListener("click", cycleSpeed);
+  micBtn.addEventListener("click", () => toggleVoice("mic"));
+  waveBtn.addEventListener("click", () => toggleVoice("wave"));
+  cancelBtn.addEventListener("click", () => {
+    clearAnnotations();
+    stop();
+  });
   resumeBtn.addEventListener("click", () => submit(true));
   regionBtn.addEventListener("click", () => startPick("pickRegion"));
   pickBtn.addEventListener("click", () => startPick("pickTarget"));
   tray.addEventListener("mouseenter", () => (hovering = true));
   tray.addEventListener("mouseleave", () => (hovering = false));
+  window.addEventListener("unload", () => {
+    voiceSeq += 1;
+    showVoice(null);
+  });
 
   window.__starfallFocus = () => {
     tray.hidden = false;
     if (!picking) input.focus();
   };
   window.__starfallFocus();
+  loadSpeed();
   loadAudio();
   syncConstellationLook();
   pollContext();

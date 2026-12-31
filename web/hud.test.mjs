@@ -24,6 +24,7 @@ function node() {
 async function hud({ chat = false, ask, observe, approve, routes = {}, secret } = {}) {
   const nodes = Object.fromEntries(Array.from(html.matchAll(/id="([\w-]+)"/g), ([, id]) => [id, node()]));
   const window = node();
+  const document = { ...node(), getElementById: id => nodes[id], createElement: node };
   window.STARFALL_SECRET = secret;
   const calls = [], messages = [], timers = new Map();
   const fetch = async (url, options) => {
@@ -39,8 +40,7 @@ async function hud({ chat = false, ask, observe, approve, routes = {}, secret } 
   };
   window.webkit = { messageHandlers: { starfallHud: { postMessage } } };
   runInNewContext(script, {
-    window, fetch, AbortController,
-    document: { getElementById: id => nodes[id], createElement: node },
+    window, document, fetch, AbortController,
     setTimeout(fn, delay) { timers.set(fn, delay); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
   });
@@ -51,6 +51,12 @@ async function hud({ chat = false, ask, observe, approve, routes = {}, secret } 
       for (const [fn, ms] of [...timers]) if (ms === delay) { timers.delete(fn); fn(); }
     },
     escape() { window.keydown({ key: "Escape", preventDefault() {} }); },
+    keydown(timeStamp, options = {}) {
+      let stopped = false;
+      const event = { key: "Escape", timeStamp, preventDefault() {}, stopPropagation() { stopped = true; }, ...options };
+      document.keydown(event);
+      if (!stopped) window.keydown(event);
+    },
     async submit(text = "compare") {
       nodes["pill-input"].value = text;
       nodes["pill-form"].submit({ preventDefault() {} });
@@ -108,6 +114,7 @@ test("slow ask cancellation aborts fetch and ignores a late answer", async () =>
   finish({ answer: "late" });
   await flush();
   assert.equal(h.nodes["whisper-text"].textContent, "");
+  assert.deepEqual(JSON.parse(h.calls.find(c => c.path === "overlay").body), { type: "clear_annotations" });
   assert.equal(h.calls.at(-1).path, "stop");
 });
 
@@ -562,4 +569,193 @@ test("driving resumed by a synchronous respond can be taken over", async () => {
   assert.equal(running(h).at(-1), true);
   h.window.__starfallUserIntervened();
   assert.equal(count(h, "stop"), 1);
+});
+
+function postBody(h, path) {
+  const call = h.calls.findLast(c => c.path === path);
+  assert.equal(call.method, "POST");
+  assert.equal(call.headers["X-Starfall-Secret"], "local-key");
+  return JSON.parse(call.body);
+}
+
+test("busy form steers without replacing the run or losing its eventual answer", async () => {
+  let events = [];
+  const h = await hud({
+    secret: "local-key", ask: () => ({ state: "running", run_id: "r" }),
+    routes: { events: () => events },
+  });
+  const input = h.nodes["pill-input"];
+  await h.submit();
+  const ask = h.calls.at(-1);
+  assert.match(input.placeholder, /방향 수정.*Esc×2/);
+  await h.submit("   ");
+  assert.equal(count(h, "steer"), 0);
+  await h.submit("  왼쪽으로  ");
+  assert.deepEqual(postBody(h, "steer"), { text: "왼쪽으로" });
+  assert.equal(input.value, "");
+  assert.equal(whisper(h), "방향 수정 전달됨: 왼쪽으로");
+  assert.equal(h.messages.findLast(m => m.op === "setBusy").busy, true);
+  assert.equal(ask.signal.aborted, false);
+  assert.equal(count(h, "ask"), 1);
+  assert.equal(count(h, "stop"), 0);
+  events = [runEvent("r", "completed", "완료")];
+  await tick(h, 600);
+  assert.equal(whisper(h), "완료");
+  assert.equal(input.placeholder, "별채에게 메시지 보내기");
+});
+
+test("pending confirmation keeps priority over steering", async () => {
+  const approval = deferred();
+  const h = await hud({ ask: () => ({ state: "waiting_confirmation", run_id: "r" }), approve: () => approval.promise });
+  await h.submit();
+  h.nodes["confirm-yes"].click();
+  await h.submit("보류");
+  assert.equal(count(h, "steer"), 0);
+  assert.equal(h.nodes["pill-input"].value, "보류");
+  approval.resolve({ answer: "완료" });
+  await flush();
+});
+
+test("speed cycles immediately and saves each setting with the control secret", async () => {
+  const h = await hud({ secret: "local-key", routes: { settings: () => ({ httpStatus: 404 }) } });
+  const button = h.nodes["btn-speed"];
+  assert.equal(count(h, "settings"), 1);
+  assert.equal(button["data-speed"], "normal");
+  for (const [speed, label, badge] of [["fast", "빠르게", "2×"], ["instant", "즉시", "⚡"], ["slow", "느리게", "0.5×"], ["normal", "보통", "1×"]]) {
+    button.click();
+    assert.equal(button["data-speed"], speed);
+    assert.equal(button.textContent, badge);
+    assert.equal(button.title, `커서 속도: ${label}`);
+    assert.equal(button["aria-label"], button.title);
+    assert.deepEqual(postBody(h, "settings"), { cursor_speed: speed });
+  }
+  assert.equal(count(h, "settings"), 5);
+});
+
+test("saved speed loads unless the user already cycled it", async () => {
+  const saved = await hud({ routes: { settings: () => ({ cursor_speed: "slow" }) } });
+  assert.equal(saved.nodes["btn-speed"].textContent, "0.5×");
+  const reply = deferred();
+  const h = await hud({ routes: { settings: () => reply.promise } });
+  h.nodes["btn-speed"].click();
+  reply.resolve({ cursor_speed: "instant" });
+  await flush();
+  assert.equal(h.nodes["btn-speed"]["data-speed"], "fast");
+});
+
+test("native double Escape aborts a pending run and clears annotations despite a late answer", async () => {
+  const reply = deferred();
+  const h = await hud({ secret: "local-key", ask: () => reply.promise });
+  await h.submit();
+  const ask = h.calls.at(-1);
+  h.window.__starfallDoubleEsc();
+  assert.ok(ask.signal.aborted);
+  assert.deepEqual(postBody(h, "stop"), {});
+  assert.deepEqual(postBody(h, "overlay"), { type: "clear_annotations" });
+  assert.equal(h.messages.at(-1).busy, false);
+  reply.resolve({ answer: "늦은 응답" });
+  await flush();
+  assert.equal(whisper(h), "긴급 정지 (Esc×2)");
+});
+
+test("document double Escape includes 400 ms and excludes repeats, composition and slow pairs", async () => {
+  const h = await hud({ secret: "local-key" });
+  h.keydown(0);
+  h.keydown(100, { repeat: true });
+  h.keydown(200, { isComposing: true });
+  h.keydown(401);
+  assert.equal(count(h, "stop"), 0);
+  h.keydown(801);
+  assert.equal(count(h, "stop"), 1);
+  assert.deepEqual(postBody(h, "stop"), {});
+  assert.deepEqual(postBody(h, "overlay"), { type: "clear_annotations" });
+  assert.equal(whisper(h), "긴급 정지 (Esc×2)");
+});
+
+test("native and document notifications for the same double Escape stop once in either order", async () => {
+  for (const nativeFirst of [true, false]) {
+    const h = await hud({ ask: () => ({ state: "running", run_id: "r" }) });
+    await h.submit();
+    h.keydown(100);
+    assert.equal(running(h).at(-1), false);
+    if (nativeFirst) h.window.__starfallDoubleEsc(7);
+    h.keydown(300);
+    if (!nativeFirst) h.window.__starfallDoubleEsc(7);
+    await flush();
+    assert.equal(count(h, "stop"), 1);
+    assert.equal(count(h, "overlay"), 1);
+    assert.equal(whisper(h), "긴급 정지 (Esc×2)");
+    await h.submit();
+    h.window.__starfallDoubleEsc(7);
+    assert.equal(running(h).at(-1), true);
+    h.window.__starfallDoubleEsc(8);
+    assert.equal(running(h).at(-1), false);
+  }
+});
+
+test("active mic steers a busy run once per new transcript segment and stops polling on cancel", async () => {
+  const reply = deferred();
+  let transcript = [{ ended_at_ms: 1, text: "이전 기록" }];
+  const h = await hud({ secret: "local-key", ask: () => reply.promise, routes: { audio: () => ({ transcript }) } });
+  await h.submit();
+  h.nodes["btn-mic"].click();
+  await flush();
+  assert.deepEqual(postBody(h, "audio"), { source: "mic", enabled: true });
+  await tick(h, 15000);
+  transcript = [...transcript, { ended_at_ms: 2, text: " " }, { ended_at_ms: 3, source: "mic", text: "여기서 오른쪽" }];
+  await tick(h, 1200);
+  assert.equal(h.calls.filter(c => c.path === "audio" && !c.body).length, 2);
+  assert.deepEqual(postBody(h, "steer"), { text: "여기서 오른쪽", source: "mic" });
+  assert.equal(whisper(h), "음성 방향 수정: 여기서 오른쪽");
+  assert.equal(h.nodes["run-actions"].hidden, false);
+  await tick(h, 1200);
+  assert.equal(count(h, "steer"), 1);
+  h.nodes["wait-cancel"].click();
+  assert.deepEqual(postBody(h, "audio"), { source: "mic", enabled: false });
+  assert.deepEqual(postBody(h, "overlay"), { type: "clear_annotations" });
+  const calls = count(h, "audio");
+  await tick(h, 1200);
+  assert.equal(count(h, "audio"), calls);
+});
+
+test("idle mic dictates while conversation mode automatically submits new speech", async () => {
+  const transcript = [];
+  const h = await hud({ ask: () => ({ answer: "완료" }), routes: { audio: () => ({ transcript }) } });
+  h.nodes["btn-mic"].click();
+  await flush();
+  transcript.push({ ended_at_ms: 1, text: "입력" });
+  await tick(h, 1200);
+  assert.equal(h.nodes["pill-input"].value, "입력");
+  assert.equal(count(h, "ask"), 0);
+  h.nodes["btn-wave"].click();
+  await flush();
+  assert.equal(h.nodes["btn-wave"]["aria-pressed"], "true");
+  transcript.push({ ended_at_ms: 2, text: "보내기" });
+  await tick(h, 1200);
+  assert.equal(JSON.parse(h.calls.find(c => c.path === "ask").body).text, "보내기");
+  assert.equal(h.nodes["pill-input"].value, "");
+  await tick(h, 1200);
+  assert.equal(count(h, "ask"), 1);
+});
+
+test("turning off voice or unloading aborts a late audio poll before it can submit", async () => {
+  for (const end of [h => h.nodes["btn-wave"].click(), h => h.window.unload()]) {
+    const reply = deferred();
+    let audio = {};
+    const h = await hud({ routes: { audio: () => audio } });
+    h.nodes["btn-wave"].click();
+    await flush();
+    audio = reply.promise;
+    await tick(h, 1200);
+    const poll = h.calls.at(-1);
+    audio = {};
+    end(h);
+    assert.ok(poll.signal.aborted);
+    reply.resolve({ transcript: [{ ended_at_ms: 1, text: "늦은 음성" }] });
+    await flush();
+    const calls = count(h, "audio");
+    await tick(h, 1200);
+    assert.equal(count(h, "audio"), calls);
+    assert.equal(count(h, "ask"), 0);
+  }
 });

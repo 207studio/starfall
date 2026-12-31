@@ -209,6 +209,16 @@ html, body {
 .lens-btn:active { transform: scale(0.92); }
 .lens-btn[aria-pressed="true"] { background: var(--me); color: #fff; }
 
+.speed-btn {
+  width: 44px;
+  height: 30px;
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.speed-btn[data-speed="fast"] { background: var(--me); color: #fff; }
+.speed-btn[data-speed="instant"] { background: var(--gold); color: var(--on-lit); font-size: 15px; }
+
 .wave-btn {
   width: 38px;
   height: 38px;

@@ -39,25 +39,29 @@ pub fn authority_host(authority: str) -> str {
     let folded = std.text.lower(authority)
     if folded == "::1" { return "::1" }
     if folded.starts_with("[::1]") {
-        let rest = folded[5..folded.len()]
+        let rest: view str = folded[5..folded.len()]
         return if rest.is_empty() || is_port_suffix(rest) { "::1" } else { "" }
     }
     for name in ["127.0.0.1", "localhost"] {
         if folded == name { return name.clone() }
-        if folded.starts_with(name) && is_port_suffix(folded[name.len()..folded.len()]) {
-            return name.clone()
+        if folded.starts_with(name) {
+            let rest: view str = folded[name.len()..folded.len()]
+            if is_port_suffix(rest) { return name.clone() }
         }
     }
     ""
 }
 
 priv fn is_port_suffix(rest: str) -> bool {
-    if rest.len() < 2 || rest.len() > 6 || !rest.starts_with(":") { return false }
-    let digits = rest[1..rest.len()].clone()
-    for digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
-        digits = digits.replace(digit, "")
+    let bytes = std.bytes.of_str(rest)
+    if bytes.len() < 2 || bytes.len() > 6 || bytes[0] != 58u8 { return false }
+    let i: u64 = 1
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return false }
+        i = i + 1
     }
-    digits.is_empty()
+    true
 }
 
 pub fn safe_web_path(web_dir: str, name: str) -> Option<str> {

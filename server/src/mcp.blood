@@ -5,13 +5,6 @@ priv const MCP_LINE_MAX: u64 = 4194304
 priv const ACTIONS: str = r#""observe","run","guide","doctor","stop","peers","listen","approve","respond","capture","test""#
 
 @derive(std.Json)
-struct RpcReply {
-    jsonrpc: str = "2.0",
-    id: std.json.Value,
-    result: std.json.Value,
-}
-
-@derive(std.Json)
 struct RpcFault {
     code: i32,
     message: str,
@@ -61,7 +54,8 @@ priv fn parsed(text: str) -> std.json.Value {
 }
 
 priv fn rpc_reply(id: std.json.Value, result: str) -> str {
-    std.json.encode(RpcReply { id: id.clone(), result: parsed(result) })
+    let encoded_id = id.encode()
+    "{\"jsonrpc\":\"2.0\",\"id\":${encoded_id},\"result\":${result}}"
 }
 
 priv fn rpc_failure(id: std.json.Value, code: i32, message: str) -> str {
@@ -106,7 +100,7 @@ priv fn task_answer(
     config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs } {
     let testing = action == "test"
     let decoded: Option<protocol.TaskRunRequest> = if testing {
         test_request(arguments)
@@ -122,6 +116,7 @@ priv fn task_answer(
     if request.mode == .Guide && request.guide_steps.is_empty() { return (refusal(400, "guide needs guide_steps"), true) }
     if testing && request.scripted_actions.is_empty() { return (refusal(400, "test needs scripted_actions"), true) }
     if !testing && request.goal.trim().is_empty() { return (refusal(400, "goal is required"), true) }
+    defer { BridgeAccess.stop_stream() }
     status_answer(start_run(session, request, "mcp", config, locks, kill_switch))
 }
 
@@ -138,7 +133,7 @@ priv fn approval_answer(
     config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs } {
     let decoded: Option<ApproveBody> = try {
         .Some(std.json.decode<ApproveBody>(arguments.encode())?)
     } catch {
@@ -157,7 +152,7 @@ priv fn reply_answer(
     config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs } {
     let decoded: Option<RespondBody> = try {
         .Some(std.json.decode<RespondBody>(arguments.encode())?)
     } catch {
@@ -194,18 +189,20 @@ priv fn tool_answer(
     config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+) -> (Answer, bool) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs } {
     let plain = match action {
-        "observe" => observe_answer(),
-        "doctor" => doctor_answer(overlay_ready(config.overlay_bin)),
+        "observe" => observe_answer_for(session),
+        "doctor" => doctor_answer_for(session, overlay_ready(config.overlay_bin)),
         "stop" => {
             kill_switch.trip()
             cancel_pending(session)
+            invalidate_permissions(session)
+            BridgeAccess.stop_stream()
             answer(r#"{"ok":true,"stopped":true}"#)
         },
         "peers" => peers_args_answer(arguments),
         "listen" => listen_answer(arguments),
-        "capture" => capture_answer(),
+        "capture" => capture_answer_for(session),
         "run" | "guide" | "test" => return task_answer(action, arguments, session, config, locks, kill_switch),
         "approve" => return approval_answer(arguments, session, config, locks, kill_switch),
         "respond" => return reply_answer(arguments, session, config, locks, kill_switch),
@@ -215,13 +212,13 @@ priv fn tool_answer(
     (plain, failed)
 }
 
-pub fn handle_mcp_line(
+priv fn handle_mcp_line_in(
     line: str,
     session: Session,
     config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-) -> Option<str> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+) -> Option<str> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs } {
     let decoded: Option<std.json.Value> = try {
         .Some(std.json.Value.parse(line)?)
     } catch {
@@ -258,11 +255,24 @@ pub fn handle_mcp_line(
     .Some(reply)
 }
 
-priv fn forward_overlay(driver: OverlayDriver, events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>) needs { std.sys.Env, std.sys.Process } {
+pub fn handle_mcp_line(
+    line: str,
+    session: Session,
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+) -> Option<str> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+    provide { NoBridge() } {
+        handle_mcp_line_in(line, session, config, locks, kill_switch)
+    }
+}
+
+priv fn forward_overlay(driver: OverlayDriver, events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>, muted: bool) needs { std.sys.Process } {
     let drained = events.with_mutex { mut g => std.mem.replace(mut g, []) }
+    if muted { return }
     for event in drained {
         if event is .Overlay(command) {
-            let _ = driver.send_command(command)
+            let _ = deliver(driver, command)
         }
     }
 }
@@ -280,15 +290,17 @@ priv fn write_line(reply: str) needs { std.sys.Stdio } fails { std.sys.IoError }
     std.sys.Stdio.write_out(std.bytes.of_str(framed))?
 }
 
-pub fn run_mcp_stdio(
+priv fn run_mcp_stdio_inner(
     config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
-) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    cache_perms: bool,
+) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let muted = overlay_disabled()
     let driver = OverlayDriver.from_bin(config.overlay_bin)
     defer { driver.close() }
-    let session = Session.new()
+    let session = Session.with_options(config.cursor_speed, cache_perms)
     defer { Session.close(move session) }
     let pending = std.bytes.Bytes.new()
     let open = true
@@ -308,10 +320,10 @@ pub fn run_mcp_stdio(
                 let line = line_text(pending.view_of()[start..end])
                 start = end + 1
                 if line.trim().is_empty() { continue }
-                if handle_mcp_line(line.trim(), session, config, locks, kill_switch) is .Some(reply) {
+                if handle_mcp_line_in(line.trim(), session, config, locks, kill_switch) is .Some(reply) {
                     write_line(reply)?
                 }
-                forward_overlay(driver, events)
+                forward_overlay(driver, events, muted)
             }
         }
         if start > 0 {
@@ -323,5 +335,28 @@ pub fn run_mcp_stdio(
             write_line(rpc_failure(null_value(), -32700, "Parse error"))?
             pending = std.bytes.Bytes.new()
         }
+    }
+}
+
+pub fn run_mcp_stdio(
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { NoBridge() } {
+        run_mcp_stdio_inner(config, locks, kill_switch, events, false)?
+    }
+}
+
+pub fn run_mcp_stdio_with_bridge(
+    config: ServerConfig,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+    bridge: execution.PersistentBridge,
+) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { LiveBridge(bridge) } {
+        run_mcp_stdio_inner(config, locks, kill_switch, events, true)?
     }
 }

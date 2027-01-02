@@ -60,11 +60,18 @@ priv fn spawn_overlay(bin: str) -> Option<std.sys.IoChild> needs { std.sys.Proce
     }
 }
 
-priv fn write_child(mut slot: Option<std.sys.IoChild>, bin: str, line: str) -> bool needs { std.sys.Process } {
+priv fn spawns_when_idle(cmd: protocol.OverlayCommand) -> bool {
+    match cmd {
+        .ClearAnnotations | .Hide | .Dismiss | .Quit => false,
+        _ => true,
+    }
+}
+
+priv fn write_child(mut slot: Option<std.sys.IoChild>, bin: str, line: str, allow_spawn: bool) -> bool needs { std.sys.Process } {
     let current = std.mem.replace(mut slot, Option.None)
-    let running = match move current {
+    let running: Option<std.sys.IoChild> = match move current {
         .Some(child) => Option.Some(move child),
-        .None => spawn_overlay(bin),
+        .None => if allow_spawn { spawn_overlay(bin) } else { Option.None },
     }
     let .Some(child) = move running else { return false }
     let busy = false
@@ -95,14 +102,21 @@ pub fn OverlayDriver.send_command(driver: OverlayDriver, cmd: protocol.OverlayCo
 
 fn deliver(driver: OverlayDriver, cmd: protocol.OverlayCommand) -> bool needs { std.sys.Process } {
     if driver.sink == .Noop { return false }
-    let line = encode_overlay_ndjson(cmd)
+    let allow_spawn = spawns_when_idle(cmd)
     match driver.sink {
         .Noop => false,
         .Buffer => {
+            let line = encode_overlay_ndjson(cmd)
             driver.lines.with { mut g => g.push(line.clone()) }
             true
         },
-        .Child => driver.child.with { mut slot => write_child(mut slot, driver.bin, line) },
+        .Child => driver.child.with { mut slot =>
+            if !allow_spawn && slot.is_none() {
+                false
+            } else {
+                write_child(mut slot, driver.bin, encode_overlay_ndjson(cmd), allow_spawn)
+            }
+        },
     }
 }
 

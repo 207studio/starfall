@@ -38,47 +38,112 @@ priv fn refusal_coded(status: u16, code: str, message: str) -> Answer {
     Answer { status: status, body: std.json.encode(ErrorBody { error: message.clone(), code: .Some(code.clone()) }) }
 }
 
-priv fn observe_answer() -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
-    try {
-        let tree = execution.OsBackend.observe_tree()?
-        if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
-            refusal(403, "surface denied by policy")
-        } else {
-            let redacted = safety.redact_snapshot(tree)
-            answer(std.json.encode(redacted.0))
-        }
-    } catch {
-        e => refusal(500, "observe failed: $e"),
+priv fn observe_answer_for(session: Session) -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+    match try execution.OsBackend.observe_tree() {
+        .Ok(tree) => {
+            if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+                refusal(403, "surface denied by policy")
+            } else {
+                let redacted = safety.redact_snapshot(tree)
+                answer(std.json.encode(redacted.0))
+            }
+        },
+        .Err(e) => {
+            if e is .PermissionDenied { .. } { invalidate_permissions(session) }
+            refusal(500, "observe failed: $e")
+        },
     }
 }
 
-priv fn doctor_answer(overlay_ready: bool) -> Answer needs { execution.OsBackend, execution.AudioBridge, engine.Planner } {
-    answer(std.json.encode(runtime.run_doctor(engine.Planner.status(), overlay_ready)))
+priv fn doctor_answer_for(session: Session, overlay_ready: bool) -> Answer needs { execution.OsBackend, execution.AudioBridge, engine.Planner } {
+    let report = runtime.run_doctor(engine.Planner.status(), overlay_ready)
+    update_permissions(session, report.permissions)
+    answer(std.json.encode(report))
 }
 
-priv fn capture_answer() -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
-    if permission_refusal(false, true) is .Some(denied) { return denied }
-    try {
-        let tree = execution.OsBackend.observe_tree()?
-        if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
-            refusal_coded(403, "surface_denied", "surface denied by policy")
-        } else {
-            answer(std.json.encode(execution.OsBackend.capture_frame()?))
-        }
-    } catch {
-        e => refusal(500, "capture failed: $e"),
+priv fn capture_answer_for(session: Session) -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+    if permission_refusal_for(session, false, true) is .Some(denied) { return denied }
+    let observed = try execution.OsBackend.observe_tree()
+    let tree = match move observed {
+        .Ok(t) => move t,
+        .Err(e) => {
+            if e is .PermissionDenied { .. } { invalidate_permissions(session) }
+            return refusal(500, "capture failed: $e")
+        },
+    }
+    if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+        return refusal_coded(403, "surface_denied", "surface denied by policy")
+    }
+    match try execution.OsBackend.capture_frame() {
+        .Ok(frame) => answer(std.json.encode(frame)),
+        .Err(e) => {
+            if e is .PermissionDenied { .. } { invalidate_permissions(session) }
+            refusal(500, "capture failed: $e")
+        },
+    }
+}
+
+@derive(std.Json)
+struct TestBody {
+    selected: Vec<protocol.SelectedElement> = [],
+    goal: str = "",
+    mode: Option<protocol.InputMode> = Option.None,
+    max_steps: u32 = 30,
+    allow_reflex: bool = true,
+    allow_skill_cache: bool = true,
+    engine_id: Option<str> = Option.None,
+    target_app: Option<str> = Option.None,
+    guide_steps: Vec<protocol.GuideStep> = [],
+    vision: bool = false,
+    non_interactive: bool = false,
+    scripted_actions: Vec<protocol.ActionCommand> = [],
+    screenshot_dir: str = "",
+    cursor_speed: Option<protocol.CursorSpeed> = Option.None,
+    restore_focus: bool = false,
+}
+
+fn test_body_to_request(move body: TestBody, fallback_mode: protocol.InputMode) -> protocol.TaskRunRequest {
+    let TestBody {
+        selected,
+        goal,
+        mode,
+        max_steps,
+        allow_reflex,
+        allow_skill_cache,
+        engine_id,
+        target_app,
+        guide_steps,
+        vision,
+        non_interactive: _,
+        scripted_actions,
+        screenshot_dir,
+        cursor_speed,
+        restore_focus,
+    } = move body
+    protocol.TaskRunRequest {
+        selected: selected,
+        goal: goal,
+        mode: mode ?? fallback_mode,
+        max_steps: max_steps,
+        allow_reflex: allow_reflex,
+        allow_skill_cache: allow_skill_cache,
+        engine_id: engine_id,
+        target_app: target_app,
+        guide_steps: guide_steps,
+        vision: vision,
+        non_interactive: true,
+        scripted_actions: scripted_actions,
+        screenshot_dir: screenshot_dir,
+        cursor_speed: cursor_speed ?? protocol.CursorSpeed.Normal,
+        restore_focus: restore_focus,
     }
 }
 
 priv fn test_request(body: std.json.Value) -> Option<protocol.TaskRunRequest> {
-    let text = body.encode()
-    if body.is_object() && body.len() > 0 && body.get_view("goal").is_none() {
-        text = "{\"goal\":\"\",${text[1..text.len()]}"
-    }
+    if !body.is_object() { return .None }
     try {
-        let request = std.json.decode<protocol.TaskRunRequest>(text)?
-        request.non_interactive = true
-        .Some(request)
+        let parsed = std.json.decode<TestBody>(body.encode())?
+        .Some(test_body_to_request(move parsed, protocol.InputMode.Drive))
     } catch {
         std.json.Bad { .. } => .None,
     }

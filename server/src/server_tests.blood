@@ -190,10 +190,14 @@ test "overlay driver buffers, spawns and honors the kill variable" {
     }
     provide { std.sys.Env.Empty, std.sys.SystemProcess } {
         assert buffered.send_command(.Hide)
+        assert !spawned.send_command(.ClearAnnotations)
+        assert !spawned.send_command(.Hide)
+        assert !spawned.send_command(.Dismiss)
+        assert spawned.send_command(.Summon {})
         assert spawned.send_command(.Hide)
         assert spawned.send_command(.Quit)
-        assert !missing.send_command(.Hide)
-        assert !silent.send_command(.Hide)
+        assert !missing.send_command(.Summon {})
+        assert !silent.send_command(.Summon {})
     }
     provide { std.sys.Env.Fixed(disabled), std.sys.SystemProcess } {
         assert !muted.send_command(.Hide)
@@ -1181,7 +1185,7 @@ test "stale actions, approval invalidation, frozen submit and missing permission
                 if fault == "move" { replacement.window_bounds.x = 100 }
                 if fault == "tab" { replacement.window_title = "Other tab" }
                 if fault == "element" { replacement.nodes[0].bounds.x = 45 }
-                g.replace_at = g.observations + 3
+                g.replace_at = g.observations + 2
                 g.replacement = .Some(replacement.clone())
             }
             let stale = run_goal("drive")
@@ -1842,5 +1846,334 @@ test "undo routes and zero-llm undo command reverse recent scroll" {
         assert status_of(posted("/v1/starfall/run", r#"{"goal":"scroll up"}"#)).state == protocol.RunState.Completed
         assert status_of(posted("/v1/starfall/ask", r#"{"text":"방금 거 취소해"}"#)).state == protocol.RunState.Completed
         assert state.with_mutex { mut g => g.log.contains("scroll:0,-600") }
+    }
+}
+
+test "is_port_suffix validates ascii digits without extra passes" {
+    for good in [":1", ":80", ":4317", ":65535"] {
+        assert is_port_suffix(good)
+    }
+    for bad in ["", ":", ":123456", ":80a", ":a80", "80", ": 80", ":-1", ":80/x"] {
+        assert !is_port_suffix(bad)
+    }
+}
+
+test "mcp rpc_reply embeds pre-encoded json directly" {
+    let payload = r#"{"nested":[1,true,"ok"],"escaped":"a\"b"}"#
+    for id_wire in ["7", "\"req-1\"", "null"] {
+        let id = std.json.Value.parse(id_wire)?
+        let reply = rpc_reply(id, payload)
+        let parsed_reply = std.json.Value.parse(reply)?
+        assert member_str(parsed_reply, "jsonrpc") == .Some("2.0")
+        assert (member(parsed_reply, "id") ?? null_value()).encode() == id_wire
+        let result = member(parsed_reply, "result") ?? null_value()
+        assert result == std.json.Value.parse(payload)?
+    }
+}
+
+test "overlay driver skips process spawn on clear_annotations, hide and dismiss when idle" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Empty } {
+        let dir = "/tmp/starfall-overlay-idle-${std.sys.Process.pid()}-${std.sync.next_unique_id()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let bin = "${dir}/overlay.sh"
+        std.sys.Fs.write(bin, std.bytes.of_str("#!/bin/sh\necho spawned >> \"$0.log\"\ncat >/dev/null\n"))?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", bin.clone()]))?
+        {
+            let driver = OverlayDriver.from_bin(bin)
+            defer { driver.close() }
+            assert !driver.send_command(.ClearAnnotations)
+            assert !driver.send_command(.Hide)
+            assert !driver.send_command(.Dismiss)
+            assert !driver.send_command(.Quit)
+            assert driver.child.with { mut slot => slot.is_none() }
+            assert !std.sys.Fs.exists("${bin}.log")?
+            assert driver.send_command(.Summon {})
+            assert driver.child.with { mut slot => slot.is_some() }
+            assert driver.send_command(.ClearAnnotations)
+        }
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/rm", "-rf", dir]))?
+    }
+}
+
+priv fn emit_cached_steps(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>, s: Session) needs { runtime.EventSink } {
+    provide { CachingEventSink(events, s) } {
+        let i: u64 = 0
+        while i < EVENTS_TRIM_AT + 10 {
+            runtime.EventSink.emit(protocol.SessionEvent.Steered { run_id: "r", text: "step-${i}" })
+            i = i + 1
+        }
+    }
+}
+
+test "events cache serves cached json until invalidated by new events and bounds ring at 2x cap" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let session = std.sync.Shared.new(Session.new())
+    defer { std.sync.Shared.release_with(move session) { move s => Session.close(move s) } }
+    let locks = std.sync.Shared.new(execution.DisplayLockTable.new())
+    defer { std.sync.Shared.release_with(move locks) { move l => execution.DisplayLockTable.close(move l) } }
+    let kill = std.sync.Shared.new(safety.KillSwitch.new())
+    defer { std.sync.Shared.release(move kill) }
+    let driver = std.sync.Shared.new(OverlayDriver.buffer())
+    defer { provide { std.sys.SystemProcess } { release_driver(move driver) } }
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        SharedExchange(ServerConfig {}, session, locks, kill, events, driver, false),
+    } {
+        assert fetched(http.TestReq.get("/v1/starfall/events")) == "[]"
+        assert session.with { s => s.event_cache.with { mut c => c.valid && c.cached_gen == 0 && c.gen == 0 } }
+        assert fetched(http.TestReq.get("/v1/starfall/events")) == "[]"
+        assert posted("/v1/starfall/overlay", r#"{"type":"dismiss"}"#).status == 200
+        assert session.with { s => s.event_cache.with { mut c => c.gen == 1 && c.cached_gen == 0 } }
+        let updated = fetched(http.TestReq.get("/v1/starfall/events"))
+        assert updated.contains("dismiss")
+        assert session.with { s => s.event_cache.with { mut c => c.valid && c.cached_gen == 1 && c.gen == 1 } }
+        session.with { s => emit_cached_steps(events, s) }
+        assert events.with_mutex { mut g => g.len() } < EVENTS_TRIM_AT
+        let bounded = fetched(http.TestReq.get("/v1/starfall/events"))
+        assert bounded.contains("step-${EVENTS_TRIM_AT + 9}")
+        assert !bounded.contains("\"step-0\"")
+    }
+}
+
+test "approved actions record into the session undo journal" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    let driver = std.sync.Shared.new(OverlayDriver.buffer())
+    defer { provide { std.sys.SystemProcess } { release_driver(move driver) } }
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([
+            protocol.ActionCommand.Paste { text: "hello" },
+            protocol.ActionCommand.Done { summary: "pasted" },
+        ]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallDrivenRoutes(ServerConfig {}, move locks, move kill, events, driver),
+    } {
+        assert fetched(http.TestReq.get("/v1/starfall/undo")) == r#"{"can_undo":false,"label":"","remaining":0}"#
+        let waiting = run_goal("drive")
+        assert waiting.state == protocol.RunState.WaitingConfirmation
+        let approved = status_of(decide(waiting.run_id, true))
+        assert approved.state == protocol.RunState.Completed
+        assert fetched(http.TestReq.get("/v1/starfall/undo")) == r#"{"can_undo":true,"label":"붙여넣기","remaining":1}"#
+        let undone = posted("/v1/starfall/undo", "{}")
+        assert undone.status == 200 && body_of(undone).contains(r#""undone":true"#)
+        assert state.with_mutex { mut g => g.log.contains("keys:cmd+z") }
+    }
+}
+
+priv layer CountingPerms(
+    calls: std.sync.Shared<std.sync.Mutex<u64>>,
+    deny_observe: std.sync.Shared<std.sync.Mutex<bool>>,
+): execution.OsBackend needs { execution.OsBackend } {
+    fn platform() -> protocol.Platform { execution.OsBackend.platform() }
+    fn permissions() -> protocol.PermissionState {
+        calls.with_mutex { mut g => g = g + 1 }
+        execution.OsBackend.permissions()
+    }
+    fn observe_tree() -> protocol.UiTreeSnapshot fails { execution.OsError } {
+        if (deny_observe.with_mutex { mut g => g }) {
+            fail execution.OsError.PermissionDenied { what: "ax revoked" }
+        }
+        execution.OsBackend.observe_tree()?
+    }
+    fn frame_hash() -> str fails { execution.OsError } { execution.OsBackend.frame_hash()? }
+    fn wait_frame_change(since_hash: str, timeout_ms: u64) -> execution.FrameChange fails { execution.OsError } { execution.OsBackend.wait_frame_change(since_hash, timeout_ms)? }
+    fn capture_frame() -> execution.RawFrame fails { execution.OsError } { execution.OsBackend.capture_frame()? }
+    fn set_cursor_speed(speed: protocol.CursorSpeed) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.set_cursor_speed(speed)? }
+    fn audio_start(source: protocol.AudioSourceKind) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.audio_start(source)? }
+    fn audio_stop(source: protocol.AudioSourceKind) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.audio_stop(source)? }
+    fn audio_poll(source: protocol.AudioSourceKind) -> execution.AudioPollReply fails { execution.OsError } { execution.OsBackend.audio_poll(source)? }
+    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.click(point, button, clicks, modifiers)? }
+    fn move_cursor(point: protocol.Point) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.move_cursor(point)? }
+    fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.drag(from, to, button, modifiers)? }
+    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.scroll(dx, dy, point, modifiers)? }
+    fn type_text(text: str, submit: bool) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.type_text(text, submit)? }
+    fn paste(text: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.paste(text)? }
+    fn key_combo(keys: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.key_combo(keys)? }
+    fn key_hold(key: str, down: bool) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.key_hold(key, down)? }
+    fn reset_input() -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.reset_input()? }
+    fn open_app(app_name: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.open_app(app_name)? }
+    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.focus_app(app_pid, window_id, app_name)? }
+    fn open_url(url: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.open_url(url)? }
+    fn ax_action(node_id: str, action: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.ax_action(node_id, action)? }
+    fn ax_set_value(node_id: str, value: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.ax_set_value(node_id, value)? }
+}
+
+test "positive permission cache skips repeat probes and invalidates on doctor, error and stop" {
+    let state = mock_state()
+    defer { std.sync.Shared.release_mutex(move state) }
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new(std.sync.Mutex.new(0))
+    defer { std.sync.Shared.release_mutex(move calls) }
+    let deny_observe: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new(std.sync.Mutex.new(false))
+    defer { std.sync.Shared.release_mutex(move deny_observe) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let session = std.sync.Shared.new(Session.with_options(.Normal, true))
+    defer { std.sync.Shared.release_with(move session) { move s => Session.close(move s) } }
+    let locks = std.sync.Shared.new(execution.DisplayLockTable.new())
+    defer { std.sync.Shared.release_with(move locks) { move l => execution.DisplayLockTable.close(move l) } }
+    let kill = std.sync.Shared.new(safety.KillSwitch.new())
+    defer { std.sync.Shared.release(move kill) }
+    let driver = std.sync.Shared.new(OverlayDriver.noop())
+    defer { provide { std.sys.SystemProcess } { release_driver(move driver) } }
+    provide {
+        execution.MockOsBackend(state),
+        CountingPerms(calls, deny_observe),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        SharedExchange(ServerConfig {}, session, locks, kill, events, driver, true),
+    } {
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/observe")).status == 200
+        assert calls.with_mutex { mut g => g } == 1
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/observe")).status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/capture")).status == 200
+        assert calls.with_mutex { mut g => g } == 1
+
+        state.with_mutex { mut g => g.permissions.screen_recording = false }
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/doctor")).status == 200
+        assert calls.with_mutex { mut g => g } == 2
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/capture")).status == 403
+        assert calls.with_mutex { mut g => g } == 3
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/capture")).status == 403
+        assert calls.with_mutex { mut g => g } == 4
+
+        state.with_mutex { mut g => g.permissions.screen_recording = true }
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/capture")).status == 200
+        assert calls.with_mutex { mut g => g } == 5
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/capture")).status == 200
+        assert calls.with_mutex { mut g => g } == 5
+
+        deny_observe.with_mutex { mut g => g = true }
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/observe")).status == 500
+        deny_observe.with_mutex { mut g => g = false }
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/observe")).status == 200
+        assert calls.with_mutex { mut g => g } == 6
+
+        assert posted("/v1/starfall/stop", "{}").status == 200
+        assert http.call_exchange(http.TestReq.get("/v1/starfall/observe")).status == 200
+        assert calls.with_mutex { mut g => g } == 7
+    }
+}
+
+priv const SHARED_DAEMON_BRIDGE: str = r#"#!/bin/sh
+if [ "$1" = "--rpc" ]; then echo rpc >> "$0.rpc"; exit 1; fi
+[ "$1" = "--daemon" ] || exit 64
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$0.log"
+  case "$request" in
+    *'"op":"permissions"'*) echo '{"accessibility":true,"screen_recording":true,"input_monitoring":true,"automation":true}' ;;
+    *'"op":"element_at"'*) echo '{"app_name":"Safari","window_title":"Login","role":"text_field","title":"Password","value":"secret","bounds":{"x":1,"y":2,"w":3,"h":4},"secure":true}' ;;
+    *'"op":"stop_stream"'*) echo '{"ok":true,"rung":"hid_coordinate","detail":"stopped"}' ;;
+    *) echo '{"ok":false,"error":"unknown_op"}' ;;
+  esac
+done
+"#
+
+priv fn exercise_live_bridge(
+    bridge: execution.PersistentBridge,
+    bin: str,
+    session: std.sync.Shared<Session>,
+    locks: std.sync.Shared<execution.DisplayLockTable>,
+    kill: std.sync.Shared<safety.KillSwitch>,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+    driver: std.sync.Shared<OverlayDriver>,
+) needs { std.sys.Fs, std.sys.Process } {
+    provide {
+        execution.NativeOsBackendOn(bridge, .Macos),
+        LiveBridge(bridge),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+    } {
+        session.with { s =>
+            let ans = cursor_answer(s, bin)
+            assert ans.status == 200
+            assert ans.body.contains("Safari") && ans.body.contains(r#""secure":true"#) && !ans.body.contains("secret")
+            kill.with { ks =>
+                let stopped = stop_session(s, ks, events, driver, true)
+                assert stopped.status == 200
+            }
+        }
+    }
+}
+
+test "live bridge serves cursor-context on shared daemon and sends stop_stream on stop" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = "/tmp/starfall-live-bridge-${std.sys.Process.pid()}-${std.sync.next_unique_id()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let bin = "${dir}/bridge.sh"
+        std.sys.Fs.write(bin, std.bytes.of_str(SHARED_DAEMON_BRIDGE))?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", bin.clone()]))?
+        let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+        defer { std.sync.Shared.release_mutex(move events) }
+        let session = std.sync.Shared.new(Session.with_options(.Normal, true))
+        defer { std.sync.Shared.release_with(move session) { move s => Session.close(move s) } }
+        let locks = std.sync.Shared.new(execution.DisplayLockTable.new())
+        defer { std.sync.Shared.release_with(move locks) { move l => execution.DisplayLockTable.close(move l) } }
+        let kill = std.sync.Shared.new(safety.KillSwitch.new())
+        defer { std.sync.Shared.release(move kill) }
+        let driver = std.sync.Shared.new(OverlayDriver.noop())
+        defer { release_driver(move driver) }
+        {
+            let bridge = execution.PersistentBridge.new(bin)
+            defer { execution.PersistentBridge.close(move bridge) }
+            exercise_live_bridge(bridge, bin, session, locks, kill, events, driver)
+        }
+        assert !std.sys.Fs.exists("${bin}.rpc")?
+        let log = std.sys.Fs.read_text("${bin}.log")?
+        assert log.contains(r#""op":"element_at""#)
+        assert log.contains(r#""op":"stop_stream""#)
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/rm", "-rf", dir]))?
     }
 }

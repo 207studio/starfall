@@ -1,5 +1,38 @@
 namespace server
 
+priv shareable service BridgeAccess {
+    fn has_bridge() -> bool
+    fn cursor_element() -> Result<execution.CursorElement, execution.OsError>
+    fn stop_stream()
+}
+
+priv layer NoBridge(): BridgeAccess {
+    fn has_bridge() -> bool { false }
+    fn cursor_element() -> Result<execution.CursorElement, execution.OsError> {
+        Result.Err(execution.OsError.Unsupported { detail: "no live bridge" })
+    }
+    fn stop_stream() {}
+}
+
+priv layer LiveBridge(bridge: execution.PersistentBridge): BridgeAccess needs { std.sys.Process } {
+    fn has_bridge() -> bool { true }
+    fn cursor_element() -> Result<execution.CursorElement, execution.OsError> {
+        try execution.PersistentBridge.cursor_element(bridge)
+    }
+    fn stop_stream() {
+        execution.PersistentBridge.stop_stream(bridge)
+    }
+}
+
+priv fn notify_macos_summon() needs { execution.OsBackend, std.sys.Process } {
+    if execution.OsBackend.platform() != protocol.Platform.Macos { return }
+    let cmd = std.sys.command("/usr/bin/notifyutil")
+    cmd.args = ["-p", "studio.207.starfall.summon"]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
 fn config_driver(config: ServerConfig) -> std.sync.Shared<OverlayDriver> {
     std.sync.Shared.new(OverlayDriver.from_bin(config.overlay_bin))
 }
@@ -154,7 +187,7 @@ fn approve_answer(
     kill_switch: safety.KillSwitch,
     driver: std.sync.Shared<OverlayDriver>,
     muted: bool,
-) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let decided = provide { OverlayForwarder(driver, muted) } { decide_run(session, body, config, locks, kill_switch) }
     match decided {
         .Ok(status) => {
@@ -173,7 +206,7 @@ fn respond_answer(
     kill_switch: safety.KillSwitch,
     driver: std.sync.Shared<OverlayDriver>,
     muted: bool,
-) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let resumed = provide { OverlayForwarder(driver, muted) } { respond_run(session, body, config, locks, kill_switch) }
     match resumed {
         .Ok(status) => answer(std.json.encode(RespondReply { ok: true, run_id: body.run_id.clone(), status: .Some(localized_status(status)) })),
@@ -224,7 +257,9 @@ fn settings_set_answer(session: Session, patch: SettingsPatch) -> Answer needs {
         if patch.restore_focus is .Some(enabled) { g.restore_focus = enabled }
     }
     if patch.cursor_speed is .Some(speed) {
-        let _ = try execution.OsBackend.set_cursor_speed(speed)
+        if (try execution.OsBackend.set_cursor_speed(speed)) is .Err(execution.OsError.PermissionDenied { .. }) {
+            invalidate_permissions(session)
+        }
     }
     settings_get_answer(session)
 }
@@ -255,13 +290,17 @@ fn undo_as_task_status(session: Session, mode: protocol.InputMode) -> protocol.T
     }
 }
 
-fn annotate_answer(driver: std.sync.Shared<OverlayDriver>, body: AnnotateBody, muted: bool) -> Answer needs { execution.OsBackend, runtime.EventSink, std.sys.Process } {
+fn annotate_answer(session: Session, driver: std.sync.Shared<OverlayDriver>, body: AnnotateBody, muted: bool) -> Answer needs { execution.OsBackend, runtime.EventSink, std.sys.Process } {
     let display = if body.display is .Some(rect) {
         rect
-    } else if (try execution.OsBackend.observe_tree()) is .Ok(tree) {
-        tree.display.bounds()
     } else {
-        protocol.Rect.new(0, 0, 1440, 900)
+        match try execution.OsBackend.observe_tree() {
+            .Ok(tree) => tree.display.bounds(),
+            .Err(e) => {
+                if e is .PermissionDenied { .. } { invalidate_permissions(session) }
+                protocol.Rect.new(0, 0, 1440, 900)
+            },
+        }
     }
     let command = protocol.OverlayCommand.Annotate { display: display, items: body.items.clone(), ttl_ms: body.ttl_ms }
     overlay_answer(driver, command, muted)
@@ -400,16 +439,33 @@ priv fn admit(element: execution.CursorElement) -> Result<execution.CursorElemen
 }
 
 priv fn visible_tree() -> Result<protocol.UiTreeSnapshot, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
-    try {
-        let tree = execution.OsBackend.observe_tree()?
-        if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
-            Result.Err(refusal(403, "보안 정책에 따라 이 화면에 접근할 수 없어요."))
-        } else {
-            let redacted = safety.redact_snapshot(tree)
-            Result.Ok(redacted.0.clone())
-        }
-    } catch {
-        _ => Result.Err(refusal(500, "화면을 읽지 못했어요. 화면 기록 권한을 확인해 주세요.")),
+    match try execution.OsBackend.observe_tree() {
+        .Ok(tree) => {
+            if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+                Result.Err(refusal(403, "보안 정책에 따라 이 화면에 접근할 수 없어요."))
+            } else {
+                let redacted = safety.redact_snapshot(tree)
+                Result.Ok(redacted.0.clone())
+            }
+        },
+        .Err(_) => Result.Err(refusal(500, "화면을 읽지 못했어요. 화면 기록 권한을 확인해 주세요.")),
+    }
+}
+
+priv fn visible_tree_for(session: Session) -> Result<protocol.UiTreeSnapshot, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
+    match try execution.OsBackend.observe_tree() {
+        .Ok(tree) => {
+            if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
+                Result.Err(refusal(403, "보안 정책에 따라 이 화면에 접근할 수 없어요."))
+            } else {
+                let redacted = safety.redact_snapshot(tree)
+                Result.Ok(redacted.0.clone())
+            }
+        },
+        .Err(e) => {
+            if e is .PermissionDenied { .. } { invalidate_permissions(session) }
+            Result.Err(refusal(500, "화면을 읽지 못했어요. 화면 기록 권한을 확인해 주세요."))
+        },
     }
 }
 
@@ -445,23 +501,28 @@ priv fn focused_element(tree: protocol.UiTreeSnapshot) -> execution.CursorElemen
     }
 }
 
-priv fn cursor_context(bridge_bin: str) -> Result<execution.CursorElement, Answer> needs { execution.OsBackend, execution.SurfacePolicy, std.sys.Process } {
-    if !bridge_bin.is_empty() {
-        let hovered: Option<execution.CursorElement> = try {
-            .Some(execution.query_cursor_element(bridge_bin)?)
-        } catch {
-            e => .None,
+priv fn cursor_context(session: Session, bridge_bin: str) -> Result<execution.CursorElement, Answer> needs { execution.OsBackend, execution.SurfacePolicy, BridgeAccess, std.sys.Process } {
+    if BridgeAccess.has_bridge() {
+        match BridgeAccess.cursor_element() {
+            .Ok(element) => return admit(element),
+            .Err(execution.OsError.PermissionDenied { .. }) => invalidate_permissions(session),
+            .Err(_) => {},
         }
-        if hovered is .Some(element) { return admit(element) }
+    } else if !bridge_bin.is_empty() {
+        match try execution.query_cursor_element(bridge_bin) {
+            .Ok(element) => return admit(element),
+            .Err(execution.OsError.PermissionDenied { .. }) => invalidate_permissions(session),
+            .Err(_) => {},
+        }
     }
-    match visible_tree() {
+    match visible_tree_for(session) {
         .Ok(tree) => Result.Ok(focused_element(tree)),
         .Err(refused) => Result.Err(refused),
     }
 }
 
-fn cursor_answer(bridge_bin: str) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, std.sys.Process } {
-    match cursor_context(bridge_bin) {
+fn cursor_answer(session: Session, bridge_bin: str) -> Answer needs { execution.OsBackend, execution.SurfacePolicy, BridgeAccess, std.sys.Process } {
+    match cursor_context(session, bridge_bin) {
         .Ok(element) => answer(std.json.encode(element)),
         .Err(refused) => refused,
     }
@@ -593,16 +654,16 @@ priv fn selection_answer(tree: protocol.UiTreeSnapshot, targets: Vec<SelectedTar
     }))
 }
 
-fn question_answer(text: str, context: Option<execution.CursorElement>, area: Option<protocol.Rect>, targets: Vec<SelectedTarget>) -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
+fn question_answer(session: Session, text: str, context: Option<execution.CursorElement>, area: Option<protocol.Rect>, targets: Vec<SelectedTarget>) -> Answer needs { execution.OsBackend, execution.SurfacePolicy } {
     if !targets.is_empty() {
-        return match visible_tree() {
+        return match visible_tree_for(session) {
             .Ok(tree) => selection_answer(tree, targets),
             .Err(refused) => refused,
         }
     }
     if area is .Some(rect) {
         if rect.w > 0 && rect.h > 0 {
-            match visible_tree() {
+            match visible_tree_for(session) {
                 .Ok(tree) => {
                     let labels = region_labels(tree, rect)
                     let element = execution.CursorElement {
@@ -634,7 +695,7 @@ fn question_answer(text: str, context: Option<execution.CursorElement>, area: Op
     let grounded: Result<execution.CursorElement, Answer> = if pointed is .Some(element) {
         admit(element)
     } else {
-        match visible_tree() {
+        match visible_tree_for(session) {
             .Ok(tree) => {
                 labels = visible_labels(tree)
                 Result.Ok(focused_element(tree))
@@ -709,28 +770,25 @@ priv fn guide_target(text: str, tree: protocol.UiTreeSnapshot) -> Vec<protocol.G
     [protocol.GuideStep { index: 0, total: 1, rect: node.bounds, title: node.title.clone(), hint: "여기를 눌러 보세요." }]
 }
 
-fn ask_request(text: str, area: Option<protocol.Rect>, targets: Vec<SelectedTarget>) -> Result<protocol.TaskRunRequest, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
-    let mode = classify_auto_mode(text)
-    let steps: Vec<protocol.GuideStep> = []
-    if mode == protocol.InputMode.Guide {
-        match visible_tree() {
-            .Ok(tree) => steps = guide_target(text, tree),
-            .Err(refused) => return Result.Err(refused),
+priv fn guide_steps_for(text: str, tree: protocol.UiTreeSnapshot, area: Option<protocol.Rect>, targets: Vec<SelectedTarget>) -> Vec<protocol.GuideStep> {
+    let steps = guide_target(text, tree)
+    if steps.is_empty() && !targets.is_empty() {
+        let first = targets[0].clone()
+        if first.bounds.w > 0 && first.bounds.h > 0 {
+            steps.push(protocol.GuideStep { index: 0, total: 1, rect: first.bounds, title: target_title(first), hint: "선택한 대상을 확인해 주세요." })
         }
-        if steps.is_empty() && !targets.is_empty() {
-            let first = targets[0].clone()
-            if first.bounds.w > 0 && first.bounds.h > 0 {
-                steps.push(protocol.GuideStep { index: 0, total: 1, rect: first.bounds, title: target_title(first), hint: "선택한 대상을 확인해 주세요." })
-            }
-        }
-        if steps.is_empty() {
-            if area is .Some(rect) {
-                if rect.w > 0 && rect.h > 0 {
-                    steps.push(protocol.GuideStep { index: 0, total: 1, rect: rect, title: "선택한 영역", hint: "지정한 영역을 확인해 주세요." })
-                }
+    }
+    if steps.is_empty() {
+        if area is .Some(rect) {
+            if rect.w > 0 && rect.h > 0 {
+                steps.push(protocol.GuideStep { index: 0, total: 1, rect: rect, title: "선택한 영역", hint: "지정한 영역을 확인해 주세요." })
             }
         }
     }
+    steps
+}
+
+priv fn finish_ask_request(text: str, mode: protocol.InputMode, area: Option<protocol.Rect>, targets: Vec<SelectedTarget>, steps: Vec<protocol.GuideStep>) -> protocol.TaskRunRequest {
     let goal = if !targets.is_empty() {
         let lines: Vec<str> = []
         for target in targets { lines.push(target_line(target)) }
@@ -754,14 +812,37 @@ fn ask_request(text: str, area: Option<protocol.Rect>, targets: Vec<SelectedTarg
             })
         }
     }
-    Result.Ok(protocol.TaskRunRequest {
+    protocol.TaskRunRequest {
         selected: selected,
         goal: goal,
         mode: mode,
         allow_reflex: true,
         allow_skill_cache: true,
-        guide_steps: steps,
-    })
+        guide_steps: steps.clone(),
+    }
+}
+
+fn ask_request_for(session: Session, text: str, mode: protocol.InputMode, area: Option<protocol.Rect>, targets: Vec<SelectedTarget>) -> Result<protocol.TaskRunRequest, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
+    let steps: Vec<protocol.GuideStep> = []
+    if mode == protocol.InputMode.Guide {
+        match visible_tree_for(session) {
+            .Ok(tree) => steps = guide_steps_for(text, tree, area, targets),
+            .Err(refused) => return Result.Err(refused),
+        }
+    }
+    Result.Ok(finish_ask_request(text, mode, area, targets, steps))
+}
+
+fn ask_request(text: str, area: Option<protocol.Rect>, targets: Vec<SelectedTarget>) -> Result<protocol.TaskRunRequest, Answer> needs { execution.OsBackend, execution.SurfacePolicy } {
+    let mode = classify_auto_mode(text)
+    let steps: Vec<protocol.GuideStep> = []
+    if mode == protocol.InputMode.Guide {
+        match visible_tree() {
+            .Ok(tree) => steps = guide_steps_for(text, tree, area, targets),
+            .Err(refused) => return Result.Err(refused),
+        }
+    }
+    Result.Ok(finish_ask_request(text, mode, area, targets, steps))
 }
 
 priv fn auth_message(text: str) -> bool {
@@ -824,8 +905,23 @@ struct PermissionRefusal {
     fallback: str,
 }
 
-fn permission_refusal(acting: bool, needs_screen: bool) -> Option<Answer> needs { execution.OsBackend } {
-    let permissions = execution.OsBackend.permissions()
+fn update_permissions(session: Session, permissions: protocol.PermissionState) {
+    session.perms_ok.with { mut g =>
+        g.accessibility = permissions.accessibility
+        g.screen_recording = permissions.screen_recording
+        g.automation = permissions.automation
+    }
+}
+
+fn invalidate_permissions(session: Session) {
+    session.perms_ok.with { mut g =>
+        g.accessibility = false
+        g.screen_recording = false
+        g.automation = false
+    }
+}
+
+priv fn refusal_from_permissions(permissions: protocol.PermissionState, acting: bool, needs_screen: bool) -> Option<Answer> {
     let missing = if !permissions.accessibility { "accessibility" }
         else if needs_screen && !permissions.screen_recording { "screen_recording" }
         else if acting && !permissions.automation { "automation" }
@@ -839,4 +935,18 @@ fn permission_refusal(acting: bool, needs_screen: bool) -> Option<Answer> needs 
         fallback: fallback.clone(),
     }
     .Some(Answer { status: 403, body: std.json.encode(detail) })
+}
+
+fn permission_refusal_for(session: Session, acting: bool, needs_screen: bool) -> Option<Answer> needs { execution.OsBackend } {
+    if session.cache_perms {
+        let covered = session.perms_ok.with { mut g =>
+            g.accessibility && (!needs_screen || g.screen_recording) && (!acting || g.automation)
+        }
+        if covered { return .None }
+    }
+    let permissions = execution.OsBackend.permissions()
+    if session.cache_perms {
+        update_permissions(session, permissions)
+    }
+    refusal_from_permissions(permissions, acting, needs_screen)
 }

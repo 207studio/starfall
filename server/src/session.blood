@@ -15,6 +15,20 @@ struct RouteState {
     runs: u64,
 }
 
+struct CachedPerms {
+    accessibility: bool = false,
+    screen_recording: bool = false,
+    automation: bool = false,
+}
+
+struct EventCache {
+    gen: u64 = 0,
+    cached_gen: u64 = 0,
+    cached_len: u64 = 0,
+    cached_json: str = "[]",
+    valid: bool = false,
+}
+
 pub struct Session {
     summons: std.sync.Atomic<u64>,
     state: std.sync.Mutex<RouteState>,
@@ -25,6 +39,9 @@ pub struct Session {
     steering: runtime.SteeringQueue,
     journal: runtime.ActionJournal,
     repro: std.sync.Mutex<Vec<protocol.ReproEvent>>,
+    perms_ok: std.sync.Mutex<CachedPerms>,
+    cache_perms: bool = false,
+    event_cache: std.sync.Mutex<EventCache>,
 }
 
 pub fn Session.new() -> Session {
@@ -35,7 +52,7 @@ fn config_session(config: ServerConfig) -> Session {
     Session.with_cursor_speed(config.cursor_speed)
 }
 
-pub fn Session.with_cursor_speed(speed: protocol.CursorSpeed) -> Session {
+fn Session.with_options(speed: protocol.CursorSpeed, cache_perms: bool) -> Session {
     Session {
         summons: std.sync.Atomic.new(0),
         state: std.sync.Mutex.new(RouteState {
@@ -52,15 +69,24 @@ pub fn Session.with_cursor_speed(speed: protocol.CursorSpeed) -> Session {
         steering: runtime.SteeringQueue.new(),
         journal: runtime.ActionJournal.new(),
         repro: std.sync.Mutex.new([]),
+        perms_ok: std.sync.Mutex.new(CachedPerms {}),
+        cache_perms: cache_perms,
+        event_cache: std.sync.Mutex.new(EventCache {}),
     }
 }
 
+pub fn Session.with_cursor_speed(speed: protocol.CursorSpeed) -> Session {
+    Session.with_options(speed, false)
+}
+
 pub fn Session.close(move session: Session) {
-    let Session { summons, state, shield, suspensions, approvals, broker, steering, journal, repro } = move session
+    let Session { summons, state, shield, suspensions, approvals, broker, steering, journal, repro, perms_ok, cache_perms: _, event_cache } = move session
     let _ = std.sync.Atomic.into_inner(move summons)
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move shield)
     let _ = std.sync.Mutex.into_inner(move repro)
+    let _ = std.sync.Mutex.into_inner(move perms_ok)
+    let _ = std.sync.Mutex.into_inner(move event_cache)
     runtime.SuspensionStore.close(move suspensions)
     runtime.ApprovalQueue.close(move approvals)
     runtime.HumanInputBroker.close(move broker)
@@ -95,22 +121,25 @@ fn cache_snapshot(session: Session, config: ServerConfig) -> runtime.SkillCache 
 fn merge_promoted(
     session: Session,
     config: ServerConfig,
-    goal: str,
-    before: runtime.SkillCache,
-    after: runtime.SkillCache,
-    receipts: Vec<protocol.StepReceipt>,
+    mut cache: runtime.SkillCache,
 ) needs { std.sys.Fs } {
-    for receipt in receipts {
-        if after.lookup(receipt.target_app, goal) is .Some(entry) {
-            let known: u64 = if before.lookup(receipt.target_app, goal) is .Some(old) { old.hits } else { 0 }
-            if entry.hits != known {
-                session.state.with { mut g =>
-                    g.cache.promote_signed(entry.app_name, entry.goal, entry.actions, entry.signatures)
-                    save_cache(g.cache, config.skill_cache_path)
-                }
-                return
-            }
+    let .Some(entry) = runtime.SkillCache.take_promoted(mut cache) else { return }
+    let snapshot: Option<runtime.SkillCache> = session.state.with { mut g =>
+        g.cache.promote_signed(entry.app_name, entry.goal, entry.actions, entry.signatures)
+        if config.skill_cache_path.is_empty() {
+            Option.None
+        } else {
+            Option.Some(g.cache.clone())
         }
+    }
+    if snapshot is .Some(to_save) {
+        save_cache(to_save, config.skill_cache_path)
+    }
+}
+
+priv fn maybe_invalidate_status(session: Session, status: protocol.TaskRunStatus) {
+    if status.state == .Failed && (status.summary.contains("PermissionDenied") || status.summary.contains("permission_denied") || status.summary.contains("permission denied")) {
+        invalidate_permissions(session)
     }
 }
 
@@ -172,8 +201,14 @@ fn record_repro_status(session: Session, status: protocol.TaskRunStatus) needs {
 }
 
 fn repro_snapshot(session: Session) -> Result<protocol.ReproPacket, Answer> needs { execution.OsBackend, execution.SurfacePolicy, std.sys.Clock } {
-    let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
-    let .Ok(tree) = observed else { return Result.Err(refusal(500, "observe failed")) }
+    let observed = try execution.OsBackend.observe_tree()
+    let tree = match move observed {
+        .Ok(t) => move t,
+        .Err(e) => {
+            if e is .PermissionDenied { .. } { invalidate_permissions(session) }
+            return Result.Err(refusal(500, "observe failed"))
+        },
+    }
     if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
         return Result.Err(refusal_coded(403, "surface_denied", "surface denied by policy"))
     }
@@ -217,11 +252,11 @@ fn start_run(
     }
     let stamp = std.sys.Clock.now()
     let run_id = "${prefix}-${stamp}-${number}"
-    let before = cache_snapshot(session, config)
-    let cache = before.clone()
+    let cache = cache_snapshot(session, config)
     kill_switch.reset()
     let status = runtime.run_task_full(req, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions, session.steering, session.journal)
-    merge_promoted(session, config, req.goal, before, cache, status.receipts)
+    merge_promoted(session, config, mut cache)
+    maybe_invalidate_status(session, status)
     record_repro_status(session, status)
     status
 }
@@ -234,10 +269,10 @@ fn resume_run(
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
-    let before = cache_snapshot(session, config)
-    let cache = before.clone()
+    let cache = cache_snapshot(session, config)
     let status = runtime.resume_task_full(cont, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions, session.steering, session.journal)
-    merge_promoted(session, config, cont.req.goal, before, cache, status.receipts)
+    merge_promoted(session, config, mut cache)
+    maybe_invalidate_status(session, status)
     record_repro_status(session, status_since(status, cont.receipts.len()))
     status
 }
@@ -254,22 +289,24 @@ fn decide_run(
     config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-) -> Result<protocol.TaskRunStatus, Answer> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+) -> Result<protocol.TaskRunStatus, Answer> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs } {
     if session.approvals.get(body.run_id).is_none() { return Result.Err(refusal_coded(404, "not_found", "no pending approval for run")) }
     if body.approve {
-        if permission_refusal(true, false) is .Some(denied) { return Result.Err(denied) }
+        if permission_refusal_for(session, true, false) is .Some(denied) { return Result.Err(denied) }
     }
     let .Some(pending) = session.approvals.take(body.run_id) else { return Result.Err(refusal_coded(404, "not_found", "no pending approval for run")) }
+    defer { BridgeAccess.stop_stream() }
     drop_prompt(session.broker, body.run_id)
     let saved = session.suspensions.take(body.run_id)
     let original = if saved is .Some(cont) { cont.req.mode } else { protocol.InputMode.Drive }
     let mode = body.mode ?? original
     let status = if body.approve {
-        runtime.execute_approved(pending, mode, locks, kill_switch, dispatch_shield(session))
+        runtime.execute_approved_with_journal(pending, mode, locks, kill_switch, dispatch_shield(session), session.journal)
     } else {
         runtime.reject_approval(pending)
     }
     status.mode = mode
+    maybe_invalidate_status(session, status)
     record_repro_status(session, status_since(status, pending.receipts.len()))
     if !pending.terminal && body.approve && status.state == .Completed && mode != .DryRun {
         if saved is .Some(cont) {
@@ -292,11 +329,12 @@ fn respond_run(
     config: ServerConfig,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
-) -> Result<protocol.TaskRunStatus, Answer> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
+) -> Result<protocol.TaskRunStatus, Answer> needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs } {
     if session.approvals.get(body.run_id).is_some() { return Result.Err(refusal_coded(409, "waiting_approval", "run is waiting for approval")) }
     if !session.broker.respond(body.run_id, body.answer) { return Result.Err(refusal_coded(404, "not_found", "no pending question for run")) }
     let reply = session.broker.take_response(body.run_id) ?? body.answer.clone()
     let .Some(cont) = session.suspensions.take(body.run_id) else { return Result.Err(refusal_coded(404, "not_found", "no pending question for run")) }
+    defer { BridgeAccess.stop_stream() }
     cont.next_step = cont.next_step + 1
     cont.history.push("User answered: ${reply}")
     Result.Ok(resume_run(session, cont, body.run_id, config, locks, kill_switch))

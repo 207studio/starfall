@@ -1,7 +1,7 @@
 namespace server
 
-priv const EVENTS_KEPT: u64 = 500
 priv const EVENTS_RECENT: u64 = 200
+priv const EVENTS_TRIM_AT: u64 = EVENTS_RECENT * 2
 
 priv const APPROVALS_ROUTE: u32 = 14
 priv const APPROVE_ROUTE: u32 = 15
@@ -43,6 +43,25 @@ priv const JS_ROUTE: u32 = 13
 struct ModeBody {
     mode: Option<protocol.InputMode> = Option.None,
     cursor_speed: Option<protocol.CursorSpeed> = Option.None,
+}
+
+@derive(std.Json)
+priv struct RunBody {
+    selected: Vec<protocol.SelectedElement> = [],
+    goal: str,
+    mode: Option<protocol.InputMode> = Option.None,
+    max_steps: u32 = 30,
+    allow_reflex: bool = true,
+    allow_skill_cache: bool = true,
+    engine_id: Option<str> = Option.None,
+    target_app: Option<str> = Option.None,
+    guide_steps: Vec<protocol.GuideStep> = [],
+    vision: bool = false,
+    non_interactive: bool = false,
+    scripted_actions: Vec<protocol.ActionCommand> = [],
+    screenshot_dir: str = "",
+    cursor_speed: Option<protocol.CursorSpeed> = Option.None,
+    restore_focus: bool = false,
 }
 
 priv fn overlay_ready(bin: str) -> bool needs { std.sys.Fs } {
@@ -92,13 +111,43 @@ priv fn mode_of(req: http.Request) -> Option<ModeBody> {
 }
 
 priv fn run_request(req: http.Request, session: Session) -> Option<protocol.TaskRunRequest> {
-    let .Some(probe) = mode_of(req) else { return .None }
     try {
-        let request = std.json.decode_bytes<protocol.TaskRunRequest>(req.body_bytes())?
+        let body = std.json.decode_bytes<RunBody>(req.body_bytes())?
         let defaults = session.state.with { mut g => (g.mode, g.cursor_speed) }
-        if probe.mode.is_none() { request.mode = defaults.0 }
-        if probe.cursor_speed.is_none() { request.cursor_speed = defaults.1 }
-        .Some(request)
+        let RunBody {
+            selected,
+            goal,
+            mode,
+            max_steps,
+            allow_reflex,
+            allow_skill_cache,
+            engine_id,
+            target_app,
+            guide_steps,
+            vision,
+            non_interactive,
+            scripted_actions,
+            screenshot_dir,
+            cursor_speed,
+            restore_focus,
+        } = move body
+        .Some(protocol.TaskRunRequest {
+            selected: selected,
+            goal: goal,
+            mode: mode ?? defaults.0,
+            max_steps: max_steps,
+            allow_reflex: allow_reflex,
+            allow_skill_cache: allow_skill_cache,
+            engine_id: engine_id,
+            target_app: target_app,
+            guide_steps: guide_steps,
+            vision: vision,
+            non_interactive: non_interactive,
+            scripted_actions: scripted_actions,
+            screenshot_dir: screenshot_dir,
+            cursor_speed: cursor_speed ?? defaults.1,
+            restore_focus: restore_focus,
+        })
     } catch {
         std.json.Bad { .. } => .None,
     }
@@ -113,16 +162,12 @@ priv fn peer_request(req: http.Request) -> Option<PeerSendRequest> {
 }
 
 priv fn test_body(req: http.Request, fallback: protocol.InputMode) -> Option<protocol.TaskRunRequest> {
-    let .Some(probe) = mode_of(req) else { return .None }
-    let body: Option<std.json.Value> = try {
-        .Some(std.json.Value.parse_bytes(req.body_bytes())?)
+    try {
+        let parsed = std.json.decode_bytes<TestBody>(req.body_bytes())?
+        .Some(test_body_to_request(move parsed, fallback))
     } catch {
         std.json.Bad { .. } => .None,
     }
-    let .Some(value) = body else { return .None }
-    let .Some(request) = test_request(value) else { return .None }
-    if probe.mode.is_none() { request.mode = fallback }
-    .Some(request)
 }
 
 priv fn query_value(query: str, key: str) -> Option<str> fails { std.Malformed } {
@@ -149,22 +194,60 @@ priv fn peer_query(req: http.Request) -> Option<PeerQuery> {
     }
 }
 
+priv layer CachingEventSink(
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+    session: Session,
+): runtime.EventSink needs { runtime.EventSink } {
+    fn emit(event: protocol.SessionEvent) {
+        runtime.EventSink.emit(event)
+        events.with_mutex { mut g =>
+            let count = g.len()
+            if count >= EVENTS_TRIM_AT {
+                g = g.slice(count - EVENTS_RECENT, count)
+            }
+        }
+        session.event_cache.with { mut c => c.gen = c.gen + 1 }
+    }
+}
+
 priv fn trim_events(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>) {
     events.with_mutex { mut g =>
         let count = g.len()
-        if count > EVENTS_KEPT {
+        if count >= EVENTS_TRIM_AT {
             g = g.slice(count - EVENTS_RECENT, count)
         }
     }
 }
 
-priv fn recent_events(events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>) -> str {
-    let recent = events.with_mutex { mut g =>
+priv fn recent_events_cached(
+    session: Session,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+) -> str {
+    let cur_len = events.with_mutex { mut g => g.len() }
+    let hit: Option<str> = session.event_cache.with { mut c =>
+        if c.valid && c.cached_gen == c.gen && c.cached_len == cur_len {
+            Option.Some(c.cached_json.clone())
+        } else {
+            Option.None
+        }
+    }
+    if move hit is .Some(cached) { return cached }
+    let start_gen = session.event_cache.with { mut c => c.gen }
+    let (recent, snap_len) = events.with_mutex { mut g =>
         let count = g.len()
         let from: u64 = if count > EVENTS_RECENT { count - EVENTS_RECENT } else { 0 }
-        g.slice(from, count)
+        (g.slice(from, count), count)
     }
-    std.json.encode(recent)
+    let encoded = std.json.encode(recent)
+    session.event_cache.with { mut c =>
+        if c.gen == start_gen {
+            c.cached_gen = start_gen
+            c.cached_len = snap_len
+            c.cached_json = encoded.clone()
+            c.valid = true
+        }
+    }
+    encoded
 }
 
 priv fn launch(
@@ -176,7 +259,8 @@ priv fn launch(
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
     driver: std.sync.Shared<OverlayDriver>,
     muted: bool,
-) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    defer { BridgeAccess.stop_stream() }
     let status = provide { OverlayForwarder(driver, muted) } { start_run(session, req, "run", config, locks, kill_switch) }
     trim_events(events)
     status
@@ -199,6 +283,22 @@ priv fn mutates(route: u32) -> bool {
     }
 }
 
+fn stop_session(
+    session: Session,
+    kill_switch: safety.KillSwitch,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+    driver: std.sync.Shared<OverlayDriver>,
+    muted: bool,
+) -> Answer needs { execution.ReceiptSink, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Process } {
+    kill_switch.trip()
+    cancel_pending(session)
+    invalidate_permissions(session)
+    BridgeAccess.stop_stream()
+    let _ = overlay_answer(driver, protocol.OverlayCommand.ClearAnnotations, muted)
+    trim_events(events)
+    answer(r#"{"ok":true,"stopped":true}"#)
+}
+
 priv fn dispatch(
     mut req: http.Request,
     config: ServerConfig,
@@ -208,7 +308,22 @@ priv fn dispatch(
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
     driver: std.sync.Shared<OverlayDriver>,
     muted: bool,
-) -> http.Outcome needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+) -> http.Outcome needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    provide { CachingEventSink(events, session) } {
+        dispatch_inner(mut req, config, session, locks, kill_switch, events, driver, muted)
+    }
+}
+
+priv fn dispatch_inner(
+    mut req: http.Request,
+    config: ServerConfig,
+    session: Session,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+    driver: std.sync.Shared<OverlayDriver>,
+    muted: bool,
+) -> http.Outcome needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if !request_allowed(req, config) {
         return http.Outcome.Reply(reply_json(refusal_coded(403, "origin_denied", "이 컴퓨터에서 보낸 요청만 허용돼요.")))
     }
@@ -220,7 +335,7 @@ priv fn dispatch(
         return http.Outcome.Reply(reply_json(refusal_coded(403, "auth_required", "제어 권한이 없는 요청이에요.")))
     }
     if route == OBSERVE_ROUTE || route == CURSOR_ROUTE || route == REPRO_ROUTE {
-        if permission_refusal(false, false) is .Some(denied) {
+        if permission_refusal_for(session, false, false) is .Some(denied) {
             return http.Outcome.Reply(reply_json(denied))
         }
     }
@@ -229,14 +344,14 @@ priv fn dispatch(
             let release = std.json.encode(VERSION.clone())
             reply_json(answer("{\"ok\":true,\"version\":${release}}"))
         },
-        DOCTOR_ROUTE => reply_json(doctor_answer(overlay_ready(config.overlay_bin))),
-        OBSERVE_ROUTE => reply_json(observe_answer()),
+        DOCTOR_ROUTE => reply_json(doctor_answer_for(session, overlay_ready(config.overlay_bin))),
+        OBSERVE_ROUTE => reply_json(observe_answer_for(session)),
         RUN_ROUTE => {
             if run_request(req, session) is .Some(request) {
                 if request.goal.trim().is_empty() && request.guide_steps.is_empty() {
                     return http.Outcome.Reply(reply_json(refusal(400, "작업 내용을 입력해 주세요.")))
                 }
-                if permission_refusal(request.mode == .Drive || request.mode == .Background, false) is .Some(denied) {
+                if permission_refusal_for(session, request.mode == .Drive || request.mode == .Background, false) is .Some(denied) {
                     return http.Outcome.Reply(reply_json(denied))
                 }
                 if perception.is_undo_command(request.goal) {
@@ -252,13 +367,7 @@ priv fn dispatch(
                 reply_json(refusal(400, "실행 요청 형식을 확인해 주세요."))
             }
         },
-        STOP_ROUTE => {
-            kill_switch.trip()
-            cancel_pending(session)
-            let _ = overlay_answer(driver, protocol.OverlayCommand.ClearAnnotations, muted)
-            trim_events(events)
-            reply_json(answer(r#"{"ok":true,"stopped":true}"#))
-        },
+        STOP_ROUTE => reply_json(stop_session(session, kill_switch, events, driver, muted)),
         STEER_ROUTE => {
             if steer_body(req) is .Some(body) {
                 reply_json(steer_answer(session, body))
@@ -276,7 +385,7 @@ priv fn dispatch(
         },
         ANNOTATE_ROUTE => {
             if annotate_body(req) is .Some(body) {
-                let out = annotate_answer(driver, body, muted)
+                let out = annotate_answer(session, driver, body, muted)
                 trim_events(events)
                 reply_json(out)
             } else {
@@ -285,7 +394,7 @@ priv fn dispatch(
         },
         UNDO_STATUS_ROUTE => reply_json(undo_status_answer(session)),
         UNDO_ROUTE => {
-            if permission_refusal(true, false) is .Some(denied) {
+            if permission_refusal_for(session, true, false) is .Some(denied) {
                 return http.Outcome.Reply(reply_json(denied))
             }
             let out = undo_run_answer(session)
@@ -302,7 +411,7 @@ priv fn dispatch(
                 reply_json(refusal(400, "mode is required"))
             }
         },
-        EVENTS_ROUTE => reply_json(answer(recent_events(events))),
+        EVENTS_ROUTE => reply_json(answer(recent_events_cached(session, events))),
         PEERS_ROUTE => {
             if peer_query(req) is .Some(query) {
                 reply_json(peer_query_answer(query))
@@ -310,7 +419,7 @@ priv fn dispatch(
                 reply_json(refusal(400, "invalid peers query"))
             }
         },
-        CAPTURE_ROUTE => reply_json(capture_answer()),
+        CAPTURE_ROUTE => reply_json(capture_answer_for(session)),
         REPRO_ROUTE => {
             match repro_snapshot(session) {
                 .Ok(packet) => reply_json(answer(std.json.encode(packet))),
@@ -330,7 +439,7 @@ priv fn dispatch(
                 if request.goal.trim().is_empty() && request.scripted_actions.is_empty() {
                     return http.Outcome.Reply(reply_json(refusal(400, "scripted_actions or goal is required")))
                 }
-                if permission_refusal(request.mode == .Drive || request.mode == .Background, false) is .Some(denied) {
+                if permission_refusal_for(session, request.mode == .Drive || request.mode == .Background, false) is .Some(denied) {
                     return http.Outcome.Reply(reply_json(denied))
                 }
                 reply_json(answer(std.json.encode(launch(request, config, session, locks, kill_switch, events, driver, muted))))
@@ -366,7 +475,10 @@ priv fn dispatch(
         },
         OVERLAY_ROUTE => {
             if overlay_command(req) is .Some(command) {
-                if command is .Summon { let _ = session.summons.fetch_add(1, .Relaxed) }
+                if command is .Summon {
+                    let _ = session.summons.fetch_add(1, .Relaxed)
+                    notify_macos_summon()
+                }
                 let out = overlay_answer(driver, command, muted)
                 trim_events(events)
                 reply_json(out)
@@ -386,7 +498,7 @@ priv fn dispatch(
                 reply_json(refusal(400, "invalid audio toggle"))
             }
         },
-        CURSOR_ROUTE => reply_json(cursor_answer(config.bridge_bin)),
+        CURSOR_ROUTE => reply_json(cursor_answer(session, config.bridge_bin)),
         ASK_ROUTE => {
             if ask_body(req) is .Some(body) {
                 let text = (body.text ?? body.goal ?? "").trim().clone()
@@ -394,24 +506,27 @@ priv fn dispatch(
                     reply_json(refusal(400, "질문이나 작업 내용을 입력해 주세요."))
                 } else if denied_targets(body.targets) {
                     reply_json(refusal_coded(403, "surface_denied", "보안 정책에 따라 이 화면에 접근할 수 없어요."))
-                } else if permission_refusal(classify_auto_mode(text) == .Drive, false) is .Some(denied) {
-                    reply_json(denied)
-                } else if is_screen_question(text) {
-                    reply_json(question_answer(text, body.context, body.r#region, body.targets))
-                } else if perception.is_undo_command(text) {
-                    let status = undo_as_task_status(session, .Drive)
-                    trim_events(events)
-                    reply_json(answer(std.json.encode(localized_status(status))))
                 } else {
-                    match ask_request(text, body.r#region, body.targets) {
-                        .Ok(request) => {
-                            let defaults = session.state.with { mut g => (g.cursor_speed, g.restore_focus) }
-                            request.cursor_speed = defaults.0
-                            if defaults.1 && request.target_app.is_some() { request.restore_focus = true }
-                            let status = launch(request, config, session, locks, kill_switch, events, driver, muted)
-                            reply_json(answer(std.json.encode(guide_summary(localized_status(status), request.guide_steps))))
-                        },
-                        .Err(refused) => reply_json(refused),
+                    let mode = classify_auto_mode(text)
+                    if permission_refusal_for(session, mode == .Drive, false) is .Some(denied) {
+                        reply_json(denied)
+                    } else if mode == protocol.InputMode.DryRun {
+                        reply_json(question_answer(session, text, body.context, body.r#region, body.targets))
+                    } else if perception.is_undo_command(text) {
+                        let status = undo_as_task_status(session, .Drive)
+                        trim_events(events)
+                        reply_json(answer(std.json.encode(localized_status(status))))
+                    } else {
+                        match ask_request_for(session, text, mode, body.r#region, body.targets) {
+                            .Ok(request) => {
+                                let defaults = session.state.with { mut g => (g.cursor_speed, g.restore_focus) }
+                                request.cursor_speed = defaults.0
+                                if defaults.1 && request.target_app.is_some() { request.restore_focus = true }
+                                let status = launch(request, config, session, locks, kill_switch, events, driver, muted)
+                                reply_json(answer(std.json.encode(guide_summary(localized_status(status), request.guide_steps))))
+                            },
+                            .Err(refused) => reply_json(refused),
+                        }
                     }
                 }
             } else {
@@ -427,16 +542,16 @@ priv fn dispatch(
     http.Outcome.Reply(response)
 }
 
-priv fn register_live(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+priv fn register_live(mut b: http.RouterBuilder, blocking: http.BodyPlan) fails { http.RouteConflict } {
     b.add(.Post, "/v1/starfall/steer", STEER_ROUTE)?
     b.add(.Get, "/v1/starfall/settings", SETTINGS_GET_ROUTE)?
-    b.add(.Post, "/v1/starfall/settings", SETTINGS_SET_ROUTE)?
-    b.add(.Post, "/v1/starfall/annotate", ANNOTATE_ROUTE)?
+    b.add_with_plan(.Post, "/v1/starfall/settings", SETTINGS_SET_ROUTE, blocking)?
+    b.add_with_plan(.Post, "/v1/starfall/annotate", ANNOTATE_ROUTE, blocking)?
     b.add(.Get, "/v1/starfall/undo", UNDO_STATUS_ROUTE)?
 }
 
 priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    register_live(mut b)?
+    register_live(mut b, http.BodyPlan.Buffer {})?
     b.add(.Post, "/v1/starfall/undo", UNDO_ROUTE)?
     for base in [0u32, VERSIONED] {
         let prefix = if base == 0 { "" } else { "/v1/starfall" }
@@ -475,6 +590,7 @@ pub layer StarfallRoutes(
     move kill_switch: safety.KillSwitch,
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
 ): http.Exchange needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let muted: bool = overlay_disabled()
     let driver: std.sync.Shared<OverlayDriver> = config_driver(config)
     defer { release_driver(move driver) }
     let session: Session = config_session(config)
@@ -486,7 +602,9 @@ pub layer StarfallRoutes(
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        dispatch(mut req, config, session, locks, kill_switch, events, driver, overlay_disabled())
+        provide { NoBridge() } {
+            dispatch(mut req, config, session, locks, kill_switch, events, driver, muted)
+        }
     }
 }
 
@@ -497,6 +615,7 @@ pub layer StarfallDrivenRoutes(
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
     driver: std.sync.Shared<OverlayDriver>,
 ): http.Exchange needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let muted: bool = overlay_disabled()
     let session: Session = config_session(config)
     defer { Session.close(move session) }
     defer { execution.DisplayLockTable.close(move locks) }
@@ -506,13 +625,15 @@ pub layer StarfallDrivenRoutes(
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        dispatch(mut req, config, session, locks, kill_switch, events, driver, overlay_disabled())
+        provide { NoBridge() } {
+            dispatch(mut req, config, session, locks, kill_switch, events, driver, muted)
+        }
     }
 }
 
 priv fn register_worker(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    register_live(mut b)?
     let worker = http.BodyPlan.Worker {}
+    register_live(mut b, worker)?
     b.add_with_plan(.Post, "/v1/starfall/undo", UNDO_ROUTE, worker)?
     for base in [0u32, VERSIONED] {
         let prefix = if base == 0 { "" } else { "/v1/starfall" }
@@ -524,14 +645,14 @@ priv fn register_worker(mut b: http.RouterBuilder) fails { http.RouteConflict } 
         b.add(.Post, "${prefix}/mode", base + MODE_ROUTE)?
         b.add(.Get, "${prefix}/events", base + EVENTS_ROUTE)?
     }
-    b.add(.Get, "/v1/starfall/peers", PEERS_ROUTE)?
-    b.add(.Post, "/v1/starfall/peers/send", PEER_SEND_ROUTE)?
-    b.add(.Get, "/v1/starfall/audio", AUDIO_ROUTE)?
-    b.add(.Post, "/v1/starfall/audio", AUDIO_SET_ROUTE)?
+    b.add_with_plan(.Get, "/v1/starfall/peers", PEERS_ROUTE, worker)?
+    b.add_with_plan(.Post, "/v1/starfall/peers/send", PEER_SEND_ROUTE, worker)?
+    b.add_with_plan(.Get, "/v1/starfall/audio", AUDIO_ROUTE, worker)?
+    b.add_with_plan(.Post, "/v1/starfall/audio", AUDIO_SET_ROUTE, worker)?
     b.add(.Get, "/v1/starfall/approvals", APPROVALS_ROUTE)?
     b.add_with_plan(.Post, "/v1/starfall/approve", APPROVE_ROUTE, worker)?
     b.add_with_plan(.Post, "/v1/starfall/respond", RESPOND_ROUTE, worker)?
-    b.add(.Post, "/v1/starfall/overlay", OVERLAY_ROUTE)?
+    b.add_with_plan(.Post, "/v1/starfall/overlay", OVERLAY_ROUTE, worker)?
     b.add(.Get, "/", INDEX_ROUTE)?
     b.add(.Get, "/hud.css", CSS_ROUTE)?
     b.add(.Get, "/hud.js", JS_ROUTE)?
@@ -559,17 +680,19 @@ priv layer SharedExchange(
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        session.with { s =>
-            locks.with { l =>
-                kill_switch.with { ks =>
-                    dispatch(mut req, config, s, l, ks, events, driver, muted)
+        provide { NoBridge() } {
+            session.with { s =>
+                locks.with { l =>
+                    kill_switch.with { ks =>
+                        dispatch(mut req, config, s, l, ks, events, driver, muted)
+                    }
                 }
             }
         }
     }
 }
 
-priv layer SharedWorker(
+priv layer BridgeExchange(
     config: ServerConfig,
     session: std.sync.Shared<Session>,
     locks: std.sync.Shared<execution.DisplayLockTable>,
@@ -577,7 +700,11 @@ priv layer SharedWorker(
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
     driver: std.sync.Shared<OverlayDriver>,
     muted: bool,
-): http.WorkerHandler needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+): http.Exchange needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_worker(mut b)?
+    }
+
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         session.with { s =>
             locks.with { l =>
@@ -589,12 +716,33 @@ priv layer SharedWorker(
     }
 }
 
-pub fn serve_starfall(
+priv layer BridgeWorker(
+    config: ServerConfig,
+    session: std.sync.Shared<Session>,
+    locks: std.sync.Shared<execution.DisplayLockTable>,
+    kill_switch: std.sync.Shared<safety.KillSwitch>,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+    driver: std.sync.Shared<OverlayDriver>,
+    muted: bool,
+): http.WorkerHandler needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        session.with { s =>
+            locks.with { l =>
+                kill_switch.with { ks =>
+                    dispatch(mut req, config, s, l, ks, events, driver, muted)
+                }
+            }
+        }
+    }
+}
+
+priv fn serve_starfall_inner(
     config: ServerConfig,
     move locks: execution.DisplayLockTable,
     move kill_switch: safety.KillSwitch,
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
-) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { ServeError, std.sys.IoError, http.RouteConflict } {
+    cache_perms: bool,
+) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, BridgeAccess, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { ServeError, std.sys.IoError, http.RouteConflict } {
     if unservable_host(config.host) is .Some(refused) {
         execution.DisplayLockTable.close(move locks)
         fail refused.clone()
@@ -602,7 +750,7 @@ pub fn serve_starfall(
     let muted = overlay_disabled()
     let driver: std.sync.Shared<OverlayDriver> = config_driver(config)
     defer { release_driver(move driver) }
-    let session = std.sync.Shared.new(config_session(config))
+    let session = std.sync.Shared.new(Session.with_options(config.cursor_speed, cache_perms))
     defer { std.sync.Shared.release_with(move session) { move s => Session.close(move s) } }
     let shared_locks = std.sync.Shared.new(move locks)
     defer { std.sync.Shared.release_with(move shared_locks) { move l => execution.DisplayLockTable.close(move l) } }
@@ -616,7 +764,7 @@ pub fn serve_starfall(
     match move pool_opt {
         .Some(pool) => {
             defer pool.release()
-            provide { SharedExchange(config, session, shared_locks, shared_kill, events, driver, muted), SharedWorker(config, session, shared_locks, shared_kill, events, driver, muted), http.SseHub.None } {
+            provide { BridgeExchange(config, session, shared_locks, shared_kill, events, driver, muted), BridgeWorker(config, session, shared_locks, shared_kill, events, driver, muted), http.SseHub.None } {
                 scope {
                     let runner = fork { pool.run() }
                     defer std.tasks.Task.join_ok(move runner)
@@ -628,10 +776,33 @@ pub fn serve_starfall(
             }
         },
         .None => {
-            provide { SharedExchange(config, session, shared_locks, shared_kill, events, driver, muted), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            provide { BridgeExchange(config, session, shared_locks, shared_kill, events, driver, muted), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                 http.serve_exchange(config.port, http.ServeOptions { addr: http.LOOPBACK })?
             }
         },
+    }
+}
+
+pub fn serve_starfall(
+    config: ServerConfig,
+    move locks: execution.DisplayLockTable,
+    move kill_switch: safety.KillSwitch,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { ServeError, std.sys.IoError, http.RouteConflict } {
+    provide { NoBridge() } {
+        serve_starfall_inner(config, move locks, move kill_switch, events, false)?
+    }
+}
+
+pub fn serve_starfall_with_bridge(
+    config: ServerConfig,
+    move locks: execution.DisplayLockTable,
+    move kill_switch: safety.KillSwitch,
+    events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
+    bridge: execution.PersistentBridge,
+) needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.AudioBridge, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { ServeError, std.sys.IoError, http.RouteConflict } {
+    provide { LiveBridge(bridge) } {
+        serve_starfall_inner(config, move locks, move kill_switch, events, true)?
     }
 }
 

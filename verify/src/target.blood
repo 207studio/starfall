@@ -56,6 +56,32 @@ pub fn target_node(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot
     }
 }
 
+fn redact_node(node: Option<protocol.UiNode>) -> Option<protocol.UiNode> {
+    let .Some(found) = node else { return .None }
+    let out = found.clone()
+    if out.secure {
+        out.value = .None
+        out.title = "[redacted]"
+    }
+    .Some(move out)
+}
+
+pub fn resolve_target_redacted(action: protocol.ActionCommand, raw: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
+    if action is .Batch { actions } {
+        return if actions.is_empty() { .None } else { resolve_target_redacted(actions[0], raw) }
+    }
+    if explicit_ref(action) is .Some(wanted) {
+        let direct = find_ref(raw, wanted)
+        if direct.is_some() { return redact_node(direct) }
+        if wanted.starts_with("@") {
+            let marked = perception.assign_som_marks(raw)
+            return redact_node(find_ref(marked.0, wanted))
+        }
+        return .None
+    }
+    redact_node(target_node(action, raw))
+}
+
 pub fn is_stale_replay(action: protocol.ActionCommand, snap: protocol.UiTreeSnapshot) -> bool {
     if action is .Batch { actions } {
         for sub in actions {

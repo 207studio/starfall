@@ -3,17 +3,44 @@ namespace verify
 pub const STALE_TARGET: str = "대상 창이나 탭이 바뀌어 실행을 멈췄어요. 화면을 다시 확인해 주세요."
 pub const STALE_APPROVAL: str = "승인 대기 중 화면 대상이 바뀌어 실행을 취소했어요. 다시 확인해 주세요."
 
-priv fn fresh_target(action: protocol.ActionCommand, node: Option<protocol.UiNode>, before: protocol.UiTreeSnapshot, mut receipt: protocol.StepReceipt) -> Option<protocol.UiTreeSnapshot> needs { execution.OsBackend } {
+@derive(std.Eq, std.Show)
+pub struct CheckedStepResult {
+    pub outcome: execution.ExecOutcome,
+    pub receipt: protocol.StepReceipt,
+    pub post_tree: Option<protocol.UiTreeSnapshot>,
+}
+
+@derive(std.Eq, std.Show)
+priv struct Settled {
+    tree: protocol.UiTreeSnapshot,
+    digest: str,
+    frame_hash: str,
+}
+
+priv struct FreshTarget {
+    tree: protocol.UiTreeSnapshot,
+    digest: str,
+}
+
+priv struct StepOut {
+    outcome: execution.ExecOutcome,
+    settled: Option<Settled>,
+}
+
+priv fn plain_out(outcome: execution.ExecOutcome) -> StepOut {
+    StepOut { outcome: outcome.clone(), settled: .None }
+}
+
+priv fn fresh_target(action: protocol.ActionCommand, node: Option<protocol.UiNode>, before: protocol.UiTreeSnapshot, mut receipt: protocol.StepReceipt) -> Option<FreshTarget> needs { execution.OsBackend } {
     let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
     let .Ok(tree) = observed else {
         receipt.post_hash = ""
         return .None
     }
-    receipt.post_hash = engine.tree_digest(tree)
+    let digest = engine.tree_digest(tree)
+    receipt.post_hash = digest.clone()
     if !engine.same_window(before, tree) { return .None }
-    let redacted = safety.redact_snapshot(tree)
-    let marked = perception.assign_som_marks(redacted.0)
-    let current = target_node(action, marked.0)
+    let current = resolve_target_redacted(action, tree)
     if !engine.same_element(node, current) || (explicit_ref(action).is_some() && current.is_none()) { return .None }
     if action is .Click { point, .. } {
         if point is .Some(p) {
@@ -22,7 +49,7 @@ priv fn fresh_target(action: protocol.ActionCommand, node: Option<protocol.UiNod
             }
         }
     }
-    .Some(tree.clone())
+    .Some(FreshTarget { tree: tree.clone(), digest: move digest })
 }
 
 priv fn frame() -> str needs { execution.OsBackend } {
@@ -43,12 +70,25 @@ pub fn evidence(step: u32, action: protocol.ActionCommand, tree: protocol.UiTree
     }
 }
 
+priv fn deferred_evidence(step: u32, action: protocol.ActionCommand, tree: protocol.UiTreeSnapshot) -> protocol.StepReceipt {
+    protocol.StepReceipt {
+        step_index: step,
+        action: action_name(action),
+        target_app: tree.app_name.clone(),
+        target_window_id: tree.window_id,
+        pre_hash: "",
+        post_hash: "",
+        outcome: .Failed,
+        reason: "",
+    }
+}
+
 priv fn uncertain(mut receipt: protocol.StepReceipt, reason: str) -> execution.ExecOutcome {
     receipt.outcome = .Uncertain
     refused(reason)
 }
 
-priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str, wait_ms: u64, until_text: Option<str>, strict_text: bool, kill_switch: safety.KillSwitch) -> bool needs { execution.OsBackend, std.sys.Clock } {
+priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str, wait_ms: u64, until_text: Option<str>, strict_text: bool, kill_switch: safety.KillSwitch) -> Option<Settled> needs { execution.OsBackend, std.sys.Clock } {
     let previous = ""
     let start = std.sys.Clock.now()
     if wait_ms > 0 && !pre_frame.is_empty() && !strict_text && !kill_switch.is_tripped() {
@@ -57,47 +97,68 @@ priv fn settle(mut receipt: protocol.StepReceipt, pre_tree: str, pre_frame: str,
         if fc is .Ok(change) {
             if change.changed && !change.content_hash.is_empty() && change.content_hash != pre_frame && !kill_switch.is_tripped() {
                 let observed = try execution.OsBackend.observe_tree()
-                let .Ok(tree) = observed else { return false }
-                if kill_switch.is_tripped() { return false }
+                let .Ok(tree) = observed else { return .None }
+                if kill_switch.is_tripped() { return .None }
                 let digest = engine.tree_digest(tree)
                 receipt.post_hash = "${digest}:${change.content_hash}"
-                if until_text.is_none() || assertion_holds(tree, .None, until_text, .None, true) { return true }
+                if until_text.is_none() || assertion_holds(tree, .None, until_text, .None, true) {
+                    return .Some(Settled { tree: tree.clone(), digest: digest.clone(), frame_hash: change.content_hash.clone() })
+                }
+                previous = receipt.post_hash.clone()
             }
         }
     }
-    let elapsed: u64 = 0
+    let elapsed: u64 = (std.sys.Clock.now() - start) / 1000000
     let interval: u64 = 20
     let samples: u64 = 0
     while wait_ms > 0 && (samples == 0 || elapsed < wait_ms) && !kill_switch.is_tripped() {
         let remaining = if elapsed < wait_ms { wait_ms - elapsed } else { 0 }
         let delay = if remaining < interval { remaining } else { interval }
         if delay > 0 { std.sys.Clock.sleep(std.time.millis(delay.to_i64())) }
-        if kill_switch.is_tripped() { return false }
+        if kill_switch.is_tripped() { return .None }
         let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
-        let .Ok(tree) = observed else { return false }
+        let .Ok(tree) = observed else { return .None }
         samples = samples + 1
-        if kill_switch.is_tripped() { return false }
+        if kill_switch.is_tripped() { return .None }
+        if until_text.is_some() {
+            if assertion_holds(tree, .None, until_text, .None, true) {
+                let digest = engine.tree_digest(tree)
+                let image = if pre_frame.is_empty() { "" } else { frame() }
+                receipt.post_hash = "${digest}:${image}"
+                if kill_switch.is_tripped() { return .None }
+                return .Some(Settled { tree: tree.clone(), digest: digest.clone(), frame_hash: image.clone() })
+            }
+            if strict_text {
+                let wall = (std.sys.Clock.now() - start) / 1000000
+                if wall > wait_ms {
+                    receipt.post_hash = "${engine.tree_digest(tree)}:"
+                    return .None
+                }
+                if interval < 50 { interval = interval + 15 }
+                elapsed = elapsed + delay
+                if wall > elapsed { elapsed = wall }
+                if elapsed >= wait_ms {
+                    receipt.post_hash = "${engine.tree_digest(tree)}:"
+                }
+                continue
+            }
+        }
         let digest = engine.tree_digest(tree)
         let image = if pre_frame.is_empty() { "" } else { frame() }
         receipt.post_hash = "${digest}:${image}"
-        if kill_switch.is_tripped() { return false }
+        if kill_switch.is_tripped() { return .None }
         let changed = digest != pre_tree || (!image.is_empty() && image != pre_frame)
         let wall = (std.sys.Clock.now() - start) / 1000000
-        if until_text is .Some(wanted) {
-            for node in tree.nodes {
-                if !node.secure && (node.title.contains(wanted) || (node.value ?? "").contains(wanted)) { return true }
-            }
-            if !strict_text && changed && (receipt.post_hash == previous || wall >= 400) { return true }
-        } else if changed && (receipt.post_hash == previous || wall >= 400) {
-            return true
+        if changed && (receipt.post_hash == previous || wall >= 400) {
+            return .Some(Settled { tree: tree.clone(), digest: digest.clone(), frame_hash: image.clone() })
         }
-        if wall > wait_ms { return false }
+        if wall > wait_ms { return .None }
         previous = receipt.post_hash.clone()
         if interval < 50 { interval = interval + 15 }
         elapsed = elapsed + delay
         if wall > elapsed { elapsed = wall }
     }
-    false
+    .None
 }
 
 priv fn node_matches(node: protocol.UiNode, contains_text: Option<str>, expected_value: Option<str>) -> bool {
@@ -112,7 +173,8 @@ priv fn node_matches(node: protocol.UiNode, contains_text: Option<str>, expected
 
 priv fn assertion_holds(snap: protocol.UiTreeSnapshot, target_ref: Option<str>, contains_text: Option<str>, expected_value: Option<str>, exists: bool) -> bool {
     if target_ref is .Some(wanted) {
-        let .Some(found) = find_ref(snap, wanted) else { return !exists }
+        let found_opt = resolve_target_redacted(.Assert { target_ref: .Some(wanted.clone()) }, snap)
+        let .Some(found) = found_opt else { return !exists }
         if !exists && contains_text.is_none() && expected_value.is_none() { return false }
         return node_matches(found, contains_text, expected_value) == exists
     }
@@ -140,6 +202,37 @@ priv fn is_browser_dom_action(action: protocol.ActionCommand) -> bool {
     }
 }
 
+pub fn checked_step_with_opts(
+    step: u32,
+    action: protocol.ActionCommand,
+    node: Option<protocol.UiNode>,
+    tree: protocol.UiTreeSnapshot,
+    mode: protocol.InputMode,
+    kill_switch: safety.KillSwitch,
+    mut receipts: Vec<protocol.StepReceipt>,
+    reverify: bool,
+) -> CheckedStepResult needs { execution.OsBackend, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
+    let receipt = deferred_evidence(step, action, tree)
+    let stepped = verify_step(action, node, tree, mode, kill_switch, reverify, .None, mut receipt)
+    if receipt.pre_hash.is_empty() {
+        let digest = engine.tree_digest(tree)
+        receipt.pre_hash = digest.clone()
+        if receipt.post_hash.is_empty() { receipt.post_hash = digest }
+    }
+    receipt.reason = stepped.outcome.detail.clone()
+    receipts.push(receipt.clone())
+    let post_tree: Option<protocol.UiTreeSnapshot> = if stepped.settled is .Some(s) {
+        .Some(s.tree.clone())
+    } else {
+        .None
+    }
+    CheckedStepResult {
+        outcome: stepped.outcome.clone(),
+        receipt: receipt.clone(),
+        post_tree: move post_tree,
+    }
+}
+
 pub fn checked_step(
     step: u32,
     action: protocol.ActionCommand,
@@ -149,11 +242,7 @@ pub fn checked_step(
     kill_switch: safety.KillSwitch,
     mut receipts: Vec<protocol.StepReceipt>,
 ) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
-    let receipt = evidence(step, action, tree)
-    let result = verify_step(action, node, tree, mode, kill_switch, mut receipt)
-    receipt.reason = result.detail.clone()
-    receipts.push(receipt.clone())
-    result
+    checked_step_with_opts(step, action, node, tree, mode, kill_switch, mut receipts, true).outcome
 }
 
 priv fn verify_step(
@@ -162,150 +251,250 @@ priv fn verify_step(
     tree: protocol.UiTreeSnapshot,
     mode: protocol.InputMode,
     kill_switch: safety.KillSwitch,
+    reverify: bool,
+    known: Option<Settled>,
     mut receipt: protocol.StepReceipt,
-) -> execution.ExecOutcome needs { execution.OsBackend, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
+) -> StepOut needs { execution.OsBackend, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, std.sys.Clock } {
     if action is .Annotate { .. } {
-        if kill_switch.is_tripped() { return refused("kill switch tripped") }
+        if kill_switch.is_tripped() { return plain_out(refused("kill switch tripped")) }
         receipt.outcome = .Verified
-        return done_outcome("annotated")
+        return plain_out(done_outcome("annotated"))
     }
     if action is .Batch { actions } {
-        if actions.is_empty() { return refused("empty batch") }
+        if actions.is_empty() { return plain_out(refused("empty batch")) }
         let current_tree = tree.clone()
+        let current_settled: Option<Settled> = known.clone()
+        let sub_reverify = reverify
+        let last_settled: Option<Settled> = .None
         let completed: u64 = 0
         for i in 0..actions.len() {
-            if kill_switch.is_tripped() { return refused("kill switch tripped") }
+            if kill_switch.is_tripped() {
+                if completed > 0 { receipt.pre_hash = engine.tree_digest(tree) }
+                return plain_out(refused("kill switch tripped"))
+            }
             let sub = actions[i].clone()
-            if sub is .Batch { .. } { return refused("nested batch is blocked") }
-            let redacted = safety.redact_snapshot(current_tree)
-            let marked = perception.assign_som_marks(redacted.0)
-            let sub_node = target_node(sub, marked.0)
+            if sub is .Batch { .. } {
+                if completed > 0 { receipt.pre_hash = engine.tree_digest(tree) }
+                return plain_out(refused("nested batch is blocked"))
+            }
+            let sub_node = resolve_target_redacted(sub, current_tree)
             let verdict = safety.evaluate(sub, sub_node, kill_switch.is_tripped())
-            if verdict.action == .Deny { return refused(verdict.reason) }
-            let sub_receipt = evidence(receipt.step_index, sub, current_tree)
-            let sub_out = verify_step(sub, sub_node, current_tree, mode, kill_switch, mut sub_receipt)
+            if verdict.action == .Deny {
+                if completed > 0 { receipt.pre_hash = engine.tree_digest(tree) }
+                return plain_out(refused(verdict.reason))
+            }
+            let sub_receipt = deferred_evidence(receipt.step_index, sub, current_tree)
+            let sub_out = verify_step(sub, sub_node, current_tree, mode, kill_switch, sub_reverify, current_settled, mut sub_receipt)
+            if sub_receipt.pre_hash.is_empty() {
+                let d = engine.tree_digest(current_tree)
+                sub_receipt.pre_hash = d.clone()
+                if sub_receipt.post_hash.is_empty() { sub_receipt.post_hash = d }
+            }
             receipt.post_hash = sub_receipt.post_hash.clone()
-            if !sub_out.ok {
+            if !sub_out.outcome.ok {
+                receipt.pre_hash = engine.tree_digest(tree)
                 receipt.outcome = sub_receipt.outcome
-                return sub_out
+                return StepOut { outcome: sub_out.outcome.clone(), settled: sub_out.settled.clone() }
             }
             completed = completed + 1
+            last_settled = sub_out.settled.clone()
             if i + 1 < actions.len() {
-                let observed = try execution.OsBackend.observe_tree()
-                let .Ok(next) = observed else { return uncertain(mut receipt, "observe failed mid-batch") }
-                current_tree = next.clone()
+                if sub_out.settled is .Some(s) {
+                    current_tree = s.tree.clone()
+                    current_settled = .Some(s.clone())
+                    sub_reverify = false
+                } else {
+                    let observed = try execution.OsBackend.observe_tree()
+                    let .Ok(next) = observed else {
+                        receipt.pre_hash = engine.tree_digest(tree)
+                        return plain_out(uncertain(mut receipt, "observe failed mid-batch"))
+                    }
+                    current_tree = next.clone()
+                    current_settled = .None
+                    sub_reverify = false
+                }
             }
         }
+        receipt.pre_hash = if known is .Some(s) { s.digest.clone() } else { engine.tree_digest(tree) }
         receipt.outcome = .Verified
-        return done_outcome("batch executed (${completed} actions)")
+        return StepOut { outcome: done_outcome("batch executed (${completed} actions)"), settled: move last_settled }
     }
     if action is .Assert { target_ref, contains_text, expected_value, exists } {
-        if kill_switch.is_tripped() { return refused("kill switch tripped") }
+        if kill_switch.is_tripped() { return plain_out(refused("kill switch tripped")) }
         let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
         let .Ok(current) = observed else {
+            receipt.pre_hash = engine.tree_digest(tree)
             receipt.post_hash = ""
-            return refused("assertion could not observe the screen")
+            return plain_out(refused("assertion could not observe the screen"))
         }
-        receipt.post_hash = engine.tree_digest(current)
-        let redacted = safety.redact_snapshot(current)
-        let marked = perception.assign_som_marks(redacted.0)
+        let current_digest = engine.tree_digest(current)
+        receipt.pre_hash = engine.tree_digest(tree)
+        receipt.post_hash = current_digest.clone()
         let wanted = target_ref.clone()
         if target_ref.is_some() {
             if node is .Some(found) { wanted = .Some(found.id.clone()) }
         }
-        if !assertion_holds(marked.0, wanted, contains_text, expected_value, exists) { return refused("assertion failed") }
+        if !assertion_holds(current, wanted, contains_text, expected_value, exists) {
+            return plain_out(refused("assertion failed"))
+        }
         receipt.outcome = .Verified
-        return done_outcome("assertion passed")
+        return StepOut {
+            outcome: done_outcome("assertion passed"),
+            settled: .Some(Settled { tree: current.clone(), digest: current_digest.clone(), frame_hash: "" }),
+        }
     }
     if is_browser_dom_action(action) {
-        if kill_switch.is_tripped() { return refused("kill switch tripped") }
+        if kill_switch.is_tripped() { return plain_out(refused("kill switch tripped")) }
         let outcome = try { perform(action, node, mode)? } catch { e => refused("$e") }
+        receipt.pre_hash = engine.tree_digest(tree)
         receipt.post_hash = "cdp:${outcome.detail}"
         if outcome.ok {
             receipt.outcome = .Verified
-            return outcome
+            return plain_out(outcome)
         }
-        if safety.high_impact(action, node) { return uncertain(mut receipt, outcome.detail) }
-        return outcome
+        if safety.high_impact(action, node) { return plain_out(uncertain(mut receipt, outcome.detail)) }
+        return plain_out(outcome)
     }
     let mutates = engine.expects_change(action)
     let waiting = action is .Wait { .. }
     if action is .Click { clicks, .. } {
-        if clicks > 1 && safety.high_impact(action, node) { return refused("중복 실행을 막기 위해 여러 번 클릭할 수 없어요.") }
+        if clicks > 1 && safety.high_impact(action, node) { return plain_out(refused("중복 실행을 막기 위해 여러 번 클릭할 수 없어요.")) }
     }
     let baseline = tree.clone()
+    let digest = ""
+    let pre_frame_hint = ""
+    if known is .Some(s) {
+        digest = s.digest.clone()
+        pre_frame_hint = s.frame_hash.clone()
+    }
     if mutates || action is .Move { .. } {
-        let .Some(current) = fresh_target(action, node, tree, mut receipt) else {
-            return uncertain(mut receipt, STALE_TARGET)
+        if reverify {
+            let .Some(current) = fresh_target(action, node, tree, mut receipt) else {
+                receipt.pre_hash = engine.tree_digest(tree)
+                return plain_out(uncertain(mut receipt, STALE_TARGET))
+            }
+            baseline = current.tree.clone()
+            digest = current.digest.clone()
+            pre_frame_hint = ""
+        } else {
+            if explicit_ref(action).is_some() && node.is_none() {
+                let d = if digest.is_empty() { engine.tree_digest(tree) } else { digest.clone() }
+                receipt.pre_hash = d.clone()
+                receipt.post_hash = d
+                return plain_out(uncertain(mut receipt, STALE_TARGET))
+            }
+            if action is .Click { point, .. } {
+                if point is .Some(p) {
+                    if node is .Some(found) {
+                        if !found.bounds.contains(p) {
+                            let d = if digest.is_empty() { engine.tree_digest(tree) } else { digest.clone() }
+                            receipt.pre_hash = d.clone()
+                            receipt.post_hash = d
+                            return plain_out(uncertain(mut receipt, STALE_TARGET))
+                        }
+                    }
+                }
+            }
         }
-        baseline = current.clone()
     }
     let typing = action is .TypeText { .. } || action is .Paste { .. }
     if typing && mode == .Drive && explicit_ref(action).is_some() {
         if node is .Some(found) {
-            let checks: u64 = 1
-            if !found.focused && !kill_switch.is_tripped() {
-                let focus = try { execution.OsBackend.click(found.bounds.center(), .Left, 1, [])? } catch { e => refused("$e") }
-                if !focus.ok {
-                    return uncertain(mut receipt, focus.detail)
-                }
-                checks = 4
+            if kill_switch.is_tripped() {
+                let d = engine.tree_digest(tree)
+                receipt.pre_hash = d.clone()
+                if receipt.post_hash.is_empty() { receipt.post_hash = d }
+                return plain_out(refused("kill switch tripped"))
             }
-            let settled = false
-            let attempt: u64 = 0
-            while !settled && attempt < checks && !kill_switch.is_tripped() {
-                if attempt > 0 { std.sys.Clock.sleep(std.time.millis(35)) }
-                attempt = attempt + 1
-                if kill_switch.is_tripped() { break }
-                if fresh_target(action, node, tree, mut receipt) is .Some(focused) {
-                    if engine.same_element(node, focused_node(focused)) {
-                        baseline = focused.clone()
-                        settled = true
+            if !engine.same_element(node, redact_node(focused_node(baseline))) {
+                if !found.focused {
+                    let focus = try { execution.OsBackend.click(found.bounds.center(), .Left, 1, [])? } catch { e => refused("$e") }
+                    if !focus.ok {
+                        let d = engine.tree_digest(tree)
+                        receipt.pre_hash = d.clone()
+                        if receipt.post_hash.is_empty() { receipt.post_hash = d }
+                        return plain_out(uncertain(mut receipt, focus.detail))
                     }
+                    pre_frame_hint = ""
+                    let settled = false
+                    let attempt: u64 = 0
+                    while !settled && attempt < 4 && !kill_switch.is_tripped() {
+                        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(35)) }
+                        attempt = attempt + 1
+                        if kill_switch.is_tripped() { break }
+                        if fresh_target(action, node, tree, mut receipt) is .Some(focused) {
+                            if engine.same_element(node, redact_node(focused_node(focused.tree))) {
+                                baseline = focused.tree.clone()
+                                digest = focused.digest.clone()
+                                settled = true
+                            }
+                        }
+                    }
+                    if kill_switch.is_tripped() {
+                        let d = engine.tree_digest(tree)
+                        receipt.pre_hash = d.clone()
+                        if attempt == 0 && receipt.post_hash.is_empty() { receipt.post_hash = d }
+                        return plain_out(refused("kill switch tripped"))
+                    }
+                    if !settled {
+                        receipt.pre_hash = engine.tree_digest(tree)
+                        return plain_out(uncertain(mut receipt, STALE_TARGET))
+                    }
+                } else {
+                    let d = if !reverify && !digest.is_empty() { digest.clone() } else { engine.tree_digest(tree) }
+                    receipt.pre_hash = d.clone()
+                    if receipt.post_hash.is_empty() { receipt.post_hash = d }
+                    return plain_out(uncertain(mut receipt, STALE_TARGET))
                 }
             }
-            if kill_switch.is_tripped() { return refused("kill switch tripped") }
-            if !settled { return uncertain(mut receipt, STALE_TARGET) }
         }
     }
-    let digest = engine.tree_digest(baseline)
-    let pre_frame = if mutates || waiting { frame() } else { "" }
+    if digest.is_empty() { digest = engine.tree_digest(baseline) }
+    let submit_text = if action is .TypeText { submit, .. } { submit } else { false }
+    let pre_frame = if (mutates || waiting) && !submit_text {
+        if !pre_frame_hint.is_empty() { pre_frame_hint.clone() } else { frame() }
+    } else {
+        ""
+    }
     receipt.pre_hash = "${digest}:${pre_frame}"
     receipt.post_hash = receipt.pre_hash.clone()
     if action is .TypeText { clear, .. } {
         if clear && mode == .Drive && !kill_switch.is_tripped() {
-            if node.is_none() { return refused("clear needs a focused node") }
+            if node.is_none() { return plain_out(refused("clear needs a focused node")) }
             let cleared = clear_text(kill_switch)
-            if !cleared.ok { return uncertain(mut receipt, cleared.detail) }
+            if !cleared.ok { return plain_out(uncertain(mut receipt, cleared.detail)) }
         }
     }
+    let wait_settled: Option<Settled> = .None
     let outcome = if kill_switch.is_tripped() {
         refused("kill switch tripped")
     } else if action is .Wait { ms, until_text } {
         let limit: u64 = if ms > 10000 { 10000 } else { ms }
-        let changed = settle(mut receipt, digest, pre_frame, limit, until_text, until_text.is_some(), kill_switch)
-        if !changed && until_text.is_some() { return uncertain(mut receipt, "화면에서 기다리던 내용을 확인하지 못했어요.") }
-        done_outcome(if changed { "settled" } else { "wait expired" })
+        wait_settled = settle(mut receipt, digest, pre_frame, limit, until_text, until_text.is_some(), kill_switch)
+        if wait_settled.is_none() && until_text.is_some() {
+            return plain_out(uncertain(mut receipt, "화면에서 기다리던 내용을 확인하지 못했어요."))
+        }
+        done_outcome(if wait_settled.is_some() { "settled" } else { "wait expired" })
     } else {
         try { perform(action, node, mode)? } catch { e => refused("$e") }
     }
     if action is .TypeText { submit, .. } {
         if submit && outcome.ok {
             let observed = fresh_target(action, node, tree, mut receipt)
-            if kill_switch.is_tripped() { return uncertain(mut receipt, "kill switch tripped") }
-            let .Some(typed) = observed else { return uncertain(mut receipt, STALE_TARGET) }
-            digest = engine.tree_digest(typed)
+            if kill_switch.is_tripped() { return plain_out(uncertain(mut receipt, "kill switch tripped")) }
+            let .Some(typed) = observed else { return plain_out(uncertain(mut receipt, STALE_TARGET)) }
+            digest = typed.digest.clone()
             pre_frame = frame()
             receipt.pre_hash = "${digest}:${pre_frame}"
             receipt.post_hash = receipt.pre_hash.clone()
             if kill_switch.is_tripped() {
                 outcome = refused("kill switch tripped")
-            } else if mode == .Drive && !engine.same_element(node, focused_node(typed)) {
+            } else if mode == .Drive && !engine.same_element(node, redact_node(focused_node(typed.tree))) {
                 outcome = refused(STALE_TARGET)
             } else {
                 outcome = try {
                     if mode == .Background {
-                        let .Some(found) = node else { return refused(STALE_TARGET) }
+                        let .Some(found) = node else { return plain_out(refused(STALE_TARGET)) }
                         execution.OsBackend.ax_action(found.id, "AXConfirm")?
                     } else {
                         execution.OsBackend.key_combo(["enter"])?
@@ -314,6 +503,7 @@ priv fn verify_step(
             }
         }
     }
+    let final_settled: Option<Settled> = wait_settled.clone()
     if !outcome.ok && (outcome.detail.contains(STALE_TARGET) || outcome.detail.contains("stale_target")) {
         outcome = uncertain(mut receipt, STALE_TARGET)
     } else if outcome.ok {
@@ -330,12 +520,21 @@ priv fn verify_step(
             } else {
                 receipt.outcome = .Verified
             }
-        } else if mutates && !settle(mut receipt, digest, pre_frame, 2000, expected, false, kill_switch) {
-            let reason = if safety.high_impact(action, node) {
-                "결과를 확인하지 못했어요. 중복 실행을 막기 위해 다시 시도하지 않아요."
-            } else { "화면 변화를 확인하지 못했어요. 화면을 다시 확인해 주세요." }
-            outcome = uncertain(mut receipt, reason)
+        } else if mutates {
+            let settled_opt = settle(mut receipt, digest, pre_frame, 2000, expected, false, kill_switch)
+            if settled_opt.is_none() {
+                let reason = if safety.high_impact(action, node) {
+                    "결과를 확인하지 못했어요. 중복 실행을 막기 위해 다시 시도하지 않아요."
+                } else { "화면 변화를 확인하지 못했어요. 화면을 다시 확인해 주세요." }
+                outcome = uncertain(mut receipt, reason)
+            } else if kill_switch.is_tripped() {
+                outcome = uncertain(mut receipt, "kill switch tripped")
+            } else {
+                final_settled = settled_opt.clone()
+                receipt.outcome = .Verified
+            }
         } else if kill_switch.is_tripped() {
+            final_settled = .None
             outcome = uncertain(mut receipt, "kill switch tripped")
         } else {
             receipt.outcome = .Verified
@@ -344,5 +543,5 @@ priv fn verify_step(
         let reason = outcome.detail.clone()
         outcome = uncertain(mut receipt, reason)
     }
-    outcome
+    StepOut { outcome: outcome.clone(), settled: final_settled.clone() }
 }

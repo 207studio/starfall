@@ -171,7 +171,7 @@ priv fn check_settle(os: execution.MockOsState, baseline: str, until: Option<str
     if stopped { switch.trip() }
     provide { execution.MockOsBackend(state), std.sys.Clock.Test } {
         let start = std.sys.Clock.now()
-        assert settle(mut receipt, baseline, "", limit, until, until.is_some(), switch) == expected
+        assert settle(mut receipt, baseline, "", limit, until, until.is_some(), switch).is_some() == expected
         assert std.sys.Clock.now() - start == elapsed_ms * 1000000
     }
     assert state.with_mutex { mut g => g.observations } == polls
@@ -217,7 +217,7 @@ test "strict text waits ignore an already changed frame until the text appears" 
     let receipt = evidence(1, .Wait {}, os.tree)
     provide { execution.MockOsBackend(state), std.sys.Clock.Test } {
         let start = std.sys.Clock.now()
-        assert !settle(mut receipt, engine.tree_digest(os.tree), "older-frame", 80, .Some("Missing"), true, safety.KillSwitch.new())
+        assert settle(mut receipt, engine.tree_digest(os.tree), "older-frame", 80, .Some("Missing"), true, safety.KillSwitch.new()).is_none()
         assert std.sys.Clock.now() - start == 80000000
     }
 }
@@ -327,7 +327,7 @@ test "batch rechecks safety when focus becomes secure between actions" {
     let os = execution.MockOsState.for_platform(.Macos)
     let secure = search_os("").tree
     secure.nodes[1].secure = true
-    os.replace_at = 3
+    os.replace_at = 2
     os.replacement = .Some(secure)
     let run = run_step(os, .Batch { actions: [.Click { target_ref: .Some("n2") }, .TypeText { text: "hello" }] }, .Drive, false)
     assert !run.ok && run.outcome == .Failed && run.detail == "Typing into a secure field is blocked"
@@ -661,7 +661,7 @@ priv fn check_trip_after(os: execution.MockOsState, action: protocol.ActionComma
 
 test "a kill switch tripped before submit reports itself and never presses enter" {
     let os = search_os("")
-    os.replace_at = 3
+    os.replace_at = 2
     os.replacement = .Some(protocol.UiTreeSnapshot {})
     let action = protocol.ActionCommand.TypeText { text: "hello", target_ref: .Some("n2"), submit: true }
     check_trip_after(os, action, "type:hello")
@@ -670,4 +670,168 @@ test "a kill switch tripped before submit reports itself and never presses enter
 test "batch stops when the kill switch trips during the observation between actions" {
     let batch = protocol.ActionCommand.Batch { actions: [.Move { point: pt(10) }, .KeyCombo { keys: ["enter"] }] }
     check_trip_after(search_os(""), batch, "move:10,10")
+}
+
+priv layer CountFrames(frames: std.sync.Shared<std.sync.Mutex<Vec<str>>>): execution.OsBackend needs { execution.OsBackend } {
+    fn platform() -> protocol.Platform { execution.OsBackend.platform() }
+    fn permissions() -> protocol.PermissionState { execution.OsBackend.permissions() }
+    fn observe_tree() -> protocol.UiTreeSnapshot fails { execution.OsError } { execution.OsBackend.observe_tree()? }
+    fn frame_hash() -> str fails { execution.OsError } {
+        let h = execution.OsBackend.frame_hash()?
+        frames.with_mutex { mut g => g.push(h.clone()) }
+        h
+    }
+    fn wait_frame_change(since_hash: str, timeout_ms: u64) -> execution.FrameChange fails { execution.OsError } { execution.OsBackend.wait_frame_change(since_hash, timeout_ms)? }
+    fn capture_frame() -> execution.RawFrame fails { execution.OsError } { execution.OsBackend.capture_frame()? }
+    fn set_cursor_speed(speed: protocol.CursorSpeed) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.set_cursor_speed(speed)? }
+    fn audio_start(source: protocol.AudioSourceKind) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.audio_start(source)? }
+    fn audio_stop(source: protocol.AudioSourceKind) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.audio_stop(source)? }
+    fn audio_poll(source: protocol.AudioSourceKind) -> execution.AudioPollReply fails { execution.OsError } { execution.OsBackend.audio_poll(source)? }
+    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.click(point, button, clicks, modifiers)? }
+    fn move_cursor(point: protocol.Point) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.move_cursor(point)? }
+    fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.drag(from, to, button, modifiers)? }
+    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.scroll(dx, dy, point, modifiers)? }
+    fn type_text(text: str, submit: bool) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.type_text(text, submit)? }
+    fn paste(text: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.paste(text)? }
+    fn key_combo(keys: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.key_combo(keys)? }
+    fn key_hold(key: str, down: bool) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.key_hold(key, down)? }
+    fn reset_input() -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.reset_input()? }
+    fn open_app(app_name: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.open_app(app_name)? }
+    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.focus_app(app_pid, window_id, app_name)? }
+    fn open_url(url: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.open_url(url)? }
+    fn ax_action(node_id: str, action: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.ax_action(node_id, action)? }
+    fn ax_set_value(node_id: str, value: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.ax_set_value(node_id, value)? }
+}
+
+test "focused type_text skips duplicate pre-action observation" {
+    let os = search_os("hello")
+    let action = protocol.ActionCommand.TypeText { text: "hello", target_ref: .Some("n2") }
+    let run = run_step(os, action, .Drive, false)
+    assert run.ok && run.outcome == .Verified
+    assert run.log == ["type:hello"]
+    assert run.observations == 2
+}
+
+test "submit type_text skips dead pre-typing frame_hash while still checking focus before enter" {
+    let os = search_os("")
+    let state = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let frames: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move frames) }
+    let receipts: Vec<protocol.StepReceipt> = []
+    let action = protocol.ActionCommand.TypeText { text: "hello", target_ref: .Some("n2"), submit: true }
+    let outcome = provide {
+        execution.MockOsBackend(state), execution.DenyAllSecretFiller(), execution.NoopBrowserExecutor(), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
+    } {
+        provide { CountFrames(frames) } {
+            checked_step(1, action, target_node(action, os.tree), os.tree, .Drive, safety.KillSwitch.new(), mut receipts)
+        }
+    }
+    assert outcome.ok && receipts.len() == 1 && receipts[0].outcome == .Verified
+    assert state.with_mutex { mut g => g.log.clone() } == ["type:hello", "keys:enter"]
+    assert state.with_mutex { mut g => g.observations } == 3
+    assert frames.with_mutex { mut g => g.len() } == 1
+
+    let lost_focus = execution.MockOsState.for_platform(.Macos)
+    let os2 = search_os("")
+    os2.replace_at = 2
+    os2.replacement = .Some(lost_focus.tree)
+    let blocked = run_step(os2, action, .Drive, false)
+    assert !blocked.ok && blocked.outcome == .Uncertain && blocked.detail == STALE_TARGET
+    assert blocked.log == ["type:hello"]
+}
+
+test "checked_step_with_opts without reverify returns post_tree and preserves focus and safety invariants" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    let state = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let receipts: Vec<protocol.StepReceipt> = []
+    let click = protocol.ActionCommand.Click { target_ref: .Some("n2") }
+    let clicked = provide {
+        execution.MockOsBackend(state), execution.DenyAllSecretFiller(), execution.NoopBrowserExecutor(), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
+    } {
+        checked_step_with_opts(1, click, target_node(click, os.tree), os.tree, .Drive, safety.KillSwitch.new(), mut receipts, false)
+    }
+    assert clicked.outcome.ok && clicked.receipt.outcome == .Verified && receipts.len() == 1
+    assert state.with_mutex { mut g => g.observations } == 1
+    assert clicked.post_tree.is_some()
+    if clicked.post_tree is .Some(post) {
+        assert post.nodes[1].focused
+    }
+
+    let state2 = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
+    defer { std.sync.Shared.release_mutex(move state2) }
+    let receipts2: Vec<protocol.StepReceipt> = []
+    let type_cmd = protocol.ActionCommand.TypeText { text: "hello", target_ref: .Some("n2") }
+    let typed = provide {
+        execution.MockOsBackend(state2), execution.DenyAllSecretFiller(), execution.NoopBrowserExecutor(), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
+    } {
+        checked_step_with_opts(1, type_cmd, target_node(type_cmd, os.tree), os.tree, .Drive, safety.KillSwitch.new(), mut receipts2, false)
+    }
+    assert typed.outcome.ok && typed.receipt.outcome == .Verified && typed.post_tree.is_some()
+    assert state2.with_mutex { mut g => g.log.clone() } == ["click:300,116:1", "type:hello"]
+
+    let state3 = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
+    defer { std.sync.Shared.release_mutex(move state3) }
+    let receipts3: Vec<protocol.StepReceipt> = []
+    let stale_node = search_os("").tree.nodes[1].clone()
+    let stale = provide {
+        execution.MockOsBackend(state3), execution.DenyAllSecretFiller(), execution.NoopBrowserExecutor(), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
+    } {
+        checked_step_with_opts(1, type_cmd, .Some(stale_node.clone()), os.tree, .Drive, safety.KillSwitch.new(), mut receipts3, false)
+    }
+    assert !stale.outcome.ok && stale.receipt.outcome == .Uncertain && stale.outcome.detail == STALE_TARGET
+    assert stale.post_tree.is_none() && state3.with_mutex { mut g => g.log.is_empty() }
+
+    let state4 = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
+    defer { std.sync.Shared.release_mutex(move state4) }
+    let receipts4: Vec<protocol.StepReceipt> = []
+    let missing = provide {
+        execution.MockOsBackend(state4), execution.DenyAllSecretFiller(), execution.NoopBrowserExecutor(), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
+    } {
+        checked_step_with_opts(1, .Click { target_ref: .Some("gone") }, .None, os.tree, .Drive, safety.KillSwitch.new(), mut receipts4, false)
+    }
+    assert !missing.outcome.ok && missing.receipt.outcome == .Uncertain && missing.outcome.detail == STALE_TARGET
+    assert missing.post_tree.is_none() && state4.with_mutex { mut g => g.log.is_empty() }
+}
+
+test "resolve_target_redacted lazily assigns som marks and redacts only the matched node" {
+    let os = search_os("hunter2")
+    os.tree.nodes[1].secure = true
+    let direct = resolve_target_redacted(.Click { target_ref: .Some("n2") }, os.tree)
+    assert direct.is_some()
+    if direct is .Some(n) {
+        assert n.id == "n2" && n.secure && n.title == "[redacted]" && n.value.is_none()
+    }
+    assert os.tree.nodes[1].title == "Search"
+    let plain = resolve_target_redacted(.Click { target_ref: .Some("n1") }, os.tree)
+    assert plain.is_some()
+    if plain is .Some(n) {
+        assert n.id == "n1" && n.title == "Save" && n.som_mark.is_none()
+    }
+    let marked = resolve_target_redacted(.Click { target_ref: .Some("@m2") }, os.tree)
+    assert marked.is_some()
+    if marked is .Some(n) {
+        assert n.id == "n2" && n.som_mark == .Some("@m2") && n.title == "[redacted]" && n.value.is_none()
+    }
+    assert resolve_target_redacted(.Click { target_ref: .Some("missing") }, os.tree).is_none()
+}
+
+test "settle skips frame_hash on unmatched strict_text polls and reuses fallthrough post_hash" {
+    let os = execution.MockOsState.for_platform(.Macos)
+    let state = std.sync.Shared.new(std.sync.Mutex.new(os.clone()))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let frames: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move frames) }
+    let receipt = evidence(1, .Wait {}, os.tree)
+    provide { execution.MockOsBackend(state), std.sys.Clock.Test } {
+        provide { CountFrames(frames) } {
+            assert settle(mut receipt, engine.tree_digest(os.tree), "older-frame", 80, .Some("Missing"), true, safety.KillSwitch.new()).is_none()
+        }
+    }
+    assert frames.with_mutex { mut g => g.is_empty() }
+
+    let canvas = run_step(search_os(""), .TypeText { text: "canvas-text", target_ref: .Some("n2") }, .Drive, false)
+    assert canvas.ok && canvas.outcome == .Verified
+    assert canvas.observations == 3 && canvas.elapsed_ns == 20000000
 }

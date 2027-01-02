@@ -29,27 +29,61 @@ priv fn clean_snippet(raw: str, max_bytes: u64) -> str {
     try { std.bytes.to_str(bytes[0..cut])? } catch { std.Malformed { .. } => text }
 }
 
-priv fn extract_messages(raw: str) -> Vec<protocol.PeerMessage> {
-    let out: Vec<protocol.PeerMessage> = []
-    for line in raw.split("\n") {
-        let trimmed = line.trim()
-        if trimmed.is_empty() { continue }
-        let parsed: Option<TranscriptLine> = try { Option.Some(std.json.decode<TranscriptLine>(trimmed)?) } catch { _ => Option.None }
-        if parsed is .Some(item) {
-            if item.content.trim().is_empty() { continue }
-            if item.kind == "USER_INPUT" {
-                let text = clean_snippet(item.content, 240)
-                if !text.is_empty() {
-                    out.push(protocol.PeerMessage { role: "user", text: text, sender: .Some("owner") })
-                }
-            } else if item.kind == "PLANNER_RESPONSE" || item.source == "MODEL" {
-                let text = clean_snippet(item.content, 240)
-                if !text.is_empty() {
-                    out.push(protocol.PeerMessage { role: "agent", text: text, sender: .Some("antigravity") })
+priv fn latest_user_title(raw: str, fallback: str) -> str {
+    let end: u64 = raw.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && raw.byte(start - 1) != 10u8 {
+            start -= 1
+        }
+        let line: view str = raw[start..end]
+        let trimmed: view str = line.trim_view()
+        if !trimmed.is_empty() && trimmed.contains("\"USER_INPUT\"") {
+            let parsed: Option<TranscriptLine> = try { Option.Some(std.json.decode<TranscriptLine>(trimmed)?) } catch { std.json.Bad { .. } => Option.None }
+            if parsed is .Some(item) {
+                if item.kind == "USER_INPUT" && !item.content.trim_view().is_empty() {
+                    let text = clean_snippet(item.content, 120)
+                    if !text.is_empty() { return text }
                 }
             }
         }
+        end = if start > 0 { start - 1 } else { 0 }
     }
+    fallback.clone()
+}
+
+priv fn extract_recent_messages(raw: str, limit: u64) -> Vec<protocol.PeerMessage> {
+    let out: Vec<protocol.PeerMessage> = []
+    if limit == 0 { return out }
+    let end: u64 = raw.len()
+    while end > 0 && out.len() < limit {
+        let start = end
+        while start > 0 && raw.byte(start - 1) != 10u8 {
+            start -= 1
+        }
+        let line: view str = raw[start..end]
+        let trimmed: view str = line.trim_view()
+        if !trimmed.is_empty() && (trimmed.contains("\"USER_INPUT\"") || trimmed.contains("\"PLANNER_RESPONSE\"") || trimmed.contains("\"MODEL\"")) {
+            let parsed: Option<TranscriptLine> = try { Option.Some(std.json.decode<TranscriptLine>(trimmed)?) } catch { std.json.Bad { .. } => Option.None }
+            if parsed is .Some(item) {
+                if !item.content.trim_view().is_empty() {
+                    if item.kind == "USER_INPUT" {
+                        let text = clean_snippet(item.content, 240)
+                        if !text.is_empty() {
+                            out.push(protocol.PeerMessage { role: "user", text: text, sender: .Some("owner") })
+                        }
+                    } else if item.kind == "PLANNER_RESPONSE" || item.source == "MODEL" {
+                        let text = clean_snippet(item.content, 240)
+                        if !text.is_empty() {
+                            out.push(protocol.PeerMessage { role: "agent", text: text, sender: .Some("antigravity") })
+                        }
+                    }
+                }
+            }
+        }
+        end = if start > 0 { start - 1 } else { 0 }
+    }
+    out.reverse()
     out
 }
 
@@ -96,16 +130,7 @@ pub fn antigravity_list_sessions(brain_dir: str) -> Vec<protocol.PeerSessionSumm
         if !safe_session_id(entry.name) { continue }
         let log_path = "${brain_dir}/${entry.name}/.system_generated/logs/transcript.jsonl"
         let text = try { read_tail(log_path, LIST_TAIL_BYTES)? } catch { _ => continue }
-        let msgs = extract_messages(text)
-        let title = entry.name.clone()
-        let i: u64 = msgs.len()
-        while i > 0 {
-            i = i - 1
-            if msgs[i].role == "user" && !msgs[i].text.is_empty() {
-                title = clean_snippet(msgs[i].text, 120)
-                break
-            }
-        }
+        let title = latest_user_title(text, entry.name)
         out.push(protocol.PeerSessionSummary {
             app: "antigravity",
             session_id: entry.name.clone(),
@@ -121,14 +146,5 @@ pub fn antigravity_read_messages(brain_dir: str, session_id: str, limit: u64) ->
     if !safe_session_id(session_id) || limit == 0 { return [] }
     let log_path = "${brain_dir}/${session_id}/.system_generated/logs/transcript.jsonl"
     let text = try { read_tail(log_path, READ_TAIL_BYTES)? } catch { _ => return [] }
-    let msgs = extract_messages(text)
-    let n = msgs.len()
-    let start = if n > limit { n - limit } else { 0 }
-    let out: Vec<protocol.PeerMessage> = []
-    let i = start
-    while i < n {
-        out.push(msgs[i].clone())
-        i = i + 1
-    }
-    out
+    extract_recent_messages(text, limit)
 }

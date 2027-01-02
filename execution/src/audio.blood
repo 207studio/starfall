@@ -30,6 +30,17 @@ priv fn bridge_audio_capabilities(bridge_bin: str) -> protocol.AudioCapabilities
     }
 }
 
+pub fn bridge_audio_capabilities_on(bridge: PersistentBridge) -> protocol.AudioCapabilities needs { std.sys.Process } {
+    try {
+        let reply = bridge_raw_request(bridge, "audio_caps", "{}")?
+        let caps: protocol.AudioCapabilities = std.json.decode(reply)?
+        caps
+    } catch {
+        std.json.Bad { .. } => protocol.AudioCapabilities {},
+        OsError.PermissionDenied { .. } | OsError.Unsupported { .. } | OsError.TargetNotFound { .. } | OsError.Failed { .. } => protocol.AudioCapabilities {},
+    }
+}
+
 priv fn stt_ready_note(note: Option<str>) -> str {
     let parts: Vec<str> = []
     if note is .Some(text) {

@@ -51,9 +51,10 @@ echo '{"ok":true,"rung":"hid_coordinate","detail":"one-shot"}'
 
 priv const CURSOR_BRIDGE: str = r#"#!/bin/sh
 request=$(cat)
+printf '%s\n' "$request" >> "$0.log"
 case "$request" in
   *'"op":"cursor_pos"'*) echo '{"x":-12,"y":34}' ;;
-  *'"op":"element_at","args":{"x":-12,"y":34}'*)
+  *'"op":"element_at","args":{}'*)
     if [ -e "$0.plain" ]; then secure=false; else secure=true; fi
     echo "{\"app_name\":\"Safari\",\"window_title\":\"Login\",\"role\":\"text_field\",\"title\":\"Password\",\"value\":\"hunter2\",\"bounds\":{\"x\":1,\"y\":2,\"w\":3,\"h\":4},\"secure\":$secure,\"app_pid\":42}" ;;
   *) echo '{"ok":false,"error":"unknown_op","detail":"nope"}'; exit 1 ;;
@@ -245,6 +246,9 @@ test "cursor queries parse the element and redact secure values" {
         assert query_cursor_pos(bin)? == protocol.Point { x: -12, y: 34 }
         std.sys.write_text("${bin}.plain", "")?
         assert query_cursor_element(bin)?.value == "hunter2"
+        let log = std.sys.Fs.read_text("${bin}.log")?
+        assert log.split(r#""op":"element_at","args":{}"#).len() == 3
+        assert log.split(r#""op":"cursor_pos""#).len() == 2
         remove_script(bin)?
     }
 }
@@ -901,5 +905,240 @@ test "transcribed wav segments reach the local audio bridge" {
             assert texts(AudioBridge.recent_transcript(.Some(.Mic), 60)) == "hello from starfall"
         }
         remove_script(bin)?
+    }
+}
+
+priv const LEGACY_CURSOR_BRIDGE: str = r#"#!/bin/sh
+request=$(cat)
+printf '%s\n' "$request" >> "$0.log"
+case "$request" in
+  *'"op":"element_at","args":{}'*) echo '{"ok":false,"error":"invalid_request","detail":"x and y required"}'; exit 1 ;;
+  *'"op":"cursor_pos"'*) echo '{"x":-12,"y":34}' ;;
+  *'"op":"element_at","args":{"x":-12,"y":34}'*)
+    echo '{"app_name":"Notes","window_title":"Doc","role":"text_field","title":"Body","value":"ok","bounds":{"x":1,"y":2,"w":3,"h":4},"secure":false}' ;;
+  *) echo '{"ok":false,"error":"unknown_op","detail":"nope"}'; exit 1 ;;
+esac
+"#
+
+priv const DAEMON_CURSOR_BRIDGE: str = r#"#!/bin/sh
+[ "$1" = "--daemon" ] || exit 64
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$0.log"
+  case "$request" in
+    *'"op":"permissions"'*) echo '{"accessibility":true,"note":"daemon"}' ;;
+    *'"op":"element_at","args":{}'*)
+      echo '{"app_name":"Safari","window_title":"Login","role":"text_field","title":"Password","value":"secret","bounds":{"x":1,"y":2,"w":3,"h":4},"secure":true}' ;;
+    *) echo '{"ok":false,"error":"unknown_op","detail":"nope"}' ;;
+  esac
+done
+"#
+
+test "single-rpc cursor element sends element_at without cursor_pos and falls back on invalid_request" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let daemon = install_script("cursor-daemon", DAEMON_CURSOR_BRIDGE)?
+        {
+            let bridge = PersistentBridge.new(daemon)
+            defer PersistentBridge.close(move bridge)
+            let el = PersistentBridge.cursor_element(bridge)?
+            assert el.app_name == "Safari" && el.secure && el.value.is_empty()
+        }
+        let dlog = std.sys.Fs.read_text("${daemon}.log")?
+        assert dlog.split(r#""op":"element_at","args":{}"#).len() == 2
+        assert dlog.split(r#""op":"cursor_pos""#).len() == 1
+        remove_script(daemon)?
+
+        let legacy = install_script("cursor-legacy", LEGACY_CURSOR_BRIDGE)?
+        let fallback = query_cursor_element(legacy)?
+        assert fallback.app_name == "Notes" && fallback.value == "ok"
+        let llog = std.sys.Fs.read_text("${legacy}.log")?
+        assert llog.split(r#""op":"cursor_pos""#).len() == 2
+        assert llog.split(r#""op":"element_at","args":{"x":-12,"y":34}"#).len() == 2
+        remove_script(legacy)?
+    }
+}
+
+priv const PIPELINED_DAEMON: str = r#"#!/bin/sh
+[ "$1" = "--daemon" ] || exit 64
+read -r probe
+printf '%s\n' "$probe" >> "$0.log"
+printf '{"accessibility":true,"note":"cold"}\n{"seq":42,"app_name":"Buffered","nodes":[]}\n'
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$0.log"
+  case "$request" in
+    *'"op":"observe"'*) echo '{"seq":43,"app_name":"Next","nodes":[]}' ;;
+    *'"op":"permissions"'*) echo '{"accessibility":true,"note":"warm"}' ;;
+    *) echo '{"ok":false,"error":"unknown_op"}' ;;
+  esac
+done
+"#
+
+test "daemon probe reply is reused on cold permissions and multi-line chunks are preserved" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("probe-reuse", DAEMON_BRIDGE)?
+        provide { NativeOsBackend(bin, .Macos) } {
+            assert OsBackend.permissions().accessibility
+            let cold_log = std.sys.Fs.read_text("${bin}.log")?
+            assert cold_log.split(r#""op":"permissions""#).len() == 2
+            assert OsBackend.permissions().accessibility
+            let warm_log = std.sys.Fs.read_text("${bin}.log")?
+            assert warm_log.split(r#""op":"permissions""#).len() == 3
+        }
+        remove_script(bin)?
+
+        let multi = install_script("multi-line", PIPELINED_DAEMON)?
+        provide { NativeOsBackend(multi, .Macos) } {
+            let perms = OsBackend.permissions()
+            assert perms.accessibility && perms.note == "cold"
+            let first = OsBackend.observe_tree()?
+            assert first.seq == 42 && first.app_name == "Buffered"
+            let second = OsBackend.observe_tree()?
+            assert second.seq == 43 && second.app_name == "Next"
+        }
+        remove_script(multi)?
+    }
+}
+
+priv const SPEED_DAEMON: str = r#"#!/bin/sh
+[ "$1" = "--daemon" ] || exit 64
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$0.log"
+  case "$request" in
+    *'"op":"permissions"'*) echo '{"accessibility":true}' ;;
+    *'"op":"set_cursor_speed"'*) echo '{"ok":true,"rung":"hid_coordinate","detail":"set"}' ;;
+    *'"op":"reset_input"'*) echo '{"ok":true,"rung":"hid_coordinate","detail":"reset"}' ;;
+    *'"op":"drag"'*) exit 0 ;;
+    *) echo '{"ok":false,"error":"unknown_op"}' ;;
+  esac
+done
+"#
+
+test "daemon deduplicates repeated cursor speed calls, never skips reset_input, and resets cache on respawn" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("speed-dedup", SPEED_DAEMON)?
+        provide { NativeOsBackend(bin, .Macos) } {
+            assert OsBackend.set_cursor_speed(.Fast)?.detail == "set"
+            assert OsBackend.set_cursor_speed(.Fast)? == ExecOutcome { ok: true, rung: .HidCoordinate }
+            assert std.sys.Fs.read_text("${bin}.log")?.split(r#""op":"set_cursor_speed""#).len() == 2
+
+            assert OsBackend.set_cursor_speed(.Slow)?.detail == "set"
+            assert OsBackend.set_cursor_speed(.Slow)? == ExecOutcome { ok: true, rung: .HidCoordinate }
+            assert std.sys.Fs.read_text("${bin}.log")?.split(r#""op":"set_cursor_speed""#).len() == 3
+
+            assert OsBackend.reset_input()?.detail == "reset"
+            assert OsBackend.reset_input()?.detail == "reset"
+            assert std.sys.Fs.read_text("${bin}.log")?.split(r#""op":"reset_input""#).len() == 3
+
+            assert (try OsBackend.drag(protocol.Point { x: 0, y: 0 }, protocol.Point { x: 1, y: 1 }, .Left, [])).is_err()
+            assert OsBackend.set_cursor_speed(.Slow)?.detail == "set"
+            assert std.sys.Fs.read_text("${bin}.log")?.split(r#""op":"set_cursor_speed""#).len() == 4
+        }
+        remove_script(bin)?
+    }
+}
+
+priv const UNSUPPORTED_DAEMON: str = r#"#!/bin/sh
+[ "$1" = "--daemon" ] || exit 64
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$0.log"
+  case "$request" in
+    *'"op":"permissions"'*) echo '{"accessibility":true}' ;;
+    *'"op":"observe"'*)
+      if [ -e "$0.denied" ]; then echo '{"ok":false,"error":"permission_denied","detail":"ax denied"}'; else echo '{"seq":3,"app_name":"Finder","nodes":[]}'; fi ;;
+    *'"op":"open_app"'*) echo '{"ok":true,"rung":"post_to_pid","detail":"opened"}' ;;
+    *'"op":"audio_caps"'*) echo '{"mic_available":true,"loopback_available":false,"local_stt_ready":false,"note":"daemon"}' ;;
+    *'"op":"drag"'*) exit 0 ;;
+    *) echo '{"ok":false,"error":"unsupported","detail":"nope"}' ;;
+  esac
+done
+"#
+
+test "daemon caches unsupported flags until respawn and reuses daemon for stop_stream and audio_caps" {
+    provide { std.sys.SystemFs(), std.sys.SystemProcess() } {
+        let bin = install_script("unsup-cache", UNSUPPORTED_DAEMON)?
+        provide { NativeOsBackend(bin, .Linux) } {
+            assert OsBackend.wait_frame_change("h0", 50)? == FrameChange {}
+            assert OsBackend.wait_frame_change("h0", 50)? == FrameChange {}
+            assert OsBackend.frame_hash()? == ""
+            assert OsBackend.focus_app(0, 0, "Notes")?.detail == "opened"
+            assert OsBackend.focus_app(0, 0, "Notes")?.detail == "opened"
+            assert OsBackend.set_cursor_speed(.Fast)?.ok
+            assert OsBackend.set_cursor_speed(.Fast)?.ok
+            assert OsBackend.audio_poll(.Mic)? == AudioPollReply {}
+            assert OsBackend.audio_poll(.Mic)? == AudioPollReply {}
+            assert OsBackend.audio_stop(.Mic)?.ok
+            assert OsBackend.audio_stop(.Mic)?.ok
+            assert OsBackend.reset_input()?.ok
+            assert OsBackend.reset_input()?.ok
+
+            let log = std.sys.Fs.read_text("${bin}.log")?
+            assert log.split(r#""op":"wait_frame_change""#).len() == 2
+            assert log.split(r#""op":"frame_hash""#).len() == 2
+            assert log.split(r#""op":"focus_app""#).len() == 2
+            assert log.split(r#""op":"open_app""#).len() == 3
+            assert log.split(r#""op":"set_cursor_speed""#).len() == 2
+            assert log.split(r#""op":"audio_poll""#).len() == 2
+            assert log.split(r#""op":"audio_stop""#).len() == 2
+            assert log.split(r#""op":"reset_input""#).len() == 2
+
+            std.sys.write_text("${bin}.denied", "")?
+            assert (try OsBackend.observe_tree()) == Result.Err(OsError.PermissionDenied { what: "ax denied" })
+
+            assert (try OsBackend.drag(protocol.Point { x: 0, y: 0 }, protocol.Point { x: 1, y: 1 }, .Left, [])).is_err()
+            assert OsBackend.frame_hash()? == ""
+            let after_respawn = std.sys.Fs.read_text("${bin}.log")?
+            assert after_respawn.split(r#""op":"frame_hash""#).len() == 3
+        }
+        remove_script(bin)?
+
+        let bin2 = install_script("unsup-stop", UNSUPPORTED_DAEMON)?
+        {
+            let bridge = PersistentBridge.new(bin2)
+            defer PersistentBridge.close(move bridge)
+            let caps = bridge_audio_capabilities_on(bridge)
+            assert caps.mic_available && !caps.loopback_available && caps.note == .Some("daemon")
+            PersistentBridge.stop_stream(bridge)
+            PersistentBridge.stop_stream(bridge)
+        }
+        let log2 = std.sys.Fs.read_text("${bin2}.log")?
+        assert log2.split(r#""op":"audio_caps""#).len() == 2
+        assert log2.split(r#""op":"stop_stream""#).len() == 2
+        remove_script(bin2)?
+    }
+}
+
+test "antigravity reverse jsonl scan prefilters and preserves order and utf8 boundaries" {
+    provide { std.sys.MemFs } {
+        let dir = "/brain/rev-1/.system_generated/logs"
+        std.sys.Fs.make_dir_all(dir)?
+        let wide = "a"
+        let i: u64 = 0
+        while i < 50 {
+            wide.push("\u{AC00}")
+            i += 1
+        }
+        let lines = std.text.join([
+            "not json at all",
+            r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"first ask"}"#,
+            r#"{"source":"TOOL","type":"TOOL_RESULT","other":"MODEL","content":"ignored"}"#,
+            r#"{"source":"MODEL","type":"OTHER","content":"model reply"}"#,
+            r#"{"source":"ASSISTANT","type":"PLANNER_RESPONSE","content":"planner reply"}"#,
+            "{\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\n${wide}\\n</USER_REQUEST>\"}",
+            r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n</USER_REQUEST>"}"#,
+        ], "\n")
+        std.sys.Fs.write("${dir}/transcript.jsonl", std.bytes.of_str("${lines}\n"))?
+
+        let sessions = antigravity_list_sessions("/brain")
+        assert sessions.len() == 1
+        assert sessions[0].session_id == "rev-1"
+        assert sessions[0].title.len() == 118
+        assert sessions[0].title.starts_with("a\u{AC00}")
+
+        let msgs = antigravity_read_messages("/brain", "rev-1", 3)
+        assert msgs.len() == 3
+        assert msgs[0].role == "agent" && msgs[0].text == "model reply"
+        assert msgs[1].role == "agent" && msgs[1].text == "planner reply"
+        assert msgs[2].role == "user" && msgs[2].text == wide
+        assert antigravity_read_messages("/brain", "rev-1", 0).is_empty()
+        assert antigravity_read_messages("/brain", "../rev-1", 3).is_empty()
     }
 }

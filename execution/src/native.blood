@@ -29,6 +29,17 @@ priv struct BridgeLink {
     child: Option<std.sys.IoChild>,
     proven: bool,
     unsupported: bool,
+    read_buf: std.bytes.Bytes,
+    read_start: u64,
+    no_wait_frame_change: bool,
+    no_frame_hash: bool,
+    no_focus_app: bool,
+    no_set_cursor_speed: bool,
+    no_audio_poll: bool,
+    no_audio_stop: bool,
+    no_reset_input: bool,
+    no_stop_stream: bool,
+    last_cursor_speed: Option<protocol.CursorSpeed>,
 }
 
 pub struct PersistentBridge {
@@ -310,20 +321,55 @@ priv fn send_line(mut child: std.sys.IoChild, request: str) -> bool {
     }
 }
 
-priv fn receive_line(mut child: std.sys.IoChild, timeout_ns: u64) -> Option<str> {
-    let buffer = std.bytes.Bytes.new()
-    let scanned: u64 = 0
+priv fn reset_link_state(mut link: BridgeLink) {
+    link.read_buf.clear()
+    link.read_start = 0
+    link.no_wait_frame_change = false
+    link.no_frame_hash = false
+    link.no_focus_app = false
+    link.no_set_cursor_speed = false
+    link.no_audio_poll = false
+    link.no_audio_stop = false
+    link.no_reset_input = false
+    link.no_stop_stream = false
+    link.last_cursor_speed = Option.None
+}
+
+priv fn receive_line(mut child: std.sys.IoChild, mut link: BridgeLink, timeout_ns: u64) -> Option<str> {
+    let started = std.perf.now_ns()
+    let scanned: u64 = link.read_start
     try {
         loop {
-            if child.read_stdout_within(mut buffer, timeout_ns)? == 0 { return Option.None }
-            let bytes = buffer.view_of()
-            while scanned < bytes.len() {
-                if bytes[scanned] == 10u8 {
-                    if scanned + 1 != bytes.len() { return Option.None }
-                    return Option.Some(std.text.from_utf8_slice(bytes[0..scanned])?)
+            let total = link.read_buf.len()
+            while scanned < total {
+                if link.read_buf.byte(scanned) == 10u8 {
+                    let line = link.read_buf.to_str_range(link.read_start, scanned)?
+                    let next = scanned + 1
+                    if next >= total {
+                        link.read_buf.clear()
+                        link.read_start = 0
+                    } else {
+                        link.read_start = next
+                    }
+                    return Option.Some(line)
                 }
                 scanned += 1
             }
+            if link.read_start > 0 {
+                let unread = total - link.read_start
+                if unread > 0 {
+                    link.read_buf.copy_within(0, link.read_start, unread)
+                    link.read_buf.truncate(unread)
+                } else {
+                    link.read_buf.clear()
+                }
+                link.read_start = 0
+                scanned = unread
+            }
+            let now = std.perf.now_ns()
+            let elapsed = if now >= started { now - started } else { 0 }
+            if elapsed >= timeout_ns { return Option.None }
+            if child.read_stdout_within(mut link.read_buf, timeout_ns - elapsed)? == 0 { return Option.None }
         }
     } catch {
         std.sys.IoError { .. } => Option.None,
@@ -331,7 +377,8 @@ priv fn receive_line(mut child: std.sys.IoChild, timeout_ns: u64) -> Option<str>
     }
 }
 
-priv fn start_daemon(bin: str) -> Result<std.sys.IoChild, Reply> needs { std.sys.Process } {
+priv fn start_daemon(mut link: BridgeLink, bin: str, mut probe_line: Option<str>) -> Result<std.sys.IoChild, Reply> needs { std.sys.Process } {
+    reset_link_state(mut link)
     let command = std.sys.command(bin)
     std.sys.arg(mut command, "--daemon")
     let options = std.sys.SpawnOptions.piped()
@@ -343,7 +390,7 @@ priv fn start_daemon(bin: str) -> Result<std.sys.IoChild, Reply> needs { std.sys
     }
     let .Some(child) = move spawned else { return Result.Err(Reply.Unavailable) }
     if send_line(mut child, DAEMON_PROBE) {
-        if receive_line(mut child, DAEMON_PROBE_TIMEOUT_NS) is .Some(line) {
+        if receive_line(mut child, mut link, DAEMON_PROBE_TIMEOUT_NS) is .Some(line) {
             let status: Option<ReplyStatus> = try {
                 Option.Some(std.json.decode(line)?)
             } catch {
@@ -352,13 +399,18 @@ priv fn start_daemon(bin: str) -> Result<std.sys.IoChild, Reply> needs { std.sys
             if status is .Some(probe) {
                 if !probe.ok && probe.error == "permission_denied" {
                     child.abort()
-                    return Result.Err(Reply.Line { text: line.clone() })
+                    reset_link_state(mut link)
+                    return Result.Err(Reply.Line { text: move line })
                 }
-                if probe.ok || probe.error != "invalid_request" { return Result.Ok(move child) }
+                if probe.ok || probe.error != "invalid_request" {
+                    probe_line = Option.Some(move line)
+                    return Result.Ok(move child)
+                }
             }
         }
     }
     child.abort()
+    reset_link_state(mut link)
     Result.Err(Reply.OneShot)
 }
 
@@ -373,6 +425,17 @@ priv fn still_running(move child: std.sys.IoChild) -> Option<std.sys.IoChild> ne
     Option.None
 }
 
+priv fn has_live_child(mut link: BridgeLink) -> bool needs { std.sys.Process } {
+    if std.mem.replace(mut link.child, Option.None) is .Some(current) {
+        if still_running(move current) is .Some(alive) {
+            keep_child(mut link, move alive)
+            return true
+        }
+        reset_link_state(mut link)
+    }
+    false
+}
+
 priv fn keep_child(mut link: BridgeLink, move child: std.sys.IoChild) needs { std.sys.Process } {
     match std.mem.replace(mut link.child, Option.Some(move child)) {
         .Some(stale) => stale.abort(),
@@ -380,13 +443,13 @@ priv fn keep_child(mut link: BridgeLink, move child: std.sys.IoChild) needs { st
     }
 }
 
-priv fn warm_child(mut link: BridgeLink, bin: str) -> Result<std.sys.IoChild, Reply> needs { std.sys.Process } {
+priv fn warm_child(mut link: BridgeLink, bin: str, mut probe_line: Option<str>) -> Result<std.sys.IoChild, Reply> needs { std.sys.Process } {
     if std.mem.replace(mut link.child, Option.None) is .Some(current) {
         if still_running(move current) is .Some(alive) {
             return Result.Ok(move alive)
         }
     }
-    start_daemon(bin)
+    start_daemon(mut link, bin, mut probe_line)
 }
 
 priv fn exchange(mut link: BridgeLink, bin: str, request: str, replayable: bool) -> Reply needs { std.sys.Process } {
@@ -394,7 +457,8 @@ priv fn exchange(mut link: BridgeLink, bin: str, request: str, replayable: bool)
     let attempt: u64 = 0
     while attempt < 2 {
         attempt += 1
-        let child = match warm_child(mut link, bin) {
+        let probe_line: Option<str> = Option.None
+        let child = match warm_child(mut link, bin, mut probe_line) {
             .Ok(ready) => move ready,
             .Err(reply) => {
                 if reply is .OneShot {
@@ -405,39 +469,61 @@ priv fn exchange(mut link: BridgeLink, bin: str, request: str, replayable: bool)
             },
         }
         link.proven = true
+        if request == DAEMON_PROBE {
+            if move probe_line is .Some(line) {
+                keep_child(mut link, move child)
+                return Reply.Line { text: move line }
+            }
+        }
         if send_line(mut child, request) {
-            if receive_line(mut child, BRIDGE_TIMEOUT_NS) is .Some(line) {
+            if receive_line(mut child, mut link, BRIDGE_TIMEOUT_NS) is .Some(line) {
                 keep_child(mut link, move child)
                 return Reply.Line { text: move line }
             }
         }
         child.abort()
+        reset_link_state(mut link)
         if !replayable { return Reply.Lost }
     }
     Reply.Lost
 }
 
 priv fn replayable_op(op: str) -> bool {
-    op == "permissions" || op == "observe" || op == "capture" || op == "frame_hash" || op == "wait_frame_change" || op == "audio_poll" || op == "element_at" || op == "cursor_pos"
+    op == "permissions" || op == "observe" || op == "capture" || op == "frame_hash" || op == "wait_frame_change" || op == "audio_poll" || op == "audio_caps" || op == "element_at" || op == "cursor_pos"
 }
 
 pub fn PersistentBridge.new(bridge_bin: str) -> PersistentBridge {
     PersistentBridge {
         bin: bridge_bin.clone(),
-        link: std.sync.Mutex.new(BridgeLink { child: Option.None, proven: false, unsupported: false }),
+        link: std.sync.Mutex.new(BridgeLink {
+            child: Option.None,
+            proven: false,
+            unsupported: false,
+            read_buf: std.bytes.Bytes.new(),
+            read_start: 0,
+            no_wait_frame_change: false,
+            no_frame_hash: false,
+            no_focus_app: false,
+            no_set_cursor_speed: false,
+            no_audio_poll: false,
+            no_audio_stop: false,
+            no_reset_input: false,
+            no_stop_stream: false,
+            last_cursor_speed: Option.None,
+        }),
     }
 }
 
 pub fn PersistentBridge.close(move b: PersistentBridge) needs { std.sys.Process } {
     let PersistentBridge { bin: _, link } = move b
-    let BridgeLink { child, proven: _, unsupported: _ } = std.sync.Mutex.into_inner(move link)
+    let BridgeLink { child, .. } = std.sync.Mutex.into_inner(move link)
     match move child {
         .Some(running) => running.abort(),
         .None => {},
     }
 }
 
-priv fn PersistentBridge.raw_request(b: PersistentBridge, op: str, args: str) -> str needs { std.sys.Process } fails { OsError } {
+priv fn bridge_raw_request(b: PersistentBridge, op: str, args: str) -> str needs { std.sys.Process } fails { OsError } {
     let request = bridge_request(op, args)
     let reply = b.link.with { mut link => exchange(mut link, b.bin, request, replayable_op(op)) }
     match move reply {
@@ -446,6 +532,10 @@ priv fn PersistentBridge.raw_request(b: PersistentBridge, op: str, args: str) ->
         .Unavailable => fail OsError.Failed { message: "cannot run OS bridge ${b.bin} for ${op}: check installation and execute permissions" },
         .Lost => fail OsError.Failed { message: "OS bridge exited or timed out before replying to ${op}" },
     }
+}
+
+priv fn PersistentBridge.raw_request(b: PersistentBridge, op: str, args: str) -> str needs { std.sys.Process } fails { OsError } {
+    bridge_raw_request(b, op, args)?
 }
 
 priv fn PersistentBridge.request(b: PersistentBridge, op: str, args: str) -> str needs { std.sys.Process } fails { OsError } {
@@ -459,6 +549,15 @@ priv fn PersistentBridge.outcome(b: PersistentBridge, op: str, args: str) -> Exe
     let outcome = parse_bridge_outcome(text)?
     if !outcome.ok { fail exit_error(text) }
     outcome
+}
+
+pub fn PersistentBridge.stop_stream(b: PersistentBridge) needs { std.sys.Process } {
+    let skip = b.link.with { mut link => has_live_child(mut link) && link.no_stop_stream }
+    if skip { return }
+    let res = try PersistentBridge.request(b, "stop_stream", "{}")
+    if res is .Err(OsError.Unsupported { .. }) {
+        b.link.with { mut link => if link.child.is_some() { link.no_stop_stream = true } }
+    }
 }
 
 priv fn parse_cursor_element(stdout: str) -> CursorElement fails { OsError } {
@@ -475,12 +574,11 @@ priv fn parse_cursor_element(stdout: str) -> CursorElement fails { OsError } {
 }
 
 priv fn parse_cursor_pos(stdout: str) -> protocol.Point fails { OsError } {
-    if reply_failed(stdout) { fail reply_error(stdout) }
     try {
         let point: protocol.Point = std.json.decode(stdout)?
         point
     } catch {
-        std.json.Bad { .. } => fail OsError.Failed { message: "invalid JSON from OS bridge" },
+        std.json.Bad { .. } => fail reply_error(stdout),
     }
 }
 
@@ -489,9 +587,17 @@ pub fn PersistentBridge.cursor_pos(b: PersistentBridge) -> protocol.Point needs 
 }
 
 pub fn PersistentBridge.cursor_element(b: PersistentBridge) -> CursorElement needs { std.sys.Process } fails { OsError } {
-    let at = PersistentBridge.cursor_pos(b)?
-    let args = std.json.encode(PointArgs { x: at.x, y: at.y })
-    parse_cursor_element(PersistentBridge.raw_request(b, "element_at", args)?)?
+    try {
+        parse_cursor_element(PersistentBridge.raw_request(b, "element_at", "{}")?)?
+    } catch {
+        OsError.Failed { message } => {
+            if !message.starts_with("invalid_request:") { fail OsError.Failed { message: message.clone() } }
+            let at = PersistentBridge.cursor_pos(b)?
+            let args = std.json.encode(PointArgs { x: at.x, y: at.y })
+            parse_cursor_element(PersistentBridge.raw_request(b, "element_at", args)?)?
+        },
+        e => fail e,
+    }
 }
 
 pub fn query_cursor_pos(bridge_bin: str) -> protocol.Point needs { std.sys.Process } fails { OsError } {
@@ -500,113 +606,192 @@ pub fn query_cursor_pos(bridge_bin: str) -> protocol.Point needs { std.sys.Proce
 }
 
 pub fn query_cursor_element(bridge_bin: str) -> CursorElement needs { std.sys.Process } fails { OsError } {
-    let at = query_cursor_pos(bridge_bin)?
-    let args = std.json.encode(PointArgs { x: at.x, y: at.y })
-    let text = call_bridge(bridge_bin, "element_at", bridge_request("element_at", args))?
-    parse_cursor_element(text)?
+    try {
+        let text = call_bridge(bridge_bin, "element_at", bridge_request("element_at", "{}"))?
+        parse_cursor_element(text)?
+    } catch {
+        OsError.Failed { message } => {
+            if !message.starts_with("invalid_request:") { fail OsError.Failed { message: message.clone() } }
+            let at = query_cursor_pos(bridge_bin)?
+            let args = std.json.encode(PointArgs { x: at.x, y: at.y })
+            let text = call_bridge(bridge_bin, "element_at", bridge_request("element_at", args))?
+            parse_cursor_element(text)?
+        },
+        e => fail e,
+    }
 }
 
 priv fn PersistentBridge.frame_hash(bridge: PersistentBridge) -> str needs { std.sys.Process } fails { OsError } {
-    let reply = try {
-        PersistentBridge.request(bridge, "frame_hash", "{}")?
+    let skip = bridge.link.with { mut link => has_live_child(mut link) && link.no_frame_hash }
+    if skip { return "" }
+    try {
+        let reply = PersistentBridge.raw_request(bridge, "frame_hash", "{}")?
+        parse_frame(reply)?.content_hash
     } catch {
-        OsError.Unsupported { .. } => return "",
+        OsError.Unsupported { .. } => {
+            bridge.link.with { mut link => if link.child.is_some() { link.no_frame_hash = true } }
+            ""
+        },
         e => fail e,
     }
-    parse_frame(reply)?.content_hash
 }
 
-pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend needs { std.sys.Process } {
-    let bridge: PersistentBridge = PersistentBridge.new(bridge_bin)
-    defer PersistentBridge.close(move bridge)
-
-    fn platform() -> protocol.Platform {
-        plat
+priv fn bridge_permissions(bridge: PersistentBridge) -> protocol.PermissionState needs { std.sys.Process } {
+    try {
+        parse_permissions(PersistentBridge.request(bridge, "permissions", "{}")?)?
+    } catch {
+        OsError.PermissionDenied { what } => protocol.PermissionState { note: what.clone() },
+        OsError.Unsupported { detail } => protocol.PermissionState { note: detail.clone() },
+        OsError.TargetNotFound { target } => protocol.PermissionState { note: target.clone() },
+        OsError.Failed { message } => protocol.PermissionState { note: message.clone() },
     }
+}
 
-    fn permissions() -> protocol.PermissionState {
-        try {
-            parse_permissions(PersistentBridge.request(bridge, "permissions", "{}")?)?
-        } catch {
-            OsError.PermissionDenied { what } => protocol.PermissionState { note: what.clone() },
-            OsError.Unsupported { detail } => protocol.PermissionState { note: detail.clone() },
-            OsError.TargetNotFound { target } => protocol.PermissionState { note: target.clone() },
-            OsError.Failed { message } => protocol.PermissionState { note: message.clone() },
+priv fn bridge_observe_tree(bridge: PersistentBridge) -> protocol.UiTreeSnapshot needs { std.sys.Process } fails { OsError } {
+    let text = PersistentBridge.raw_request(bridge, "observe", "{}")?
+    let tree = parse_tree(text)?
+    if tree.seq == 0 && tree.timestamp_ms == 0 && tree.app_name.is_empty() && tree.nodes.is_empty() {
+        if reply_failed(text) { fail exit_error(text) }
+    }
+    tree
+}
+
+priv fn bridge_wait_frame_change(bridge: PersistentBridge, since_hash: str, timeout_ms: u64) -> FrameChange needs { std.sys.Process } fails { OsError } {
+    let skip = bridge.link.with { mut link => has_live_child(mut link) && link.no_wait_frame_change }
+    if skip {
+        let h = PersistentBridge.frame_hash(bridge)?
+        return FrameChange { changed: !h.is_empty() && h != since_hash, content_hash: h }
+    }
+    let args = WaitFrameArgs { since_hash: since_hash.clone(), timeout_ms: timeout_ms }
+    let reply = try {
+        PersistentBridge.request(bridge, "wait_frame_change", std.json.encode(args))?
+    } catch {
+        OsError.Unsupported { .. } => {
+            bridge.link.with { mut link => if link.child.is_some() { link.no_wait_frame_change = true } }
+            let h = PersistentBridge.frame_hash(bridge)?
+            return FrameChange { changed: !h.is_empty() && h != since_hash, content_hash: h }
+        },
+        e => fail e,
+    }
+    parse_frame_change(reply)?
+}
+
+priv fn bridge_set_cursor_speed(bridge: PersistentBridge, speed: protocol.CursorSpeed) -> ExecOutcome needs { std.sys.Process } fails { OsError } {
+    let cached: Option<ExecOutcome> = bridge.link.with { mut link =>
+        if !has_live_child(mut link) { return Option.None }
+        if link.no_set_cursor_speed {
+            return Option.Some(ExecOutcome { ok: true, rung: .HidCoordinate, detail: "cursor speed unsupported by bridge" })
         }
-    }
-
-    fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError } {
-        parse_tree(PersistentBridge.request(bridge, "observe", "{}")?)?
-    }
-
-    fn frame_hash() -> str fails { OsError } {
-        PersistentBridge.frame_hash(bridge)?
-    }
-
-    fn wait_frame_change(since_hash: str, timeout_ms: u64) -> FrameChange fails { OsError } {
-        let args = WaitFrameArgs { since_hash: since_hash.clone(), timeout_ms: timeout_ms }
-        let reply = try {
-            PersistentBridge.request(bridge, "wait_frame_change", std.json.encode(args))?
-        } catch {
-            OsError.Unsupported { .. } => {
-                let h = PersistentBridge.frame_hash(bridge)?
-                return FrameChange { changed: !h.is_empty() && h != since_hash, content_hash: h }
-            },
-            e => fail e,
+        if link.last_cursor_speed == Option.Some(speed) {
+            return Option.Some(ExecOutcome { ok: true, rung: .HidCoordinate })
         }
-        parse_frame_change(reply)?
+        Option.None
     }
-
-    fn capture_frame() -> RawFrame fails { OsError } {
-        parse_frame(PersistentBridge.request(bridge, "capture", "{}")?)?
+    if move cached is .Some(outcome) { return outcome }
+    try {
+        let outcome = PersistentBridge.outcome(bridge, "set_cursor_speed", std.json.encode(CursorSpeedArgs { speed: speed }))?
+        bridge.link.with { mut link => if link.child.is_some() { link.last_cursor_speed = Option.Some(speed) } }
+        outcome
+    } catch {
+        OsError.Unsupported { .. } => {
+            bridge.link.with { mut link => if link.child.is_some() { link.no_set_cursor_speed = true } }
+            ExecOutcome { ok: true, rung: .HidCoordinate, detail: "cursor speed unsupported by bridge" }
+        },
+        e => fail e,
     }
+}
 
-    fn set_cursor_speed(speed: protocol.CursorSpeed) -> ExecOutcome fails { OsError } {
-        try {
-            PersistentBridge.outcome(bridge, "set_cursor_speed", std.json.encode(CursorSpeedArgs { speed: speed }))?
-        } catch {
-            OsError.Unsupported { .. } => ExecOutcome { ok: true, rung: .HidCoordinate, detail: "cursor speed unsupported by bridge" },
-            e => fail e,
+priv fn bridge_audio_stop(bridge: PersistentBridge, source: protocol.AudioSourceKind) -> ExecOutcome needs { std.sys.Process } fails { OsError } {
+    let skip = bridge.link.with { mut link => has_live_child(mut link) && link.no_audio_stop }
+    if skip {
+        return ExecOutcome { ok: true, rung: .HidCoordinate, detail: "audio stop unsupported by bridge" }
+    }
+    try {
+        PersistentBridge.outcome(bridge, "audio_stop", std.json.encode(AudioSourceArgs { source: source }))?
+    } catch {
+        OsError.Unsupported { .. } => {
+            bridge.link.with { mut link => if link.child.is_some() { link.no_audio_stop = true } }
+            ExecOutcome { ok: true, rung: .HidCoordinate, detail: "audio stop unsupported by bridge" }
+        },
+        e => fail e,
+    }
+}
+
+priv fn bridge_audio_poll(bridge: PersistentBridge, source: protocol.AudioSourceKind) -> AudioPollReply needs { std.sys.Process } fails { OsError } {
+    let skip = bridge.link.with { mut link => has_live_child(mut link) && link.no_audio_poll }
+    if skip { return AudioPollReply {} }
+    let reply = try {
+        PersistentBridge.request(bridge, "audio_poll", std.json.encode(AudioSourceArgs { source: source }))?
+    } catch {
+        OsError.Unsupported { .. } => {
+            bridge.link.with { mut link => if link.child.is_some() { link.no_audio_poll = true } }
+            return AudioPollReply {}
+        },
+        e => fail e,
+    }
+    parse_audio_poll(reply)?
+}
+
+priv fn bridge_reset_input(bridge: PersistentBridge) -> ExecOutcome needs { std.sys.Process } fails { OsError } {
+    let skip = bridge.link.with { mut link => has_live_child(mut link) && link.no_reset_input }
+    if skip {
+        return ExecOutcome { ok: true, rung: .HidCoordinate, detail: "input reset not supported by bridge" }
+    }
+    try {
+        PersistentBridge.outcome(bridge, "reset_input", "{}")?
+    } catch {
+        OsError.Unsupported { .. } => {
+            bridge.link.with { mut link => if link.child.is_some() { link.no_reset_input = true } }
+            ExecOutcome { ok: true, rung: .HidCoordinate, detail: "input reset not supported by bridge" }
+        },
+        e => fail e,
+    }
+}
+
+priv fn bridge_focus_app(bridge: PersistentBridge, app_pid: u32, window_id: u64, app_name: str) -> ExecOutcome needs { std.sys.Process } fails { OsError } {
+    let skip = bridge.link.with { mut link => has_live_child(mut link) && link.no_focus_app }
+    if skip {
+        if app_name.trim().is_empty() {
+            return ExecOutcome { ok: false, rung: .PostToPid, detail: "focus_app unsupported by bridge" }
         }
+        return PersistentBridge.outcome(bridge, "open_app", std.json.encode(AppArgs { app_name: app_name.clone() }))?
     }
-
-    fn audio_start(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } {
-        PersistentBridge.outcome(bridge, "audio_start", std.json.encode(AudioSourceArgs { source: source }))?
+    let args = FocusAppArgs { app_pid: app_pid, window_id: window_id, app_name: app_name.clone() }
+    try {
+        PersistentBridge.outcome(bridge, "focus_app", std.json.encode(args))?
+    } catch {
+        OsError.Unsupported { .. } => {
+            bridge.link.with { mut link => if link.child.is_some() { link.no_focus_app = true } }
+            if app_name.trim().is_empty() {
+                ExecOutcome { ok: false, rung: .PostToPid, detail: "focus_app unsupported by bridge" }
+            } else {
+                PersistentBridge.outcome(bridge, "open_app", std.json.encode(AppArgs { app_name: app_name.clone() }))?
+            }
+        },
+        e => fail e,
     }
+}
 
-    fn audio_stop(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } {
-        try {
-            PersistentBridge.outcome(bridge, "audio_stop", std.json.encode(AudioSourceArgs { source: source }))?
-        } catch {
-            OsError.Unsupported { .. } => ExecOutcome { ok: true, rung: .HidCoordinate, detail: "audio stop unsupported by bridge" },
-            e => fail e,
-        }
-    }
-
-    fn audio_poll(source: protocol.AudioSourceKind) -> AudioPollReply fails { OsError } {
-        let reply = try {
-            PersistentBridge.request(bridge, "audio_poll", std.json.encode(AudioSourceArgs { source: source }))?
-        } catch {
-            OsError.Unsupported { .. } => return AudioPollReply {},
-            e => fail e,
-        }
-        parse_audio_poll(reply)?
-    }
-
+pub layer NativeOsBackendOn(bridge: PersistentBridge, plat: protocol.Platform): OsBackend needs { std.sys.Process } {
+    fn platform() -> protocol.Platform { plat }
+    fn permissions() -> protocol.PermissionState { bridge_permissions(bridge) }
+    fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError } { bridge_observe_tree(bridge)? }
+    fn frame_hash() -> str fails { OsError } { PersistentBridge.frame_hash(bridge)? }
+    fn wait_frame_change(since_hash: str, timeout_ms: u64) -> FrameChange fails { OsError } { bridge_wait_frame_change(bridge, since_hash, timeout_ms)? }
+    fn capture_frame() -> RawFrame fails { OsError } { parse_frame(PersistentBridge.raw_request(bridge, "capture", "{}")?)? }
+    fn set_cursor_speed(speed: protocol.CursorSpeed) -> ExecOutcome fails { OsError } { bridge_set_cursor_speed(bridge, speed)? }
+    fn audio_start(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } { PersistentBridge.outcome(bridge, "audio_start", std.json.encode(AudioSourceArgs { source: source }))? }
+    fn audio_stop(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } { bridge_audio_stop(bridge, source)? }
+    fn audio_poll(source: protocol.AudioSourceKind) -> AudioPollReply fails { OsError } { bridge_audio_poll(bridge, source)? }
     fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
-        let args = ClickArgs { x: point.x, y: point.y, button: button, clicks: clicks, modifiers: modifiers.clone() }
-        PersistentBridge.outcome(bridge, "click", std.json.encode(args))?
+        PersistentBridge.outcome(bridge, "click", std.json.encode(ClickArgs { x: point.x, y: point.y, button: button, clicks: clicks, modifiers: modifiers.clone() }))?
     }
-
     fn move_cursor(point: protocol.Point) -> ExecOutcome fails { OsError } {
         PersistentBridge.outcome(bridge, "move_cursor", std.json.encode(PointArgs { x: point.x, y: point.y }))?
     }
-
     fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
-        let args = DragArgs { from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y, button: button, modifiers: modifiers.clone() }
-        PersistentBridge.outcome(bridge, "drag", std.json.encode(args))?
+        PersistentBridge.outcome(bridge, "drag", std.json.encode(DragArgs { from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y, button: button, modifiers: modifiers.clone() }))?
     }
-
     fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
         let args = ScrollArgs { dx: dx, dy: dy, modifiers: modifiers.clone() }
         if point is .Some(at) {
@@ -615,64 +800,90 @@ pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend n
         }
         PersistentBridge.outcome(bridge, "scroll", std.json.encode(args))?
     }
-
     fn type_text(text: str, submit: bool) -> ExecOutcome fails { OsError } {
         PersistentBridge.outcome(bridge, "type_text", std.json.encode(TypeArgs { text: text.clone(), submit: submit }))?
     }
-
     fn paste(text: str) -> ExecOutcome fails { OsError } {
         PersistentBridge.outcome(bridge, "paste", std.json.encode(PasteArgs { text: text.clone() }))?
     }
-
     fn key_combo(keys: Vec<str>) -> ExecOutcome fails { OsError } {
         PersistentBridge.outcome(bridge, "key_combo", std.json.encode(KeyArgs { keys: keys.clone() }))?
     }
-
     fn key_hold(key: str, down: bool) -> ExecOutcome fails { OsError } {
         PersistentBridge.outcome(bridge, "key_hold", std.json.encode(KeyHoldArgs { key: key.clone(), down: down }))?
     }
-
-    fn reset_input() -> ExecOutcome fails { OsError } {
-        try {
-            PersistentBridge.outcome(bridge, "reset_input", "{}")?
-        } catch {
-            OsError.Unsupported { .. } => ExecOutcome { ok: true, rung: .HidCoordinate, detail: "input reset not supported by bridge" },
-            e => fail e,
-        }
-    }
-
+    fn reset_input() -> ExecOutcome fails { OsError } { bridge_reset_input(bridge)? }
     fn open_app(app_name: str) -> ExecOutcome fails { OsError } {
         PersistentBridge.outcome(bridge, "open_app", std.json.encode(AppArgs { app_name: app_name.clone() }))?
     }
-
-    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> ExecOutcome fails { OsError } {
-        let args = FocusAppArgs { app_pid: app_pid, window_id: window_id, app_name: app_name.clone() }
-        try {
-            PersistentBridge.outcome(bridge, "focus_app", std.json.encode(args))?
-        } catch {
-            OsError.Unsupported { .. } => {
-                if app_name.trim().is_empty() {
-                    ExecOutcome { ok: false, rung: .PostToPid, detail: "focus_app unsupported by bridge" }
-                } else {
-                    PersistentBridge.outcome(bridge, "open_app", std.json.encode(AppArgs { app_name: app_name.clone() }))?
-                }
-            },
-            e => fail e,
-        }
-    }
-
+    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> ExecOutcome fails { OsError } { bridge_focus_app(bridge, app_pid, window_id, app_name)? }
     fn open_url(url: str) -> ExecOutcome fails { OsError } {
         PersistentBridge.outcome(bridge, "open_url", std.json.encode(UrlArgs { url: url.clone() }))?
     }
-
     fn ax_action(node_id: str, action: str) -> ExecOutcome fails { OsError } {
-        let args = AxActionArgs { node_id: node_id.clone(), action: action.clone() }
-        PersistentBridge.outcome(bridge, "ax_action", std.json.encode(args))?
+        PersistentBridge.outcome(bridge, "ax_action", std.json.encode(AxActionArgs { node_id: node_id.clone(), action: action.clone() }))?
     }
-
     fn ax_set_value(node_id: str, value: str) -> ExecOutcome fails { OsError } {
-        let args = AxValueArgs { node_id: node_id.clone(), value: value.clone() }
-        PersistentBridge.outcome(bridge, "ax_set_value", std.json.encode(args))?
+        PersistentBridge.outcome(bridge, "ax_set_value", std.json.encode(AxValueArgs { node_id: node_id.clone(), value: value.clone() }))?
+    }
+}
+
+pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend needs { std.sys.Process } {
+    let bridge: PersistentBridge = PersistentBridge.new(bridge_bin)
+    defer PersistentBridge.close(move bridge)
+
+    fn platform() -> protocol.Platform { plat }
+    fn permissions() -> protocol.PermissionState { bridge_permissions(bridge) }
+    fn observe_tree() -> protocol.UiTreeSnapshot fails { OsError } { bridge_observe_tree(bridge)? }
+    fn frame_hash() -> str fails { OsError } { PersistentBridge.frame_hash(bridge)? }
+    fn wait_frame_change(since_hash: str, timeout_ms: u64) -> FrameChange fails { OsError } { bridge_wait_frame_change(bridge, since_hash, timeout_ms)? }
+    fn capture_frame() -> RawFrame fails { OsError } { parse_frame(PersistentBridge.raw_request(bridge, "capture", "{}")?)? }
+    fn set_cursor_speed(speed: protocol.CursorSpeed) -> ExecOutcome fails { OsError } { bridge_set_cursor_speed(bridge, speed)? }
+    fn audio_start(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } { PersistentBridge.outcome(bridge, "audio_start", std.json.encode(AudioSourceArgs { source: source }))? }
+    fn audio_stop(source: protocol.AudioSourceKind) -> ExecOutcome fails { OsError } { bridge_audio_stop(bridge, source)? }
+    fn audio_poll(source: protocol.AudioSourceKind) -> AudioPollReply fails { OsError } { bridge_audio_poll(bridge, source)? }
+    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "click", std.json.encode(ClickArgs { x: point.x, y: point.y, button: button, clicks: clicks, modifiers: modifiers.clone() }))?
+    }
+    fn move_cursor(point: protocol.Point) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "move_cursor", std.json.encode(PointArgs { x: point.x, y: point.y }))?
+    }
+    fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "drag", std.json.encode(DragArgs { from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y, button: button, modifiers: modifiers.clone() }))?
+    }
+    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>, modifiers: Vec<str>) -> ExecOutcome fails { OsError } {
+        let args = ScrollArgs { dx: dx, dy: dy, modifiers: modifiers.clone() }
+        if point is .Some(at) {
+            args.x = Option.Some(at.x)
+            args.y = Option.Some(at.y)
+        }
+        PersistentBridge.outcome(bridge, "scroll", std.json.encode(args))?
+    }
+    fn type_text(text: str, submit: bool) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "type_text", std.json.encode(TypeArgs { text: text.clone(), submit: submit }))?
+    }
+    fn paste(text: str) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "paste", std.json.encode(PasteArgs { text: text.clone() }))?
+    }
+    fn key_combo(keys: Vec<str>) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "key_combo", std.json.encode(KeyArgs { keys: keys.clone() }))?
+    }
+    fn key_hold(key: str, down: bool) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "key_hold", std.json.encode(KeyHoldArgs { key: key.clone(), down: down }))?
+    }
+    fn reset_input() -> ExecOutcome fails { OsError } { bridge_reset_input(bridge)? }
+    fn open_app(app_name: str) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "open_app", std.json.encode(AppArgs { app_name: app_name.clone() }))?
+    }
+    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> ExecOutcome fails { OsError } { bridge_focus_app(bridge, app_pid, window_id, app_name)? }
+    fn open_url(url: str) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "open_url", std.json.encode(UrlArgs { url: url.clone() }))?
+    }
+    fn ax_action(node_id: str, action: str) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "ax_action", std.json.encode(AxActionArgs { node_id: node_id.clone(), action: action.clone() }))?
+    }
+    fn ax_set_value(node_id: str, value: str) -> ExecOutcome fails { OsError } {
+        PersistentBridge.outcome(bridge, "ax_set_value", std.json.encode(AxValueArgs { node_id: node_id.clone(), value: value.clone() }))?
     }
 }
 
@@ -694,14 +905,24 @@ priv fn shell_command(command: str, cwd: str, posix: bool) -> std.sys.Command {
     }
 }
 
+priv fn probe_bin_sh() -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists("/bin/sh")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 pub layer LocalShellExecutor(): ShellExecutor needs { std.sys.Fs, std.sys.Process } {
+    let has_bin_sh: bool = probe_bin_sh()
+
     fn run(command: str, cwd: Option<str>) -> ExecOutcome fails { OsError } {
         let dir = match cwd {
             .Some(path) => path.clone(),
             .None => "",
         }
         try {
-            let shell = shell_command(command, dir, std.sys.Fs.exists("/bin/sh")?)
+            let shell = shell_command(command, dir, has_bin_sh)
             let output = std.sys.Process.run_status(shell)?
             ExecOutcome { ok: exited_cleanly(output.status), rung: .Shell, detail: bounded_detail(output.stdout) }
         } catch {
@@ -735,6 +956,21 @@ pub fn push_audio_segment(state: std.sync.Shared<std.sync.Mutex<AudioRingState>>
     state.with_mutex { mut ring =>
         if source_enabled(ring, seg.source) {
             ring.segments.push(seg.clone())
+        }
+        let count = ring.segments.len()
+        if count > max_segments {
+            ring.segments = ring.segments.slice(count - max_segments, count)
+        }
+    }
+}
+
+priv fn push_audio_segments(state: std.sync.Shared<std.sync.Mutex<AudioRingState>>, segments: Vec<protocol.AudioTranscriptSegment>, max_segments: u64) {
+    if segments.is_empty() { return }
+    state.with_mutex { mut ring =>
+        for seg in segments {
+            if source_enabled(ring, seg.source) {
+                ring.segments.push(seg.clone())
+            }
         }
         let count = ring.segments.len()
         if count > max_segments {
@@ -828,7 +1064,7 @@ pub layer StreamingAudioBridge(state: std.sync.Shared<std.sync.Mutex<AudioRingSt
         provide { LocalAudioBridge(state, caps) } {
             if (source.is_none() || source == .Some(.Mic)) && AudioBridge.is_enabled(.Mic) {
                 if (try OsBackend.audio_poll(.Mic)) is .Ok(reply) {
-                    for seg in reply.segments { push_audio_segment(state, seg, 64) }
+                    push_audio_segments(state, reply.segments, 64)
                 }
             }
             AudioBridge.recent_transcript(source, window_sec)

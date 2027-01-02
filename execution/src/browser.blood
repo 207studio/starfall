@@ -43,15 +43,50 @@ const send = (method, params = {}) => new Promise((resolve) => {
   socket.send(JSON.stringify({ id: serial, method, params }));
 });
 const onElement = async (body, waitMs = 0) => {
-  const expression = `(() => { const el = document.querySelector(${JSON.stringify(action.selector)}); if (!el) return null; ${body} })()`;
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    const { result, exceptionDetails } = await send("Runtime.evaluate", { expression, returnByValue: true });
-    if (exceptionDetails) refuse("failed", exceptionDetails.exception?.description ?? exceptionDetails.text);
-    if (result.value != null) return result.value;
-    if (Date.now() >= deadline) refuse("target_not_found", action.selector);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
+  const selector = JSON.stringify(action.selector);
+  const timeout = Math.max(0, Number(waitMs) || 0);
+  const expression = `(() => {
+    const run = () => { const el = document.querySelector(${selector}); if (!el) return null; ${body} };
+    const immediate = run();
+    if (immediate != null || ${timeout} <= 0) return immediate;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let rafId = 0;
+      let timerId = 0;
+      const observer = new MutationObserver(() => check());
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        observer.disconnect();
+        if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+        if (timerId) clearTimeout(timerId);
+        fn(value);
+      };
+      const check = () => {
+        if (settled) return;
+        try {
+          const value = run();
+          if (value != null) { finish(resolve, value); return; }
+        } catch (error) {
+          finish(reject, error);
+          return;
+        }
+        if (!rafId && typeof requestAnimationFrame === "function") {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            check();
+          });
+        }
+      };
+      observer.observe(document, { childList: true, subtree: true, attributes: true });
+      timerId = setTimeout(() => finish(resolve, null), ${timeout});
+      check();
+    });
+  })()`;
+  const { result, exceptionDetails } = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+  if (exceptionDetails) refuse("failed", exceptionDetails.exception?.description ?? exceptionDetails.text);
+  if (result.value == null) refuse("target_not_found", action.selector);
+  return result.value;
 };
 if (action.kind === "navigate") {
   await send("Page.enable");

@@ -240,7 +240,7 @@ html, body {
 .lens-btn:active { transform: scale(0.92); }
 .lens-btn[aria-pressed="true"] { background: var(--me); color: var(--on-me); }
 .undo-btn[hidden] { display: none; }
-.undo-btn { color: var(--gold); }
+.undo-btn { color: var(--me); }
 
 .speed-btn {
   width: 44px;

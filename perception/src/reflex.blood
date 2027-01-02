@@ -462,12 +462,76 @@ priv fn compound_safe_action(action: protocol.ActionCommand) -> bool {
     }
 }
 
+priv fn normalize_key_token(raw: str) -> Option<(str, bool)> {
+    let tok = raw.trim()
+    if tok.is_empty() { return Option.None }
+    match tok {
+        "cmd" | "command" | "meta" | "super" | "win" => .Some(("cmd", true)),
+        "ctrl" | "control" => .Some(("ctrl", true)),
+        "alt" | "option" | "opt" => .Some(("alt", true)),
+        "shift" => .Some(("shift", true)),
+        "enter" | "return" => .Some(("enter", false)),
+        "esc" | "escape" => .Some(("escape", false)),
+        "tab" => .Some(("tab", false)),
+        "space" => .Some(("space", false)),
+        "backspace" => .Some(("backspace", false)),
+        "delete" | "del" => .Some(("delete", false)),
+        "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" => .Some((tok.clone(), false)),
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => .Some((tok.clone(), false)),
+        "[" | "]" | "-" | "=" | "/" | "," | "." | ";" | "`" => .Some((tok.clone(), false)),
+        _ => {
+            if tok.len() == 1 {
+                let b = tok.byte(0)
+                if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                    return .Some((tok.clone(), false))
+                }
+            }
+            Option.None
+        },
+    }
+}
+
+priv fn parse_key_chord(expr: str, explicit: bool) -> Option<Vec<str>> {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() || trimmed.contains(" ") { return Option.None }
+    let has_plus = trimmed.contains("+")
+    if !explicit && !has_plus { return Option.None }
+    let parts = trimmed.split("+")
+    let keys: Vec<str> = []
+    let main_count: u32 = 0
+    for part in parts {
+        let .Some(parsed) = normalize_key_token(part) else { return Option.None }
+        if !parsed.1 { main_count += 1 }
+        if !keys.contains(parsed.0) { keys.push(parsed.0) }
+    }
+    if main_count != 1 || keys.is_empty() { return Option.None }
+    if !has_plus && keys.len() == 1 && keys[0].len() == 1 { return Option.None }
+    .Some(keys)
+}
+
+priv fn key_combo_command(g: str) -> Option<protocol.ActionCommand> {
+    for prefix in ["press ", "hit "] {
+        if strip_start(g, prefix) is .Some(rest) {
+            if parse_key_chord(rest, true) is .Some(keys) { return combo(move keys) }
+            return Option.None
+        }
+    }
+    for suffix in [" 눌러 줘", " 눌러줘", " 눌러", " 누르기"] {
+        if strip_end(g, suffix) is .Some(rest) {
+            if parse_key_chord(rest, true) is .Some(keys) { return combo(move keys) }
+        }
+    }
+    if parse_key_chord(g, false) is .Some(keys) { return combo(move keys) }
+    Option.None
+}
+
 priv fn match_reflex_with_target(goal: str, snap: protocol.UiTreeSnapshot, fallback_editable_id: Option<str>) -> Option<protocol.ActionCommand> {
     let raw = goal.trim()
     if raw.is_empty() || raw.contains("\n") || raw.contains("\r") { return Option.None }
     let g = trim_punctuation(normalize_text(raw))
     if g.is_empty() { return Option.None }
     if fixed_command(g, snap) is .Some(command) { return .Some(move command) }
+    if key_combo_command(g) is .Some(command) { return .Some(move command) }
     if type_command(raw, snap, fallback_editable_id) is .Some(typed) { return .Some(move typed) }
     if is_compound(g) || is_free_text(g) { return Option.None }
     if click_label(g) is .Some(label) { return click_command(snap, label) }
@@ -510,5 +574,6 @@ pub fn match_steering_reflex(note: str, snap: protocol.UiTreeSnapshot) -> Option
         return .Some(protocol.ActionCommand.Abort { reason: "stopped by user steering" })
     }
     if fixed_command(g, snap) is .Some(command) { return .Some(move command) }
+    if key_combo_command(g) is .Some(command) { return .Some(move command) }
     Option.None
 }

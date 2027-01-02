@@ -567,3 +567,16 @@ test "compound reflex tracks clicked editable target and expanded connectors and
     assert app("디스코드 열어줘") == "Discord"
     assert app("커서 실행해 줘") == "Cursor"
 }
+
+test "explicit key chord reflex handles shortcuts without matching prose" {
+    let s = editor()
+    assert match_reflex("press cmd+f", s) == .Some(protocol.ActionCommand.KeyCombo { keys: ["cmd", "f"] })
+    assert match_reflex("cmd+shift+t", s) == .Some(protocol.ActionCommand.KeyCombo { keys: ["cmd", "shift", "t"] })
+    assert match_reflex("ctrl+c 눌러줘", s) == .Some(protocol.ActionCommand.KeyCombo { keys: ["ctrl", "c"] })
+    assert match_reflex("press tab", s) == .Some(protocol.ActionCommand.KeyCombo { keys: ["tab"] })
+    assert match_reflex("hit esc", s) == .Some(protocol.ActionCommand.KeyCombo { keys: ["escape"] })
+    assert match_steering_reflex("press cmd+z", s) == .Some(protocol.ActionCommand.KeyCombo { keys: ["cmd", "z"] })
+    assert match_reflex("press the save button", s) == Option.None
+    assert match_reflex("press a", s) == Option.None
+    assert match_reflex("cmd", s) == Option.None
+}

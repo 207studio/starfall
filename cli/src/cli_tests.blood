@@ -444,3 +444,83 @@ test "live commands refuse a remote constellation url" {
         }
     }
 }
+
+priv const OBSERVE_DAEMON_BRIDGE: str = r#"#!/bin/sh
+if [ "$1" = "--rpc" ]; then echo rpc >> "$0.rpc"; exit 1; fi
+[ "$1" = "--daemon" ] || exit 64
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$0.log"
+  case "$request" in
+    *'"op":"permissions"'*) echo '{"accessibility":true,"screen_recording":true,"input_monitoring":true}' ;;
+    *'"op":"observe"'*) echo '{"seq":1,"app_name":"Finder","window_title":"Desktop","nodes":[]}' ;;
+    *'"op":"audio_caps"'*) echo '{"mic_available":true,"loopback_available":false,"local_stt_ready":false}' ;;
+    *) echo '{"ok":false,"error":"unknown_op"}' ;;
+  esac
+done
+"#
+
+test "cli skips audio_caps probe and unused binary discovery on non-audio commands" {
+    assert !command_uses_audio(parse_args(["observe"]))
+    assert !command_uses_audio(parse_args(["capture"]))
+    assert !command_uses_audio(parse_args(["run", "click Save"]))
+    assert !command_uses_audio(parse_args(["test", "spec.json"]))
+    assert command_uses_audio(parse_args(["doctor"]))
+    assert command_uses_audio(parse_args(["serve"]))
+    assert command_uses_audio(parse_args(["up"]))
+    assert command_uses_audio(parse_args(["mcp"]))
+
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env_of([("HOME", "/Users/me")])), std.sys.SystemProcess } {
+        put("/System/Library/CoreServices/SystemVersion.plist", "x")?
+        put("platforms/macos/build/starfall-os-macos", "x")?
+        put("platforms/macos/build/starfall-overlay", "x")?
+        put("platforms/macos/build/starfall-hud", "x")?
+        let obs = locate(parse_args(["observe"]), StackOptions {})
+        assert !obs.bridge.is_empty() && obs.overlay.is_empty() && obs.hud.is_empty()
+        let srv = locate(parse_args(["serve"]), StackOptions {})
+        assert !srv.bridge.is_empty() && !srv.overlay.is_empty() && srv.hud.is_empty()
+        let up = locate(parse_args(["up"]), StackOptions {})
+        assert !up.bridge.is_empty() && !up.overlay.is_empty() && !up.hud.is_empty()
+        assert missing_explicit(parse_args(["serve", "--overlay-bin", "/absent/ov"]), StackOptions {}) == "/absent/ov"
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if file_exists("/bin/sh") {
+            let dir = "/tmp/starfall-cli-audio-skip-${std.sys.Process.pid()}-${std.sync.next_unique_id()}"
+            std.sys.Fs.make_dir_all(dir)?
+            let bin = "${dir}/bridge.sh"
+            std.sys.Fs.write(bin, std.bytes.of_str(OBSERVE_DAEMON_BRIDGE))?
+            let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+x", bin.clone()]))?
+            let output: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new(std.sync.Mutex.new(""))
+            defer { std.sync.Shared.release_mutex(move output) }
+            let code = provide { CaptureStdio(output) } {
+                dispatch_command(parse_args(["observe", "--bridge-bin", bin.clone()]))
+            }
+            assert code == 0
+            assert output.with_mutex { mut g => g.contains("Finder") }
+            assert !std.sys.Fs.exists("${bin}.rpc")?
+            let log = std.sys.Fs.read_text("${bin}.log")?
+            assert log.contains(r#""op":"observe""#)
+            assert !log.contains("audio_caps")
+            let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/rm", "-rf", dir]))?
+        }
+    }
+}
+
+test "capture writes image without cloning bytes_b64 when json flag is off" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    state.with_mutex { mut g => g.frame.bytes_b64 = "QUJD" }
+    let output: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new(std.sync.Mutex.new(""))
+    defer { std.sync.Shared.release_mutex(move output) }
+    provide { std.sys.MemFs, execution.MockOsBackend(state), CaptureStdio(output) } {
+        std.sys.Fs.make_dir_all("/shots")?
+        assert run_capture_job(false, "/shots/a.png") == 0
+        assert std.sys.Fs.read_text("/shots/a.png")? == "ABC"
+        let first = output.with_mutex { mut g => std.mem.replace(mut g, "") }
+        assert first.contains(r#""bytes_b64":"""#) && first.contains(r#""content_hash":"frame-1""#)
+        assert run_capture_job(true, "/shots/b.png") == 0
+        assert std.sys.Fs.read_text("/shots/b.png")? == "ABC"
+        let second = output.with_mutex { mut g => g.clone() }
+        assert second.contains(r#""bytes_b64":"QUJD""#)
+    }
+}

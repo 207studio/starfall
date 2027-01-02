@@ -21,6 +21,7 @@
   const bridge = window.webkit?.messageHandlers?.starfallHud;
   const regionBtn = $("btn-region");
   const pickBtn = $("btn-pick");
+  const undoBtn = $("btn-undo");
   const speedBtn = $("btn-speed");
   const micBtn = $("btn-mic");
   const waveBtn = $("btn-wave");
@@ -318,6 +319,40 @@
     showSpeed(cursorSpeed);
     const data = await api("settings").catch(() => null);
     if (!speedChanged) showSpeed(data?.cursor_speed ?? data?.cursorSpeed);
+    const dz = data?.takeover_deadzone_pt ?? data?.takeoverDeadzonePt;
+    if (typeof dz === "number" && Number.isFinite(dz)) {
+      bridge?.postMessage({ op: "setTakeoverDeadzone", pt: dz });
+    }
+  }
+
+  function showUndo(status) {
+    if (!undoBtn) return;
+    const can = Boolean(status?.can_undo);
+    undoBtn.hidden = !can;
+    undoBtn.disabled = !can || busy;
+    const label = status?.label ? `방금 ${status.label} 되돌리기` : "방금 동작 되돌리기";
+    undoBtn.title = label;
+    undoBtn.setAttribute("aria-label", label);
+  }
+
+  async function refreshUndo() {
+    if (!undoBtn) return;
+    const data = await api("undo").catch(() => null);
+    showUndo(data);
+  }
+
+  async function undoLast() {
+    if (!undoBtn || busy || undoBtn.hidden) return;
+    undoBtn.disabled = true;
+    try {
+      const res = await api("undo", {});
+      showWhisper(res.summary || "방금 동작을 되돌렸어요.", 2200);
+      setFace("idle");
+    } catch (err) {
+      showWhisper(err.message || "되돌릴 수 없어요.", 2600);
+    } finally {
+      refreshUndo();
+    }
   }
 
   function cycleSpeed() {
@@ -531,10 +566,14 @@
     progress(running ? "확인 중" : "");
     request = running ? new AbortController() : null;
     pickBtn.disabled = regionBtn.disabled = running;
+    if (undoBtn) undoBtn.disabled = running || undoBtn.hidden;
     bridge?.postMessage({ op: "setBusy", busy: running });
     if (!running) {
       setDriving(false);
-      setTimeout(refreshEvents, 250);
+      setTimeout(() => {
+        refreshEvents();
+        refreshUndo();
+      }, 250);
     }
     clearTimeout(slowTimer);
   }
@@ -977,6 +1016,7 @@
   });
   yesBtn.addEventListener("click", () => approve(true));
   noBtn.addEventListener("click", () => approve(false));
+  undoBtn?.addEventListener("click", undoLast);
   speedBtn.addEventListener("click", cycleSpeed);
   micBtn.addEventListener("click", () => toggleVoice("mic"));
   waveBtn.addEventListener("click", () => toggleVoice("wave"));

@@ -759,3 +759,26 @@ test("turning off voice or unloading aborts a late audio poll before it can subm
     assert.equal(count(h, "ask"), 0);
   }
 });
+
+test("deadzone setting syncs to native bridge and undo button reverses last action", async () => {
+  let undoState = { can_undo: true, label: "스크롤", remaining: 1 };
+  const h = await hud({
+    ask: () => ({ state: "completed", summary: "완료" }),
+    routes: {
+      settings: () => ({ cursor_speed: "normal", takeover_deadzone_pt: 72 }),
+      undo: () => undoState,
+    },
+  });
+  const dzMsg = h.messages.find(m => m.op === "setTakeoverDeadzone");
+  assert.equal(dzMsg?.pt, 72);
+  await h.submit("scroll down");
+  h.fire(250);
+  await flush();
+  assert.equal(h.nodes["btn-undo"].hidden, false);
+  assert.match(h.nodes["btn-undo"].title, /스크롤/);
+  undoState = { ok: true, undone: true, summary: "스크롤 되돌렸어요.", can_undo: false, remaining: 0 };
+  h.nodes["btn-undo"].click();
+  await flush();
+  assert.equal(h.nodes["whisper-text"].textContent, "스크롤 되돌렸어요.");
+  assert.equal(h.nodes["btn-undo"].hidden, true);
+});

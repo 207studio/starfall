@@ -1,6 +1,6 @@
 # Starfall
 
-Starfall is a local desktop perception, pointing, and execution engine written in **Blood 0.0.22**, paired with thin native OS shells (macOS, Windows, Linux) and a floating Web HUD.
+Starfall is a local desktop perception, pointing, and execution engine written in **Blood 0.0.30**, paired with thin native OS shells (macOS, Windows, Linux) and a floating Web HUD.
 
 ## Architecture Overview
 
@@ -22,7 +22,7 @@ Starfall separates **pointing and execution** (local OS control) from **reasonin
 
 ## Build & Test
 
-Requires **Blood 0.0.22** and **VEIN** (`vein`).
+Requires **Blood 0.0.30** and **VEIN** (`vein`).
 
 ```bash
 vein blood check

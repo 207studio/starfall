@@ -13,16 +13,130 @@ pub fn same_element(before: Option<protocol.UiNode>, current: Option<protocol.Ui
         a.secure == b.secure && a.enabled == b.enabled
 }
 
-pub fn tree_digest(tree: protocol.UiTreeSnapshot) -> str {
-    let stable = tree.clone()
-    stable.seq = 0
-    stable.timestamp_ms = 0
-    let encoded = std.json.encode(stable)
-    let hash: u64 = 5381
-    for c in encoded.chars() {
-        hash = (hash * 257 + c.to_u64()) % 36028797018963913
+priv const FNV_OFFSET_BASIS: u64 = 14695981039346656037
+priv const FNV_PRIME: u64 = 1099511628211
+
+priv fn fnv_byte(h: u64, b: u8) -> u64 {
+    std.u64.wrapping_mul(h ^ b.to_u64(), FNV_PRIME)
+}
+
+priv fn fnv_u32(h: u64, v: u32) -> u64 {
+    let x = v.to_u64()
+    let out = fnv_byte(h, (x & 255).to_u8())
+    out = fnv_byte(out, ((x >> 8) & 255).to_u8())
+    out = fnv_byte(out, ((x >> 16) & 255).to_u8())
+    fnv_byte(out, ((x >> 24) & 255).to_u8())
+}
+
+priv fn fnv_u64(h: u64, v: u64) -> u64 {
+    let out = h
+    for shift in 0..8 {
+        out = fnv_byte(out, ((v >> (shift * 8)) & 255).to_u8())
     }
-    "$hash"
+    out
+}
+
+priv fn fnv_i32(h: u64, v: i32) -> u64 {
+    fnv_u32(h, v.to_u32())
+}
+
+priv fn fnv_f64(h: u64, v: f64) -> u64 {
+    let bits: u64 = if v == 0.0 { 0u64 } else { std.f64.to_bits(v) }
+    fnv_u64(h, bits)
+}
+
+priv fn fnv_bool(h: u64, v: bool) -> u64 {
+    fnv_byte(h, if v { 1u8 } else { 0u8 })
+}
+
+priv fn fnv_str(h: u64, s: str) -> u64 {
+    let n = s.len()
+    let out = fnv_u64(h, n)
+    for i in 0..n {
+        out = fnv_byte(out, s.byte(i))
+    }
+    out
+}
+
+priv fn fnv_opt_str(h: u64, opt: Option<str>) -> u64 {
+    if opt is .Some(v) {
+        fnv_str(fnv_byte(h, 1u8), v)
+    } else {
+        fnv_byte(h, 0u8)
+    }
+}
+
+priv fn fnv_rect(h: u64, r: protocol.Rect) -> u64 {
+    let out = fnv_i32(h, r.x)
+    out = fnv_i32(out, r.y)
+    out = fnv_u32(out, r.w)
+    fnv_u32(out, r.h)
+}
+
+priv fn fnv_display(h: u64, d: protocol.DisplayInfo) -> u64 {
+    let out = fnv_u32(h, d.id)
+    out = fnv_u32(out, d.width_px)
+    out = fnv_u32(out, d.height_px)
+    out = fnv_f64(out, d.width_pt)
+    out = fnv_f64(out, d.height_pt)
+    out = fnv_f64(out, d.scale_factor)
+    out = fnv_i32(out, d.origin_x)
+    fnv_i32(out, d.origin_y)
+}
+
+priv fn role_code(role: protocol.UiRole) -> u8 {
+    match role {
+        .Window => 0u8,
+        .Button => 1u8,
+        .TextField => 2u8,
+        .TextArea => 3u8,
+        .SearchField => 4u8,
+        .Link => 5u8,
+        .MenuItem => 6u8,
+        .Tab => 7u8,
+        .CheckBox => 8u8,
+        .RadioButton => 9u8,
+        .ComboBox => 10u8,
+        .List => 11u8,
+        .ListItem => 12u8,
+        .StaticText => 13u8,
+        .Image => 14u8,
+        .Group => 15u8,
+        .ScrollArea => 16u8,
+        .Toolbar => 17u8,
+        .Dialog => 18u8,
+        .Unknown => 19u8,
+    }
+}
+
+pub fn tree_digest(tree: protocol.UiTreeSnapshot) -> str {
+    let h: u64 = FNV_OFFSET_BASIS
+    h = fnv_str(h, tree.app_name)
+    h = fnv_u32(h, tree.app_pid)
+    h = fnv_u64(h, tree.window_id)
+    h = fnv_str(h, tree.window_title)
+    h = fnv_rect(h, tree.window_bounds)
+    h = fnv_display(h, tree.display)
+    h = fnv_str(h, tree.content_hash)
+    h = fnv_u64(h, tree.nodes.len())
+    for n in tree.nodes {
+        h = fnv_str(h, n.id)
+        h = fnv_byte(h, role_code(n.role))
+        h = if n.secure { fnv_str(h, "[redacted]") } else { fnv_str(h, n.title) }
+        h = if n.secure { fnv_byte(h, 0u8) } else { fnv_opt_str(h, n.value) }
+        h = fnv_opt_str(h, n.placeholder)
+        h = fnv_rect(h, n.bounds)
+        h = fnv_bool(h, n.enabled)
+        h = fnv_bool(h, n.focused)
+        h = fnv_bool(h, n.secure)
+        h = fnv_u64(h, n.actions.len())
+        for a in n.actions {
+            h = fnv_str(h, a)
+        }
+        h = fnv_u32(h, n.depth)
+        h = fnv_opt_str(h, n.parent_id)
+    }
+    "$h"
 }
 
 priv fn non_visual_combo(keys: Vec<str>) -> bool {

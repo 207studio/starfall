@@ -121,9 +121,10 @@ test "live planner plans through a discovered local provider without leaking the
             assert action == stop()
         }
         let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
         let sent = requests[requests.len() - 1].clone()
         assert sent.url == OLLAMA_CHAT
-        let want = http.ClientBody.Json { data: build_chat_request_body("qwen", PLANNER_SYSTEM_PROMPT, build_planner_prompt("goal", view(), [])) }
+        let want = http.ClientBody.Json { data: build_chat_request_body("qwen", build_planner_system_prompt(), build_planner_user_prompt("goal", view(), [])) }
         assert sent.body == want
         for request in requests {
             assert !request.headers.contains("authorization")
@@ -297,11 +298,12 @@ test "live planner sends an image only when the packet carries one" {
                 packet.image_b64 = .Some(image.clone())
                 let action = Planner.plan_step("goal", packet, [])?
                 assert action == stop()
-                let prompt = build_planner_prompt("goal", packet, [])
+                let sys = build_planner_system_prompt()
+                let user = build_planner_user_prompt("goal", packet, [])
                 let body = if image.is_empty() {
-                    build_chat_request_body("vl", PLANNER_SYSTEM_PROMPT, prompt)
+                    build_chat_request_body("vl", sys, user)
                 } else {
-                    build_vision_chat_request_body("vl", PLANNER_SYSTEM_PROMPT, prompt, image)
+                    build_vision_chat_request_body("vl", sys, user, image)
                 }
                 assert http.ClientStubCtrl.requests()[0].body == http.ClientBody.Json { data: body }
             }
@@ -642,4 +644,249 @@ test "delta planner prompt shrinks warm turns and parses claude partial deltas a
     let all: Vec<protocol.EngineStatus> = [agent("claude", "/bin/claude", true), agent("codex", "/bin/codex", true), agent("gemini", "/bin/agy", true)]
     assert ordered_constellation_agents(all, "claude", false, true, false)[0] == "/bin/claude"
     assert ordered_constellation_agents(all, "claude", false, true, true)[0] == "/bin/codex"
+}
+
+test "codex rpc rejects turn-id mismatch and empty expected_turn on named turns" {
+    let completed_t1 = r#"{"method":"turn/completed","params":{"turn":{"id":"t1"}}}"#
+    let delta_t1 = r#"{"method":"item/agentMessage/delta","params":{"turnId":"t1","delta":"{\"action\":\"wait\"}"}}"#
+    assert parse_codex_rpc_line(completed_t1, "t1") == Option.Some((true, ""))
+    assert parse_codex_rpc_line(completed_t1, "t2") == Option.None
+    assert parse_codex_rpc_line(completed_t1, "") == Option.None
+    assert parse_codex_rpc_line(delta_t1, "") == Option.None
+    assert parse_codex_rpc_line(r#"{"method":"turn/completed","params":{"turn":{}}}"#, "") == Option.Some((true, ""))
+}
+
+test "reset_flight compacts unread stream_buf tail bytes instead of discarding them" {
+    provide { FakeProcess("", 0) } {
+        let stream = std.sync.Mutex.new(WarmStream { bin: "/bin/claude", child: Option.None, codex_turn: "turn_1" })
+        defer { close_stream(move stream) }
+        let remaining = stream.with { mut warm =>
+            warm.stream_buf.push_str("line1\nline2\npartial")
+            warm.stream_start = 6
+            warm.stream_scanned = 6
+            reset_flight(mut warm)
+            assert warm.stream_start == 0
+            assert warm.stream_scanned == 0
+            assert warm.codex_turn == ""
+            assert warm.codex_last_turn == "turn_1"
+            warm.stream_buf.to_str() ?? ""
+        }
+        assert remaining == "line2\npartial"
+    }
+}
+
+priv const CODEX_DESYNC_STUB: str = r#"IFS= read -r line || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn_1"}}}'
+printf '%s\n' '{"method":"item/agentMessage/delta","params":{"turnId":"turn_1","delta":"{\"action\":\"wait\"}"}}'
+IFS= read -r line || exit 2
+printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"turn_1"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"turn":{"id":"turn_2"}}}'
+printf '%s\n' '{"method":"item/agentMessage/delta","params":{"turnId":"turn_2","delta":"{\"action\":\"done\",\"summary\":\"turn2_ok\"}"}}'
+printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"turn_2"}}}'
+"#
+
+test "codex warm pipe ignores late turn-1 completion on turn 2 without desync" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess(), std.sys.Clock.Live } {
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", CODEX_DESYNC_STUB])
+        cmd.timeout_ns = 5_000_000_000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let stream = std.sync.Mutex.new(WarmStream {
+            bin: "/stub/codex",
+            child: .Some(move child),
+            is_codex: true,
+            codex_thread: "th_1",
+            codex_seq: 2,
+            schema_sent: true,
+        })
+        defer { close_stream(move stream) }
+        let ctrl = new_control()
+        let first = stream.with { mut warm => stream_action_with(mut warm, "/stub/codex", "g1", view(), Option.None, [], .None, ctrl, 5_000_000_000) }
+        assert first is .Action { command } && command == protocol.ActionCommand.Wait {}
+        let second = stream.with { mut warm => stream_action_with(mut warm, "/stub/codex", "g1", view(), Option.None, [], .None, ctrl, 5_000_000_000) }
+        assert second is .Action { command } && command == protocol.ActionCommand.Done { summary: "turn2_ok" }
+        assert stream.with { mut warm => warm.child.is_some() && warm.turn_count == 2 }
+    }
+}
+
+priv const CLAUDE_BATCH_DONE_STUB: str = r#"IFS= read -r line || exit 1
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"action\":\"batch\",\"actions\":[{\"action\":\"click\",\"target_ref\":\"@m1\"},"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"action\":\"done\",\"summary\":\"batch_ok\"}"}}}'
+IFS= read -r line || exit 2
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"]}"}}}'
+printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","content":"{\"action\":\"batch\",\"actions\":[{\"action\":\"click\",\"target_ref\":\"@m1\"},{\"action\":\"done\",\"summary\":\"batch_ok\"}]}"}}'
+printf '%s\n' '{"type":"result","is_error":false,"result":"{\"action\":\"batch\",\"actions\":[{\"action\":\"click\",\"target_ref\":\"@m1\"},{\"action\":\"done\",\"summary\":\"batch_ok\"}]}"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"action\":\"done\",\"summary\":\"turn2_clean\"}"}}}'
+printf '%s\n' '{"type":"result","is_error":false,"result":"{\"action\":\"done\",\"summary\":\"turn2_clean\"}"}'
+"#
+
+test "claude warm child survives cancel after batch Done and filters stale partial assistant replay" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess(), std.sys.Clock.Live } {
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", CLAUDE_BATCH_DONE_STUB])
+        cmd.timeout_ns = 5_000_000_000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let stream = std.sync.Mutex.new(WarmStream { bin: "/stub/claude", child: .Some(move child) })
+        defer { close_stream(move stream) }
+        let ctrl = new_control()
+        let a1 = stream.with { mut warm => stream_action_with(mut warm, "/stub/claude", "g1", view(), Option.None, [], .None, ctrl, 5_000_000_000) }
+        assert a1 is .Action { command } && command == protocol.ActionCommand.Click { target_ref: .Some("@m1") }
+        let a2 = stream.with { mut warm => stream_next_with(mut warm, ctrl, 5_000_000_000) }
+        assert a2.0 == Option.Some(protocol.ActionCommand.Done { summary: "batch_ok" })
+        let was_reset = stream.with { mut warm => cancel_stream_locked(mut warm) }
+        assert !was_reset
+        assert stream.with { mut warm => warm.child.is_some() }
+        let a3 = stream.with { mut warm => stream_action_with(mut warm, "/stub/claude", "g1", view(), Option.None, [], .None, ctrl, 5_000_000_000) }
+        assert a3 is .Action { command } && command == protocol.ActionCommand.Done { summary: "turn2_clean" }
+        assert stream.with { mut warm => warm.child.is_some() && warm.turn_count == 2 }
+    }
+}
+
+test "probe_all_local_providers deduplicates port 8080 and returns all five entries" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: "http://127.0.0.1:8080/v1/models" }, 200, r#"{"data":[{"id":"llama"}]}"#)
+        let statuses = probe_all_local_providers()
+        assert statuses.len() == 5
+        assert http.ClientStubCtrl.requests().len() == 4
+        assert statuses[2].id == "llamacpp" && statuses[2].available && statuses[2].model == Option.Some("llama")
+        assert statuses[3].id == "mlx" && statuses[3].available && statuses[3].model == Option.Some("llama")
+    }
+}
+
+test "live planner caches constellation discovery across steps and invalidates on escalation or failure" {
+    let runs = std.sync.Shared.new(std.sync.Mutex.new(Vec<CliRun>.new()))
+    defer { std.sync.Shared.release_mutex(move runs) }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, RecordingProcess(runs, 0) } {
+        http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: CONSTELLATION_STATE }, 200, CONSTELLATION_BODY)
+        provide { LivePlanner(LivePlannerConfig { constellation_url: "http://127.0.0.1:4207", use_stream_json: false }) } {
+            let _ = Planner.plan_step("goal", view(), [])?
+            let _ = Planner.plan_step("goal", view(), [])?
+            assert http.ClientStubCtrl.requests().len() == 1
+            Planner.set_escalated(true)
+            let _ = Planner.plan_step("goal", view(), [])?
+            assert http.ClientStubCtrl.requests().len() == 2
+            let _ = Planner.status()
+            let after_status = http.ClientStubCtrl.requests().len()
+            let _ = Planner.plan_step("goal", view(), [])?
+            assert http.ClientStubCtrl.requests().len() == after_status
+        }
+    }
+}
+
+priv layer FallbackProcess(runs: std.sync.Shared<std.sync.Mutex<Vec<CliRun>>>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        runs.with_mutex { mut all => all.push(CliRun { program: cmd.program.clone(), args: cmd.args.clone() }) }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: r#"{"action":"abort","reason":"stop"}"#, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { std.sys.Process.self_path()? }
+    fn pid() -> u32 { std.sys.Process.pid() }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { std.sys.Process.kill(pid, sig)? }
+    fn ignore_sigpipe() { std.sys.Process.ignore_sigpipe() }
+    fn exit(code: u8) { std.sys.Process.exit(code) }
+}
+
+test "warm CLI timeout fails over immediately without cold one-shot retry on same CLI" {
+    if std.os.target() is .Windows { return }
+    let runs = std.sync.Shared.new(std.sync.Mutex.new(Vec<CliRun>.new()))
+    defer { std.sync.Shared.release_mutex(move runs) }
+    provide { std.sys.SystemProcess(), std.sys.Clock.Live } {
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", "IFS= read -r line; sleep 2"])
+        cmd.timeout_ns = 5_000_000_000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let stream = std.sync.Mutex.new(WarmStream { bin: "/stub/claude", child: .Some(move child) })
+        defer { close_stream(move stream) }
+        let ctrl = new_control()
+        provide { FallbackProcess(runs) } {
+            let res = run_planner_clis_with(stream, true, ["/stub/claude", "/stub/codex"], "goal", view(), Option.None, [], .None, ctrl, 150_000_000)?
+            assert res.0 == stop()
+            assert res.1
+        }
+        assert runs.with_mutex { mut all => all.len() } == 1
+        let ran = runs.with_mutex { mut all => all[0].program.clone() }
+        assert ran == "/stub/codex"
+    }
+}
+
+test "cancellation flag aborts warm stream read promptly with EngineError.Cancelled" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess(), std.sys.Clock.Live } {
+        let cmd = std.sys.argv_command(["/bin/sh", "-c", "IFS= read -r line; sleep 2"])
+        cmd.timeout_ns = 5_000_000_000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let stream = std.sync.Mutex.new(WarmStream { bin: "/stub/claude", child: .Some(move child) })
+        defer { close_stream(move stream) }
+        let ctrl = new_control()
+        request_cancel(ctrl)
+        let outcome = stream.with { mut warm => stream_action_with(mut warm, "/stub/claude", "goal", view(), Option.None, [], .None, ctrl, 5_000_000_000) }
+        assert outcome is .Cancelled
+    }
+}
+
+test "delta selection uses exact length comparison, retains session across title changes and omits schema on warm turns" {
+    let packet = view()
+    assert !should_use_delta_prompt(false, packet, 1000, 100)
+    assert should_use_delta_prompt(true, packet, 100, 99)
+    assert !should_use_delta_prompt(true, packet, 100, 100)
+    assert !should_use_delta_prompt(true, packet, 100, 120)
+
+    let large_tree = ""
+    for i in 0..40 { large_tree.push("[btn @m${i} \"Button ${i}\" (0,${i},100,20)]\n") }
+    let tab2 = protocol.PerceptionPacket {
+        app_name: "Chrome",
+        window_title: "Tab 2 - Settings",
+        compact_tree: large_tree.clone(),
+        deltas: [protocol.UiDelta.Removed { id: "old_btn" }],
+        som_labels: ["@m1", "@m2"],
+    }
+    provide { FakeProcess("", 0) } {
+        let warm = std.sync.Mutex.new(WarmStream {
+            bin: "/bin/claude",
+            child: Option.None,
+            turn_count: 1,
+            schema_sent: true,
+            last_goal: "open settings",
+            last_app: "Chrome",
+            last_window: "Tab 1 - Home",
+        })
+        defer { close_stream(move warm) }
+        let delta_chosen = warm.with { mut s => select_warm_prompt(s, "open settings", tab2, ["#0 ok"], Option.None) }
+        assert delta_chosen.contains("UI changes (+added, ~changed, -removed):")
+        assert delta_chosen.contains("Tab 2 - Settings")
+
+        let other_app = tab2.clone()
+        other_app.app_name = "Finder"
+        let warm_full = warm.with { mut s => select_warm_prompt(s, "open settings", other_app, ["#0 ok"], Option.None) }
+        assert !warm_full.contains(ACTION_SHAPES[0])
+        assert warm_full.contains("UI tree (filtered AX/OCR):")
+    }
+}
+
+test "planner prompt omits duplicate Marks when compact_tree has inline @m marks and aligns OpenAI system prompt" {
+    let marked_packet = protocol.PerceptionPacket {
+        app_name: "Notes",
+        window_title: "Doc",
+        compact_tree: "[btn @m1 \"Save\" (10,20,80,30)]",
+        som_labels: ["@m1", "@m2"],
+    }
+    let marked_prompt = build_planner_prompt("save", marked_packet, [])
+    assert !marked_prompt.contains("Marks:")
+    assert marked_prompt.contains("[btn @m1 \"Save\"")
+
+    let grid_packet = protocol.PerceptionPacket {
+        app_name: "Canvas",
+        window_title: "Board",
+        compact_tree: "",
+        som_labels: ["@g1", "@g2"],
+    }
+    let grid_prompt = build_planner_prompt("click", grid_packet, [])
+    assert grid_prompt.contains("Marks: @g1, @g2")
+
+    let sys = build_planner_system_prompt()
+    let user = build_planner_user_prompt("save", marked_packet, [])
+    assert sys.contains(PLANNER_SYSTEM_PROMPT)
+    assert sys.contains(ACTION_SHAPES[0])
+    assert !user.contains(ACTION_SHAPES[0])
+    assert user.contains("Goal: save")
 }

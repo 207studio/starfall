@@ -123,20 +123,33 @@ pub fn parse_action_response(raw: str) -> protocol.ActionCommand fails { EngineE
     }
 }
 
-priv fn find_literal(raw: str, needle: str, from: u64) -> Option<u64> {
-    if needle.is_empty() || raw.len() < from + needle.len() { return Option.None }
-    let limit = raw.len() - needle.len() + 1
-    for i in from..limit {
-        if raw[i..i + needle.len()] == needle { return .Some(i) }
+priv const SCAN_SEEK_OBJ: u8 = 0u8
+priv const SCAN_IN_OBJ: u8 = 1u8
+priv const SCAN_SKIP_VAL: u8 = 2u8
+priv const SCAN_STREAM_ACTIONS: u8 = 3u8
+priv const SCAN_DONE: u8 = 4u8
+
+priv const SKIP_STRING: u8 = 0u8
+priv const SKIP_COMPOSITE: u8 = 1u8
+priv const SKIP_PRIM: u8 = 2u8
+
+priv fn decode_action_range(raw: str, from: u64, to: u64) -> Option<protocol.ActionCommand> {
+    let bytes = std.bytes.of_str(raw)
+    try {
+        Option.Some(std.json.decode_bytes<protocol.ActionCommand>(bytes[from..to])?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
     }
-    Option.None
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
 priv fn skip_ws(raw: str, start: u64) -> u64 {
     let at = start
     while at < raw.len() {
-        let b = raw.byte(at)
-        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+        if is_ws(raw.byte(at)) {
             at = at + 1
         } else {
             break
@@ -145,38 +158,426 @@ priv fn skip_ws(raw: str, start: u64) -> u64 {
     at
 }
 
-priv fn batch_actions_array_start(raw: str) -> Option<u64> {
-    let .Some(act_pos) = find_literal(raw, "\"action\"", 0) else { return Option.None }
-    let .Some(batch_pos) = find_literal(raw, "\"batch\"", act_pos) else { return Option.None }
-    let .Some(arr_key) = find_literal(raw, "\"actions\"", act_pos) else { return Option.None }
-    let colon = skip_ws(raw, arr_key + 9)
-    if colon >= raw.len() || raw.byte(colon) != 58u8 { return Option.None }
-    let bracket = skip_ws(raw, colon + 1)
-    if bracket >= raw.len() || raw.byte(bracket) != 91u8 { return Option.None }
-    if batch_pos > arr_key + 64 { return Option.None }
-    .Some(bracket + 1)
+priv fn scan_json_string(raw: str, start: u64) -> Option<u64> {
+    if start >= raw.len() || raw.byte(start) != 34u8 { return Option.None }
+    let escaped = false
+    for i in start + 1..raw.len() {
+        let c = raw.byte(i)
+        if escaped {
+            escaped = false
+        } else if c == 92u8 {
+            escaped = true
+        } else if c == 34u8 {
+            return .Some(i + 1)
+        }
+    }
+    Option.None
 }
 
-pub fn extract_closed_batch_actions(raw: str) -> Vec<protocol.ActionCommand> {
-    let .Some(start) = batch_actions_array_start(raw) else { return [] }
-    let out: Vec<protocol.ActionCommand> = []
+priv fn raw_eq(raw: str, from: u64, to: u64, target: str) -> bool {
+    if to - from != target.len() { return false }
+    for i in 0..target.len() {
+        if raw.byte(from + i) != target.byte(i) { return false }
+    }
+    true
+}
+
+priv fn has_backslash(raw: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        if raw.byte(i) == 92u8 { return true }
+    }
+    false
+}
+
+priv fn json_string_eq(raw: str, start: u64, end: u64, target: str) -> bool {
+    if end < start + 2 { return false }
+    if !has_backslash(raw, start + 1, end - 1) {
+        return raw_eq(raw, start + 1, end - 1, target)
+    }
+    let bytes = std.bytes.of_str(raw)
+    try {
+        std.json.decode_bytes<str>(bytes[start..end])? == target
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+pub struct BatchScanner {
+    phase: u8 = 0u8,
+    cursor: u64 = 0,
+    obj_expect_comma: bool = false,
+    saw_batch_tag: bool = false,
+    saw_non_batch_action: bool = false,
+    has_actions: bool = false,
+    actions_start: u64 = 0,
+    actions_end: u64 = 0,
+    skip_kind: u8 = 0u8,
+    skip_depth: u64 = 0,
+    skip_recording_actions: bool = false,
+    in_string: bool = false,
+    escaped: bool = false,
+    in_elem: bool = false,
+    elem_start: u64 = 0,
+    elem_depth: u64 = 0,
+}
+
+pub fn BatchScanner.new() -> BatchScanner {
+    BatchScanner {}
+}
+
+pub fn BatchScanner.scanned_bytes(scanner: BatchScanner) -> u64 {
+    scanner.cursor
+}
+
+pub fn BatchScanner.reset(mut scanner: BatchScanner) {
+    scanner.phase = SCAN_SEEK_OBJ
+    scanner.cursor = 0
+    scanner.obj_expect_comma = false
+    scanner.saw_batch_tag = false
+    scanner.saw_non_batch_action = false
+    scanner.has_actions = false
+    scanner.actions_start = 0
+    scanner.actions_end = 0
+    scanner.skip_kind = SKIP_STRING
+    scanner.skip_depth = 0
+    scanner.skip_recording_actions = false
+    scanner.in_string = false
+    scanner.escaped = false
+    scanner.in_elem = false
+    scanner.elem_start = 0
+    scanner.elem_depth = 0
+}
+
+priv fn reset_object_state(mut scanner: BatchScanner, next_cursor: u64) {
+    scanner.phase = SCAN_SEEK_OBJ
+    scanner.cursor = next_cursor
+    scanner.obj_expect_comma = false
+    scanner.saw_batch_tag = false
+    scanner.saw_non_batch_action = false
+    scanner.has_actions = false
+    scanner.actions_start = 0
+    scanner.actions_end = 0
+    scanner.skip_recording_actions = false
+    scanner.in_string = false
+    scanner.escaped = false
+}
+
+priv fn drain_actions_range(raw: str, start: u64, end: u64, mut out: Vec<protocol.ActionCommand>) {
     let at = start
-    while at < raw.len() {
-        at = skip_ws(raw, at)
-        if at >= raw.len() { break }
+    while at < end {
+        while at < end && is_ws(raw.byte(at)) { at += 1 }
+        if at >= end { break }
         let c = raw.byte(at)
         if c == 44u8 {
-            at = at + 1
+            at += 1
             continue
         }
         if c == 93u8 { break }
         if c != 123u8 { break }
-        let .Some(end) = object_end(raw, at) else { break }
-        let span = raw[at..end].clone()
-        let .Some(action) = decode_action(span) else { break }
+        let elem_start = at
+        let depth: u64 = 1
+        let in_str = false
+        let esc = false
+        at += 1
+        while at < end && depth > 0 {
+            let b = raw.byte(at)
+            at += 1
+            if esc {
+                esc = false
+            } else if in_str {
+                if b == 92u8 { esc = true } else if b == 34u8 { in_str = false }
+            } else if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 {
+                depth += 1
+            } else if b == 125u8 {
+                depth -= 1
+            }
+        }
+        if depth != 0 { break }
+        let .Some(action) = decode_action_range(raw, elem_start, at) else { break }
         if action is .Batch { .. } { break }
         out.push(action)
-        at = end
     }
+}
+
+priv fn begin_skip_value(mut scanner: BatchScanner, raw: str, val_start: u64, recording_actions: bool) {
+    let b = raw.byte(val_start)
+    scanner.phase = SCAN_SKIP_VAL
+    scanner.skip_recording_actions = recording_actions
+    scanner.in_string = false
+    scanner.escaped = false
+    if b == 34u8 {
+        scanner.skip_kind = SKIP_STRING
+        scanner.in_string = true
+        scanner.cursor = val_start + 1
+    } else if b == 123u8 || b == 91u8 {
+        scanner.skip_kind = SKIP_COMPOSITE
+        scanner.skip_depth = 1
+        scanner.cursor = val_start + 1
+    } else {
+        scanner.skip_kind = SKIP_PRIM
+        scanner.skip_depth = 0
+        scanner.cursor = val_start
+    }
+}
+
+pub fn BatchScanner.scan(mut scanner: BatchScanner, raw: str, mut out: Vec<protocol.ActionCommand>) {
+    let n = raw.len()
+    loop {
+        if scanner.phase == SCAN_DONE { return }
+        if scanner.phase == SCAN_SEEK_OBJ {
+            let advanced = false
+            while scanner.cursor < n {
+                if raw.byte(scanner.cursor) != 123u8 {
+                    scanner.cursor += 1
+                    continue
+                }
+                let p = skip_ws(raw, scanner.cursor + 1)
+                if p >= n { return }
+                let b = raw.byte(p)
+                if b == 34u8 {
+                    scanner.phase = SCAN_IN_OBJ
+                    scanner.cursor = p
+                    scanner.obj_expect_comma = false
+                    scanner.saw_batch_tag = false
+                    scanner.saw_non_batch_action = false
+                    scanner.has_actions = false
+                    scanner.actions_start = 0
+                    scanner.actions_end = 0
+                    advanced = true
+                    break
+                } else if b == 125u8 {
+                    scanner.cursor = p + 1
+                } else {
+                    scanner.cursor += 1
+                }
+            }
+            if !advanced { return }
+            continue
+        }
+        if scanner.phase == SCAN_SKIP_VAL {
+            let finished = false
+            if scanner.skip_kind == SKIP_STRING {
+                while scanner.cursor < n {
+                    let b = raw.byte(scanner.cursor)
+                    scanner.cursor += 1
+                    if scanner.escaped {
+                        scanner.escaped = false
+                    } else if b == 92u8 {
+                        scanner.escaped = true
+                    } else if b == 34u8 {
+                        scanner.in_string = false
+                        finished = true
+                        break
+                    }
+                }
+            } else if scanner.skip_kind == SKIP_COMPOSITE {
+                while scanner.cursor < n {
+                    let b = raw.byte(scanner.cursor)
+                    scanner.cursor += 1
+                    if scanner.escaped {
+                        scanner.escaped = false
+                    } else if scanner.in_string {
+                        if b == 92u8 { scanner.escaped = true } else if b == 34u8 { scanner.in_string = false }
+                    } else if b == 34u8 {
+                        scanner.in_string = true
+                    } else if b == 123u8 || b == 91u8 {
+                        scanner.skip_depth += 1
+                    } else if b == 125u8 || b == 93u8 {
+                        scanner.skip_depth -= 1
+                        if scanner.skip_depth == 0 {
+                            if scanner.skip_recording_actions {
+                                scanner.actions_end = scanner.cursor - 1
+                                scanner.has_actions = true
+                                scanner.skip_recording_actions = false
+                            }
+                            finished = true
+                            break
+                        }
+                    }
+                }
+            } else {
+                while scanner.cursor < n {
+                    let b = raw.byte(scanner.cursor)
+                    if is_ws(b) || b == 44u8 || b == 125u8 || b == 93u8 {
+                        finished = true
+                        break
+                    }
+                    scanner.cursor += 1
+                }
+            }
+            if !finished { return }
+            scanner.phase = SCAN_IN_OBJ
+            scanner.obj_expect_comma = true
+            continue
+        }
+        if scanner.phase == SCAN_IN_OBJ {
+            let p = skip_ws(raw, scanner.cursor)
+            if p >= n {
+                scanner.cursor = p
+                return
+            }
+            let b = raw.byte(p)
+            if scanner.obj_expect_comma {
+                if b == 44u8 {
+                    scanner.obj_expect_comma = false
+                    scanner.cursor = p + 1
+                    continue
+                }
+                if b == 125u8 {
+                    if scanner.saw_batch_tag && scanner.has_actions {
+                        scanner.cursor = p + 1
+                        scanner.phase = SCAN_DONE
+                        return
+                    }
+                    reset_object_state(mut scanner, p + 1)
+                    continue
+                }
+                reset_object_state(mut scanner, p)
+                continue
+            }
+            if b == 125u8 {
+                if scanner.saw_batch_tag && scanner.has_actions {
+                    scanner.cursor = p + 1
+                    scanner.phase = SCAN_DONE
+                    return
+                }
+                reset_object_state(mut scanner, p + 1)
+                continue
+            }
+            if b != 34u8 {
+                reset_object_state(mut scanner, p)
+                continue
+            }
+            let .Some(key_end) = scan_json_string(raw, p) else {
+                scanner.cursor = p
+                return
+            }
+            let colon = skip_ws(raw, key_end)
+            if colon >= n {
+                scanner.cursor = p
+                return
+            }
+            if raw.byte(colon) != 58u8 {
+                reset_object_state(mut scanner, colon)
+                continue
+            }
+            let val_start = skip_ws(raw, colon + 1)
+            if val_start >= n {
+                scanner.cursor = p
+                return
+            }
+            if json_string_eq(raw, p, key_end, "action") {
+                if raw.byte(val_start) == 34u8 {
+                    let .Some(val_end) = scan_json_string(raw, val_start) else {
+                        scanner.cursor = p
+                        return
+                    }
+                    if json_string_eq(raw, val_start, val_end, "batch") {
+                        scanner.saw_batch_tag = true
+                        if scanner.has_actions {
+                            drain_actions_range(raw, scanner.actions_start, scanner.actions_end, mut out)
+                            scanner.cursor = val_end
+                            scanner.phase = SCAN_DONE
+                            return
+                        }
+                    } else {
+                        scanner.saw_non_batch_action = true
+                    }
+                    scanner.cursor = val_end
+                    scanner.obj_expect_comma = true
+                    continue
+                }
+                begin_skip_value(mut scanner, raw, val_start, false)
+                continue
+            }
+            if json_string_eq(raw, p, key_end, "actions") && raw.byte(val_start) == 91u8 {
+                if scanner.saw_batch_tag {
+                    scanner.phase = SCAN_STREAM_ACTIONS
+                    scanner.cursor = val_start + 1
+                    scanner.in_elem = false
+                    scanner.elem_start = 0
+                    scanner.elem_depth = 0
+                    scanner.in_string = false
+                    scanner.escaped = false
+                    continue
+                }
+                if !scanner.saw_non_batch_action && !scanner.has_actions {
+                    scanner.actions_start = val_start + 1
+                    begin_skip_value(mut scanner, raw, val_start, true)
+                    continue
+                }
+            }
+            begin_skip_value(mut scanner, raw, val_start, false)
+            continue
+        }
+        if scanner.phase == SCAN_STREAM_ACTIONS {
+            if !scanner.in_elem {
+                scanner.cursor = skip_ws(raw, scanner.cursor)
+                if scanner.cursor >= n { return }
+                let c = raw.byte(scanner.cursor)
+                if c == 44u8 {
+                    scanner.cursor += 1
+                    continue
+                }
+                if c == 93u8 {
+                    scanner.cursor += 1
+                    scanner.phase = SCAN_DONE
+                    return
+                }
+                if c != 123u8 {
+                    scanner.phase = SCAN_DONE
+                    return
+                }
+                scanner.in_elem = true
+                scanner.elem_start = scanner.cursor
+                scanner.elem_depth = 1
+                scanner.in_string = false
+                scanner.escaped = false
+                scanner.cursor += 1
+                continue
+            }
+            let closed = false
+            while scanner.cursor < n {
+                let b = raw.byte(scanner.cursor)
+                scanner.cursor += 1
+                if scanner.escaped {
+                    scanner.escaped = false
+                } else if scanner.in_string {
+                    if b == 92u8 { scanner.escaped = true } else if b == 34u8 { scanner.in_string = false }
+                } else if b == 34u8 {
+                    scanner.in_string = true
+                } else if b == 123u8 {
+                    scanner.elem_depth += 1
+                } else if b == 125u8 {
+                    scanner.elem_depth -= 1
+                    if scanner.elem_depth == 0 {
+                        scanner.in_elem = false
+                        closed = true
+                        break
+                    }
+                }
+            }
+            if !closed { return }
+            let .Some(action) = decode_action_range(raw, scanner.elem_start, scanner.cursor) else {
+                scanner.phase = SCAN_DONE
+                return
+            }
+            if action is .Batch { .. } {
+                scanner.phase = SCAN_DONE
+                return
+            }
+            out.push(action)
+            continue
+        }
+        return
+    }
+}
+
+pub fn extract_closed_batch_actions(raw: str) -> Vec<protocol.ActionCommand> {
+    let scanner = BatchScanner.new()
+    let out: Vec<protocol.ActionCommand> = []
+    scanner.scan(raw, mut out)
     out
 }

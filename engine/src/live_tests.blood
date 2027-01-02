@@ -178,7 +178,7 @@ test "stream commands keep native flags and exclude one-shot planners" {
         assert command.stderr == .Null
         assert command.timeout_ns == CLI_TIMEOUT_NS
         if bin == "/bin/claude" {
-            assert command.args == ["--print", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--output-format", "stream-json", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+            assert command.args == ["--print", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--output-format", "stream-json", "--effort", "low", "--exclude-dynamic-system-prompt-sections", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
         } else {
             assert command.args == ["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox", "--disable-slash-commands", "--mode", "plan"]
         }
@@ -213,8 +213,14 @@ test "stream events extract assistant blocks and final results" {
 }
 
 test "CLI planners run without write access" {
-    assert cli_command("/opt/bin/claude", "p", .None).args == ["-p", "p", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
-    assert cli_command("codex", "p", .None).args == ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "p"]
+    assert cli_command("/opt/bin/claude", "p", .None).args == ["-p", "p", "--effort", "low", "--exclude-dynamic-system-prompt-sections", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+    let codex_cmd = cli_command("codex", "p", .None)
+    assert codex_cmd.args.get_cloned(0) == .Some("exec")
+    assert codex_cmd.args.contains("read-only")
+    assert codex_cmd.args.contains("notify=[]")
+    assert codex_cmd.args.contains("service_tier=\"fast\"")
+    assert codex_cmd.args.contains("model_reasoning_effort=\"low\"")
+    assert codex_cmd.args.get_cloned(codex_cmd.args.len() - 1) == .Some("p")
     assert cli_command("aether", "p", .None).args == ["run", "--sandbox", "strict", "--sandbox-policy", "read-only", "--max-turns", "1", "p"]
     assert cli_command("my-planner", "p", .None).args == ["p"]
 }
@@ -439,7 +445,7 @@ test "constellation engines that are not ready stay unavailable and bad document
 test "constellation agent choice follows vision needs and preference" {
     let all: Vec<protocol.EngineStatus> = [agent("claude", "/bin/claude", true), agent("codex", "/bin/codex", true), agent("gemini", "/bin/agy", true)]
     assert pick_constellation_agent(all, "", true) == Option.Some("/bin/codex")
-    assert pick_constellation_agent(all, "", false) == Option.Some("/bin/claude")
+    assert pick_constellation_agent(all, "", false) == Option.Some("/bin/codex")
     for preferred in ["gemini", "agy"] {
         assert pick_constellation_agent(all, preferred, true) == Option.Some("/bin/agy")
     }
@@ -466,8 +472,11 @@ test "constellation probe only contacts loopback and tolerates failures" {
 
 test "CLI planners receive the screenshot in the form each one accepts" {
     let image = Option.Some("/tmp/shots/a.jpg")
-    assert cli_command("codex", "p", image).args == ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-i", "/tmp/shots/a.jpg", "--", "p"]
-    assert cli_command("claude", "p", image).args == ["-p", "p\n\nInspect the screenshot at /tmp/shots/a.jpg using Read before replying with the JSON action.", "--tools", "Read", "--add-dir", "/tmp/shots", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+    let codex_img = cli_command("codex", "p", image).args
+    assert codex_img.get_cloned(0) == .Some("exec")
+    assert codex_img.contains("notify=[]") && codex_img.contains("service_tier=\"fast\"")
+    assert codex_img.slice(codex_img.len() - 4, codex_img.len()) == ["-i", "/tmp/shots/a.jpg", "--", "p"]
+    assert cli_command("claude", "p", image).args == ["-p", "p\n\nInspect the screenshot at /tmp/shots/a.jpg using Read before replying with the JSON action.", "--effort", "low", "--exclude-dynamic-system-prompt-sections", "--tools", "Read", "--add-dir", "/tmp/shots", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
     for bin in ["agy", "gemini"] {
         assert cli_command(bin, "p", .None).args == ["--sandbox", "--disable-slash-commands", "--mode", "plan", "--print", "p"]
         assert cli_command(bin, "p", image).args == ["--sandbox", "--disable-slash-commands", "--mode", "plan", "--add-dir", "/tmp/shots", "--print", "p\n\nInspect the screenshot at /tmp/shots/a.jpg before replying with the JSON action."]
@@ -510,7 +519,7 @@ test "live planner plans through constellation agents without an endpoint" {
         http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: CONSTELLATION_STATE }, 200, CONSTELLATION_BODY)
         http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: OLLAMA_MODELS }, 200, r#"{"data":[{"id":"qwen"}]}"#)
         provide { RecordingProcess(runs, 0) } {
-            for case in [("", "", "", "/bin/claude"), ("/9j/AA==", "", "", "/bin/claude"), ("/9j/AA==", "codex", "", "/bin/codex"), ("/9j/AA==", "gemini", "", "/bin/agy"), ("", "", "my-planner", "my-planner")] {
+            for case in [("", "", "", "/bin/codex"), ("/9j/AA==", "", "", "/bin/codex"), ("/9j/AA==", "claude", "", "/bin/claude"), ("/9j/AA==", "gemini", "", "/bin/agy"), ("", "", "my-planner", "my-planner")] {
                 provide { LivePlanner(LivePlannerConfig { constellation_url: "http://127.0.0.1:4207", preferred_engine: case.1.clone(), cli_bin: case.2.clone() }) } {
                     let packet = view()
                     packet.image_b64 = .Some(case.0.clone())
@@ -586,18 +595,18 @@ test "agy stream-json uses event user input and parses step_update and result en
     assert parse_stream_json_line(r#"{"event":"result","result":{"status":"ERROR","response":"","error":"bad input"}}"#) == Option.Some((true, ""))
 }
 
-test "constellation falls back to codex on a failed exit or invalid one-shot response" {
+test "constellation falls back to claude on a failed exit or invalid one-shot response" {
     for code in [1u8, 0u8] {
         let seen = std.sync.Shared.new(std.sync.Mutex.new(Vec<str>.new()))
         defer { std.sync.Shared.release_mutex(move seen) }
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, FailingFirstProcess("/bin/claude", code, seen) } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, FailingFirstProcess("/bin/codex", code, seen) } {
             http.ClientStubCtrl.on(.Get, http.StubMatch.Url { url: CONSTELLATION_STATE }, 200, CONSTELLATION_BODY)
             provide { LivePlanner(LivePlannerConfig { constellation_url: "http://127.0.0.1:4207" }) } {
                 let action = Planner.plan_step("goal", view(), [])?
                 assert action == stop()
             }
         }
-        assert seen.with_mutex { mut all => all.clone() } == ["/bin/claude", "/bin/codex"]
+        assert seen.with_mutex { mut all => all.clone() } == ["/bin/codex", "/bin/claude"]
     }
 }
 
@@ -636,7 +645,13 @@ test "delta planner prompt shrinks warm turns and parses claude partial deltas a
     let turn_req = build_codex_turn_request(3, "th_1", "click save", .Some("/9j/AA=="))
     assert turn_req.contains(r#""method":"turn/start""#)
     assert turn_req.contains(r#""threadId":"th_1""#)
+    assert turn_req.contains(r#""effort":"low""#)
+    assert turn_req.contains(r#""summary":"none""#)
     assert turn_req.contains(r#"data:image/jpeg;base64,/9j/AA=="#)
+    let esc_req = build_codex_turn_request_with_effort(4, "th_1", "retry", .None, "medium")
+    assert esc_req.contains(r#""effort":"medium""#) && esc_req.contains(r#""summary":"none""#)
+    let rpc_cmd = codex_rpc_command("/bin/codex")
+    assert rpc_cmd.args.contains("notify=[]") && rpc_cmd.args.contains("mcp_servers={}") && rpc_cmd.args.contains("project_doc_max_bytes=0") && rpc_cmd.args.contains("service_tier=\"fast\"") && rpc_cmd.args.contains("model_reasoning_effort=\"low\"")
     assert parse_codex_rpc_line(r#"{"method":"item/agentMessage/delta","params":{"turnId":"t1","delta":"{\"action\":\"wait\"}"}}"#, "t1") == Option.Some((false, r#"{"action":"wait"}"#))
     assert parse_codex_rpc_line(r#"{"method":"item/agentMessage/delta","params":{"turnId":"t0","delta":"stale"}}"#, "t1") == Option.None
     assert parse_codex_rpc_line(r#"{"method":"turn/completed","params":{"turn":{"id":"t1"}}}"#, "t1") == Option.Some((true, ""))

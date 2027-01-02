@@ -187,8 +187,11 @@ priv fn run_approved(
     let exec_ns = std.sys.Clock.now()
     let steering = SteeringQueue.new()
     defer { SteeringQueue.close(move steering) }
+    let journal = ActionJournal.new()
+    defer { ActionJournal.close(move journal) }
     let interrupted = false
-    let outcome = dispatch_checked(step, action, node, tree, marked.0, mode, kill_switch, shield, steering, mut interrupted, mut approval.receipts)
+    let batch_done: Option<str> = .None
+    let outcome = dispatch_checked(step, action, node, tree, marked.0, mode, kill_switch, shield, steering, journal, mut interrupted, mut batch_done, mut approval.receipts)
     let exec_us = micros_since(exec_ns)
     if driving { EventSink.emit(protocol.SessionEvent.DriveStateChanged { run_id: approval.run_id.clone(), driving: false }) }
     if kill_switch.is_tripped() { return killed(step + 1) }

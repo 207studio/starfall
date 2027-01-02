@@ -128,6 +128,13 @@ priv struct AppArgs {
 }
 
 @derive(std.Json)
+priv struct FocusAppArgs {
+    app_pid: u32,
+    window_id: u64,
+    app_name: str,
+}
+
+@derive(std.Json)
 priv struct UrlArgs {
     url: str,
 }
@@ -636,6 +643,22 @@ pub layer NativeOsBackend(bridge_bin: str, plat: protocol.Platform): OsBackend n
 
     fn open_app(app_name: str) -> ExecOutcome fails { OsError } {
         PersistentBridge.outcome(bridge, "open_app", std.json.encode(AppArgs { app_name: app_name.clone() }))?
+    }
+
+    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> ExecOutcome fails { OsError } {
+        let args = FocusAppArgs { app_pid: app_pid, window_id: window_id, app_name: app_name.clone() }
+        try {
+            PersistentBridge.outcome(bridge, "focus_app", std.json.encode(args))?
+        } catch {
+            OsError.Unsupported { .. } => {
+                if app_name.trim().is_empty() {
+                    ExecOutcome { ok: false, rung: .PostToPid, detail: "focus_app unsupported by bridge" }
+                } else {
+                    PersistentBridge.outcome(bridge, "open_app", std.json.encode(AppArgs { app_name: app_name.clone() }))?
+                }
+            },
+            e => fail e,
+        }
     }
 
     fn open_url(url: str) -> ExecOutcome fails { OsError } {

@@ -26,6 +26,10 @@ priv layer ProbePlanner(steps: Vec<protocol.ActionCommand>, asks: std.sync.Share
         }
         steps.get_cloned(index) ?? protocol.ActionCommand.Done { summary: "scripted complete" }
     }
+
+    fn next_streamed_action() -> Option<protocol.ActionCommand> { Option.None }
+    fn cancel_streamed_turn() {}
+    fn set_escalated(_escalate: bool) {}
 }
 
 priv layer SceneClock(state: std.sync.Shared<std.sync.Mutex<execution.MockOsState>>, kill: std.sync.Shared<safety.KillSwitch>, front_on_sleep: Option<str>, trip_on_sleep: bool, steering: std.sync.Shared<SteeringQueue>, steer_on_sleep: str): std.sys.Clock {
@@ -1142,4 +1146,56 @@ test "screenshot names keep only safe run id characters" {
     assert safe_file_stem("run-1_A") == "run-1_A"
     assert safe_file_stem("../a b/c") == "___a_b_c"
     assert safe_file_stem("") == "run"
+}
+
+test "trailing done inside batch finishes in one turn without extra planner call" {
+    let batch = protocol.ActionCommand.Batch {
+        actions: [
+            click_save(),
+            protocol.ActionCommand.Done { summary: "clicked and finished in one turn" },
+        ],
+    }
+    let setup = scene()
+    setup.steps = [batch]
+    let trace = run_fresh(setup, request("save once", .Drive))
+    assert trace.status.state == .Completed
+    assert trace.status.summary == "clicked and finished in one turn"
+    assert trace.asks.len() == 1
+    assert trace.log.contains("click:140,116:1")
+}
+
+test "action journal undoes reversible actions and blocks across irreversible barriers" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let journal = ActionJournal.new()
+    defer { ActionJournal.close(move journal) }
+    let tree = state.with_mutex { mut g => g.tree.clone() }
+    journal.record(protocol.ActionCommand.Scroll { dx: 0, dy: -400, point: .Some(protocol.Point { x: 100, y: 100 }) }, .None, tree, .Macos, true)
+    assert journal.status().can_undo && journal.status().label == "스크롤"
+    provide { execution.MockOsBackend(state), MemoryEventSink(events) } {
+        let out = undo_last(journal)
+        assert out.ok && out.undone && out.remaining == 0
+    }
+    assert state.with_mutex { mut g => g.log.contains("scroll:0,400") }
+
+    journal.record(protocol.ActionCommand.TypeText { text: "secret-free", submit: false }, .None, tree, .Macos, true)
+    journal.record(protocol.ActionCommand.Click { target_ref: .Some("n1") }, .None, tree, .Macos, true)
+    assert !journal.status().can_undo
+    provide { execution.MockOsBackend(state), MemoryEventSink(events) } {
+        let blocked = undo_last(journal)
+        assert !blocked.ok && !blocked.undone
+    }
+}
+
+test "restore focus reactivates original app after switching target_app" {
+    let setup = scene()
+    setup.steps = [protocol.ActionCommand.Done { summary: "done in safari" }]
+    let req = request("do thing", .Drive)
+    req.target_app = .Some("Safari")
+    req.restore_focus = true
+    let trace = run_fresh(setup, req)
+    assert trace.status.state == .Completed
+    assert trace.log.contains("focus_app:42:0:Finder")
 }

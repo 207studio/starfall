@@ -108,6 +108,7 @@ pub shareable service OsBackend {
     fn key_hold(key: str, down: bool) -> ExecOutcome fails { OsError }
     fn reset_input() -> ExecOutcome fails { OsError }
     fn open_app(app_name: str) -> ExecOutcome fails { OsError }
+    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> ExecOutcome fails { OsError }
     fn open_url(url: str) -> ExecOutcome fails { OsError }
     fn ax_action(node_id: str, action: str) -> ExecOutcome fails { OsError }
     fn ax_set_value(node_id: str, value: str) -> ExecOutcome fails { OsError }

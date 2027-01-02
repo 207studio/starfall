@@ -226,13 +226,196 @@ priv fn open_command(goal: str) -> Option<protocol.ActionCommand> {
     .Some(protocol.ActionCommand.OpenApp { app_name: app_alias(app) })
 }
 
+priv fn is_editable_role(role: protocol.UiRole) -> bool {
+    match role {
+        .TextField | .TextArea | .SearchField | .ComboBox => true,
+        _ => false,
+    }
+}
+
+priv fn focused_editable(snap: protocol.UiTreeSnapshot) -> Option<protocol.UiNode> {
+    for node in snap.nodes {
+        if node.focused && node.enabled && !node.secure && is_editable_role(node.role) {
+            return .Some(node.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn strip_quotes(text: str) -> str {
+    let t = text.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t
+}
+
+priv fn strip_korean_object(text: str) -> str {
+    for particle in ["을", "를", "라고", "이라고"] {
+        if strip_end(text, particle) is .Some(bare) {
+            if !bare.is_empty() { return bare }
+        }
+    }
+    text.clone()
+}
+
+priv fn has_clause_split(text: str) -> bool {
+    let padded = " ${std.text.lower(text)} "
+    for sep in [" 열고 ", " 켜고 ", " 하고 ", "하고 ", " then ", ";", "\n"] {
+        if padded.contains(sep) { return true }
+    }
+    false
+}
+
+priv fn type_command(raw: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
+    let .Some(target) = focused_editable(snap) else { return Option.None }
+    let trimmed = raw.trim()
+    let lower = std.text.lower(trimmed)
+    for prefix in ["type "] {
+        if lower.starts_with(prefix) {
+            let body = trimmed[prefix.len()..trimmed.len()].trim()
+            let submit = false
+            let lower_body = std.text.lower(body)
+            for tail in [" and enter", " and submit", " then enter"] {
+                if lower_body.ends_with(tail) {
+                    body = body[0..body.len() - tail.len()].trim()
+                    submit = true
+                    break
+                }
+            }
+            let text = strip_quotes(body)
+            if !text.is_empty() && !has_clause_split(text) {
+                return .Some(protocol.ActionCommand.TypeText {
+                    text: text,
+                    target_ref: .Some(target.id.clone()),
+                    submit: submit,
+                })
+            }
+            return Option.None
+        }
+    }
+    for suffix in [" 입력하고 엔터", " 입력 후 엔터", " 입력하고 전송", " 치고 엔터", " 쳐주고 엔터"] {
+        if trimmed.ends_with(suffix) {
+            let body = strip_korean_object(trimmed[0..trimmed.len() - suffix.len()].trim())
+            let text = strip_quotes(body)
+            if !text.is_empty() && !has_clause_split(text) {
+                return .Some(protocol.ActionCommand.TypeText {
+                    text: text,
+                    target_ref: .Some(target.id.clone()),
+                    submit: true,
+                })
+            }
+            return Option.None
+        }
+    }
+    for suffix in [" 입력해줘", " 입력해", " 입력", " 타이핑해줘", " 타이핑해", " 적어줘", " 써줘"] {
+        if trimmed.ends_with(suffix) {
+            let body = strip_korean_object(trimmed[0..trimmed.len() - suffix.len()].trim())
+            let text = strip_quotes(body)
+            if !text.is_empty() && !has_clause_split(text) {
+                return .Some(protocol.ActionCommand.TypeText {
+                    text: text,
+                    target_ref: .Some(target.id.clone()),
+                    submit: false,
+                })
+            }
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+pub fn is_undo_command(goal: str) -> bool {
+    let g = trim_punctuation(normalize_text(goal))
+    match g {
+        "undo last" | "undo that" | "undo last action" | "revert last"
+        | "방금 거 취소" | "방금 거 취소해" | "방금 거 취소해줘"
+        | "방금 한 거 취소" | "방금 한 거 취소해" | "방금 한 거 취소해줘"
+        | "방금 거 되돌려" | "방금 거 되돌려줘"
+        | "방금 한 거 되돌려" | "방금 한 거 되돌려줘"
+        | "방금 취소" | "방금 취소해" | "방금 취소해줘" => true,
+        _ => false,
+    }
+}
+
+priv fn split_compound(raw: str) -> Vec<str> {
+    let text = raw.trim()
+    for sep in [" and then ", " then ", " and ", " 열고 ", " 켜고 ", " 하고 ", "하고 "] {
+        if find_substring_case_insensitive(text, sep) is .Some(idx) {
+            let left = text[0..idx].trim()
+            let right = text[idx + sep.len()..text.len()].trim()
+            if !left.is_empty() && !right.is_empty() {
+                let first = if sep == " 열고 " { "${left} 열어줘" } else if sep == " 켜고 " { "${left} 켜줘" } else { left.clone() }
+                let parts: Vec<str> = [first]
+                for tail in split_compound(right) { parts.push(tail.clone()) }
+                return parts
+            }
+        }
+    }
+    [text.clone()]
+}
+
+priv fn find_substring_case_insensitive(text: str, needle: str) -> Option<u64> {
+    let folded = std.text.lower(text)
+    let want = std.text.lower(needle)
+    if want.is_empty() || folded.len() < want.len() { return Option.None }
+    let limit = folded.len() - want.len() + 1
+    for i in 0..limit {
+        if !folded.is_char_boundary(i) || !folded.is_char_boundary(i + want.len()) { continue }
+        if std.text.matches_at(folded, i, want) {
+            if text.is_char_boundary(i) && text.is_char_boundary(i + want.len()) {
+                return .Some(i)
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn compound_safe_action(action: protocol.ActionCommand) -> bool {
+    match action {
+        .OpenApp { .. } | .OpenUrl { .. } | .KeyCombo { .. } | .Scroll { .. } | .Click { .. } | .TypeText { .. } => true,
+        _ => false,
+    }
+}
+
 pub fn match_reflex(goal: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
     let raw = goal.trim()
     if raw.is_empty() || raw.contains("\n") || raw.contains("\r") { return Option.None }
     let g = trim_punctuation(normalize_text(raw))
     if g.is_empty() { return Option.None }
     if fixed_command(g, snap) is .Some(command) { return .Some(move command) }
+    if type_command(raw, snap) is .Some(typed) { return .Some(move typed) }
     if is_compound(g) || is_free_text(g) { return Option.None }
     if click_label(g) is .Some(label) { return click_command(snap, label) }
     open_command(goal)
+}
+
+pub fn match_fast_plan(goal: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
+    if match_reflex(goal, snap) is .Some(single) { return .Some(move single) }
+    let raw = goal.trim()
+    if raw.is_empty() || raw.contains("\n") || raw.contains("\r") { return Option.None }
+    let parts = split_compound(raw)
+    if parts.len() < 2 || parts.len() > 3 { return Option.None }
+    let actions: Vec<protocol.ActionCommand> = []
+    for part in parts {
+        let .Some(cmd) = match_reflex(part, snap) else { return Option.None }
+        if !compound_safe_action(cmd) { return Option.None }
+        actions.push(move cmd)
+    }
+    .Some(protocol.ActionCommand.Batch { actions: actions })
+}
+
+pub fn match_steering_reflex(note: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
+    let raw = note.trim()
+    if raw.is_empty() || raw.contains("\n") || raw.contains("\r") { return Option.None }
+    let g = trim_punctuation(normalize_text(raw))
+    if g == "stop" || g == "멈춰" || g == "그만" || g == "중지" {
+        return .Some(protocol.ActionCommand.Abort { reason: "stopped by user steering" })
+    }
+    if fixed_command(g, snap) is .Some(command) { return .Some(move command) }
+    Option.None
 }

@@ -389,12 +389,23 @@ test "runtime settings default and roundtrip" {
     let defaults = std.json.decode<RuntimeSettings>("{}")?
     assert defaults.cursor_speed == .Normal
     assert !defaults.voice_steer
+    assert defaults.takeover_deadzone_pt == 64
+    assert defaults.restore_focus
     assert std.json.decode<RuntimeSettings>(std.json.encode(defaults))? == defaults
 
-    let settings = RuntimeSettings { cursor_speed: .Instant, voice_steer: true }
+    let settings = RuntimeSettings { cursor_speed: .Instant, voice_steer: true, takeover_deadzone_pt: 80, restore_focus: false }
     let wire = std.json.encode(settings)
-    assert wire == r#"{"cursor_speed":"instant","voice_steer":true}"#
+    assert wire == r#"{"cursor_speed":"instant","voice_steer":true,"takeover_deadzone_pt":80,"restore_focus":false}"#
     assert std.json.decode<RuntimeSettings>(wire)? == settings
+}
+
+test "undo status outcome and event roundtrip" {
+    let status = UndoStatus { can_undo: true, label: "스크롤", remaining: 2 }
+    assert std.json.decode<UndoStatus>(std.json.encode(status))? == status
+    let outcome = UndoOutcome { ok: true, undone: true, action: "scroll", summary: "스크롤 되돌렸어요.", remaining: 1 }
+    assert std.json.decode<UndoOutcome>(std.json.encode(outcome))? == outcome
+    let ev = SessionEvent.Undone { action: "scroll", summary: "스크롤 되돌렸어요." }
+    assert std.json.decode<SessionEvent>(std.json.encode(ev))? == ev
 }
 
 test "steered session event roundtrips" {

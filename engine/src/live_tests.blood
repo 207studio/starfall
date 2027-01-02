@@ -177,7 +177,7 @@ test "stream commands keep native flags and exclude one-shot planners" {
         assert command.stderr == .Null
         assert command.timeout_ns == CLI_TIMEOUT_NS
         if bin == "/bin/claude" {
-            assert command.args == ["--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+            assert command.args == ["--print", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--output-format", "stream-json", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
         } else {
             assert command.args == ["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox", "--disable-slash-commands", "--mode", "plan"]
         }
@@ -385,10 +385,10 @@ test "warm pipe ignores late results, reuses the child and clears it before inva
         let bins: Vec<str> = ["/stub/claude"]
         let large = "first"
         while large.len() < 131_072 { large.push("0123456789abcdef") }
-        assert run_planner_clis(stream, true, bins, large, .Some("/9j/AA=="))? == protocol.ActionCommand.Wait {}
-        assert run_planner_clis(stream, true, bins, "second", .None)? == protocol.ActionCommand.Done { summary: "second" }
+        assert run_planner_clis(stream, true, bins, "g1", view(), large, [], .Some("/9j/AA=="))? == protocol.ActionCommand.Wait {}
+        assert run_planner_clis(stream, true, bins, "g2", view(), "second", [], .None)? == protocol.ActionCommand.Done { summary: "second" }
         provide { FakeProcess(r#"{"action":"abort","reason":"stop"}"#, 0) } {
-            assert run_planner_clis(stream, true, bins, "third", .None)? == stop()
+            assert run_planner_clis(stream, true, bins, "g3", view(), "third", [], .None)? == stop()
         }
         assert stream.with { mut warm => warm.child.is_none() }
     }
@@ -406,7 +406,7 @@ printf '%s\n' '{"type":"assistant","message":{"content":"incomplete"}}' "$1"
             let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
             let stream = std.sync.Mutex.new(WarmStream { bin: "/stub/agy", child: .Some(move child) })
             defer { close_stream(move stream) }
-            let action = stream.with { mut warm => stream_action(mut warm, "/stub/agy", "goal", .None) }
+            let action = stream.with { mut warm => stream_action(mut warm, "/stub/agy", "goal", view(), "goal", [], .None) }
             assert action.is_none()
             assert stream.with { mut warm => warm.child.is_none() }
         }
@@ -566,8 +566,8 @@ test "agy warm pipe stays synchronized across turns with trailing newline deltas
         let stream = std.sync.Mutex.new(WarmStream { bin: "/stub/agy", child: .Some(move child) })
         defer { close_stream(move stream) }
         let bins: Vec<str> = ["/stub/agy"]
-        assert run_planner_clis(stream, true, bins, "first", .None)? == protocol.ActionCommand.Done { summary: "ALPHA_111" }
-        assert run_planner_clis(stream, true, bins, "second", .None)? == protocol.ActionCommand.Done { summary: "BETA_222" }
+        assert run_planner_clis(stream, true, bins, "g1", view(), "first", [], .None)? == protocol.ActionCommand.Done { summary: "ALPHA_111" }
+        assert run_planner_clis(stream, true, bins, "g2", view(), "second", [], .None)? == protocol.ActionCommand.Done { summary: "BETA_222" }
     }
 }
 
@@ -597,4 +597,49 @@ test "constellation falls back to codex on a failed exit or invalid one-shot res
         }
         assert seen.with_mutex { mut all => all.clone() } == ["/bin/claude", "/bin/codex"]
     }
+}
+
+test "incremental batch extractor yields closed actions before envelope finishes" {
+    let partial = r#"{"action":"batch","actions":[{"action":"click","target_ref":"@m1"},{"action":"type_text","text":"hi","submit":true},{"action":"done","summ"#
+    let items = extract_closed_batch_actions(partial)
+    assert items.len() == 2
+    assert items[0] == protocol.ActionCommand.Click { target_ref: .Some("@m1") }
+    assert items[1] == protocol.ActionCommand.TypeText { text: "hi", submit: true }
+}
+
+test "delta planner prompt shrinks warm turns and parses claude partial deltas and codex rpc" {
+    let packet = view()
+    packet.deltas = [
+        protocol.UiDelta.Added {
+            node: protocol.UiNode {
+                id: "n9",
+                role: .Button,
+                title: "Confirm",
+                bounds: protocol.Rect.new(10, 20, 80, 30),
+                som_mark: .Some("@m9"),
+            },
+        },
+        protocol.UiDelta.Removed { id: "n1" },
+    ]
+    let full = build_planner_prompt("click confirm", packet, ["#0 ok"])
+    let delta = build_delta_planner_prompt("click confirm", packet, ["#0 ok"])
+    assert delta.len() < full.len()
+    assert should_use_delta_prompt(true, packet, full.len(), delta.len())
+    assert delta.contains("+ [btn @m9 \"Confirm\"")
+    assert delta.contains("- n1")
+
+    assert parse_stream_json_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"action\":"}}}"#) == Option.Some((false, "{\"action\":"))
+    assert supports_codex_rpc("/usr/local/bin/codex")
+    assert !supports_codex_rpc("/usr/local/bin/claude")
+    let turn_req = build_codex_turn_request(3, "th_1", "click save", .Some("/9j/AA=="))
+    assert turn_req.contains(r#""method":"turn/start""#)
+    assert turn_req.contains(r#""threadId":"th_1""#)
+    assert turn_req.contains(r#"data:image/jpeg;base64,/9j/AA=="#)
+    assert parse_codex_rpc_line(r#"{"method":"item/agentMessage/delta","params":{"turnId":"t1","delta":"{\"action\":\"wait\"}"}}"#, "t1") == Option.Some((false, r#"{"action":"wait"}"#))
+    assert parse_codex_rpc_line(r#"{"method":"item/agentMessage/delta","params":{"turnId":"t0","delta":"stale"}}"#, "t1") == Option.None
+    assert parse_codex_rpc_line(r#"{"method":"turn/completed","params":{"turn":{"id":"t1"}}}"#, "t1") == Option.Some((true, ""))
+
+    let all: Vec<protocol.EngineStatus> = [agent("claude", "/bin/claude", true), agent("codex", "/bin/codex", true), agent("gemini", "/bin/agy", true)]
+    assert ordered_constellation_agents(all, "claude", false, true, false)[0] == "/bin/claude"
+    assert ordered_constellation_agents(all, "claude", false, true, true)[0] == "/bin/codex"
 }

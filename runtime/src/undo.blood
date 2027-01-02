@@ -1,0 +1,309 @@
+namespace runtime
+
+priv const UNDO_JOURNAL_CAP: u64 = 64
+
+pub struct UndoEntry {
+    pub action_name: str,
+    pub label: str,
+    pub app_name: str,
+    pub app_pid: u32,
+    pub window_id: u64,
+    pub reversible: bool,
+    pub inverse: Option<protocol.ActionCommand> = Option.None,
+}
+
+pub struct ActionJournal {
+    entries: std.sync.Mutex<Vec<UndoEntry>>,
+}
+
+pub fn ActionJournal.new() -> ActionJournal {
+    ActionJournal { entries: std.sync.Mutex.new([]) }
+}
+
+pub fn ActionJournal.close(move journal: ActionJournal) {
+    let _ = std.sync.Mutex.into_inner(move journal.entries)
+}
+
+pub fn ActionJournal.clear(journal: ActionJournal) {
+    journal.entries.with { mut g => g = [] }
+}
+
+pub fn ActionJournal.len(journal: ActionJournal) -> u64 {
+    journal.entries.with { mut g => g.len() }
+}
+
+pub fn ActionJournal.status(journal: ActionJournal) -> protocol.UndoStatus {
+    journal.entries.with { mut g =>
+        let count = g.len()
+        if count == 0 { return protocol.UndoStatus {} }
+        let top = g[count - 1].clone()
+        protocol.UndoStatus {
+            can_undo: top.reversible && top.inverse.is_some(),
+            label: top.label.clone(),
+            remaining: count.to_u32(),
+        }
+    }
+}
+
+priv fn is_browser_app(app_name: str) -> bool {
+    let lower = std.text.lower(app_name.trim())
+    for browser in ["chrome", "safari", "firefox", "edge", "arc", "brave", "opera", "vivaldi", "chromium", "whale", "zen"] {
+        if lower.contains(browser) { return true }
+    }
+    false
+}
+
+priv fn normalized_keys(keys: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        let lower = std.text.lower(k.trim())
+        if lower == "command" || lower == "meta" || lower == "super" {
+            out.push("cmd")
+        } else if lower == "control" {
+            out.push("ctrl")
+        } else if lower == "option" {
+            out.push("alt")
+        } else if !lower.is_empty() {
+            out.push(lower)
+        }
+    }
+    out
+}
+
+priv fn undo_hotkey(platform: protocol.Platform) -> Vec<str> {
+    if platform == .Macos { ["cmd", "z"] } else { ["ctrl", "z"] }
+}
+
+priv fn browser_inverse_combo(keys: Vec<str>) -> Option<(Vec<str>, str)> {
+    let norm = normalized_keys(keys)
+    if norm.len() == 1 {
+        if norm[0] == "browser_back" { return .Some((["browser_forward"], "뒤로가기")) }
+        if norm[0] == "browser_forward" { return .Some((["browser_back"], "앞으로가기")) }
+        if norm[0] == "new_tab" { return .Some((["close_tab"], "새 탭 열기")) }
+        if norm[0] == "close_tab" { return .Some((["reopen_tab"], "탭 닫기")) }
+        return Option.None
+    }
+    if norm.len() == 2 {
+        let mod_key = norm[0].clone()
+        let main_key = norm[1].clone()
+        if (mod_key == "cmd" || mod_key == "ctrl") && main_key == "t" {
+            return .Some(([mod_key, "w"], "새 탭 열기"))
+        }
+        if (mod_key == "cmd" || mod_key == "ctrl") && main_key == "w" {
+            return .Some(([mod_key, "shift", "t"], "탭 닫기"))
+        }
+        if mod_key == "cmd" && main_key == "[" { return .Some((["cmd", "]"], "뒤로가기")) }
+        if mod_key == "cmd" && main_key == "]" { return .Some((["cmd", "["], "앞으로가기")) }
+        if mod_key == "alt" && main_key == "left" { return .Some((["alt", "right"], "뒤로가기")) }
+        if mod_key == "alt" && main_key == "right" { return .Some((["alt", "left"], "앞으로가기")) }
+        if mod_key == "ctrl" && main_key == "tab" { return .Some((["ctrl", "shift", "tab"], "다음 탭")) }
+    }
+    if norm.len() == 3 && norm[0] == "ctrl" && norm[1] == "shift" && norm[2] == "tab" {
+        return .Some((["ctrl", "tab"], "이전 탭"))
+    }
+    Option.None
+}
+
+priv fn build_undo_entry(
+    action: protocol.ActionCommand,
+    node: Option<protocol.UiNode>,
+    tree: protocol.UiTreeSnapshot,
+    platform: protocol.Platform,
+    verified: bool,
+) -> Option<UndoEntry> {
+    if action is .Move { .. } || action is .Wait { .. } || action is .Assert { .. } || action is .Annotate { .. } || action is .Done { .. } || action is .Abort { .. } || action is .AskUser { .. } || action is .AgentStatus { .. } || action is .BrowserRead { .. } {
+        return Option.None
+    }
+    let name = verify.action_name(action)
+    if !verified {
+        return .Some(UndoEntry {
+            action_name: name,
+            label: "되돌릴 수 없는 동작",
+            app_name: tree.app_name.clone(),
+            app_pid: tree.app_pid,
+            window_id: tree.window_id,
+            reversible: false,
+            inverse: Option.None,
+        })
+    }
+    let is_secure = if node is .Some(n) { n.secure } else { false }
+    match action {
+        .Scroll { dx, dy, point, modifiers } if dx != 0 || dy != 0 => .Some(UndoEntry {
+            action_name: name,
+            label: "스크롤",
+            app_name: tree.app_name.clone(),
+            app_pid: tree.app_pid,
+            window_id: tree.window_id,
+            reversible: true,
+            inverse: .Some(protocol.ActionCommand.Scroll { dx: -dx, dy: -dy, point: point, modifiers: modifiers.clone() }),
+        }),
+        .TypeText { submit, clear, .. } if !submit && !clear && !is_secure => .Some(UndoEntry {
+            action_name: name,
+            label: "텍스트 입력",
+            app_name: tree.app_name.clone(),
+            app_pid: tree.app_pid,
+            window_id: tree.window_id,
+            reversible: true,
+            inverse: .Some(protocol.ActionCommand.KeyCombo { keys: undo_hotkey(platform) }),
+        }),
+        .Paste { .. } if !is_secure => .Some(UndoEntry {
+            action_name: name,
+            label: "붙여넣기",
+            app_name: tree.app_name.clone(),
+            app_pid: tree.app_pid,
+            window_id: tree.window_id,
+            reversible: true,
+            inverse: .Some(protocol.ActionCommand.KeyCombo { keys: undo_hotkey(platform) }),
+        }),
+        .KeyCombo { keys } if is_browser_app(tree.app_name) => {
+            if browser_inverse_combo(keys) is .Some(found) {
+                .Some(UndoEntry {
+                    action_name: name,
+                    label: found.1,
+                    app_name: tree.app_name.clone(),
+                    app_pid: tree.app_pid,
+                    window_id: tree.window_id,
+                    reversible: true,
+                    inverse: .Some(protocol.ActionCommand.KeyCombo { keys: found.0 }),
+                })
+            } else {
+                .Some(UndoEntry {
+                    action_name: name,
+                    label: "단축키",
+                    app_name: tree.app_name.clone(),
+                    app_pid: tree.app_pid,
+                    window_id: tree.window_id,
+                    reversible: false,
+                    inverse: Option.None,
+                })
+            }
+        },
+        _ => .Some(UndoEntry {
+            action_name: name,
+            label: "되돌릴 수 없는 동작",
+            app_name: tree.app_name.clone(),
+            app_pid: tree.app_pid,
+            window_id: tree.window_id,
+            reversible: false,
+            inverse: Option.None,
+        }),
+    }
+}
+
+pub fn ActionJournal.record(
+    journal: ActionJournal,
+    action: protocol.ActionCommand,
+    node: Option<protocol.UiNode>,
+    tree: protocol.UiTreeSnapshot,
+    platform: protocol.Platform,
+    verified: bool,
+) {
+    let .Some(entry) = build_undo_entry(action, node, tree, platform, verified) else { return }
+    journal.entries.with { mut g =>
+        g.push(entry.clone())
+        if g.len() > UNDO_JOURNAL_CAP {
+            g = g.slice(g.len() - UNDO_JOURNAL_CAP, g.len())
+        }
+    }
+}
+
+pub fn ActionJournal.peek(journal: ActionJournal) -> Option<UndoEntry> {
+    journal.entries.with { mut g =>
+        if g.is_empty() { return Option.None }
+        .Some(g[g.len() - 1].clone())
+    }
+}
+
+priv fn pop_top(journal: ActionJournal) -> u32 {
+    journal.entries.with { mut g =>
+        if !g.is_empty() { g = g.slice(0, g.len() - 1) }
+        g.len().to_u32()
+    }
+}
+
+priv fn mark_top_irreversible(journal: ActionJournal) {
+    journal.entries.with { mut g =>
+        let count = g.len()
+        if count > 0 {
+            g[count - 1].reversible = false
+            g[count - 1].inverse = Option.None
+        }
+    }
+}
+
+pub fn undo_last(journal: ActionJournal) -> protocol.UndoOutcome needs { execution.OsBackend, EventSink } {
+    let .Some(top) = journal.peek() else {
+        return protocol.UndoOutcome {
+            ok: false,
+            undone: false,
+            reason: "되돌릴 동작이 없어요.",
+            remaining: 0,
+        }
+    }
+    let remaining = journal.len().to_u32()
+    if !top.reversible {
+        return protocol.UndoOutcome {
+            ok: false,
+            undone: false,
+            action: top.action_name.clone(),
+            reason: "방금 동작은 안전하게 자동 되돌리기를 할 수 없어요.",
+            remaining: remaining,
+        }
+    }
+    let .Some(inverse) = top.inverse else {
+        return protocol.UndoOutcome {
+            ok: false,
+            undone: false,
+            action: top.action_name.clone(),
+            reason: "되돌리기 동작이 비어 있어요.",
+            remaining: remaining,
+        }
+    }
+    let observed: Result<protocol.UiTreeSnapshot, execution.OsError> = try execution.OsBackend.observe_tree()
+    let .Ok(live) = observed else {
+        return protocol.UndoOutcome {
+            ok: false,
+            undone: false,
+            action: top.action_name.clone(),
+            reason: "현재 창을 확인할 수 없어 되돌리기를 멈췄어요.",
+            remaining: remaining,
+        }
+    }
+    let same_target = (top.app_pid == 0 || live.app_pid == top.app_pid)
+        && (top.window_id == 0 || live.window_id == top.window_id)
+        && same_app(live.app_name, top.app_name)
+    if !same_target {
+        return protocol.UndoOutcome {
+            ok: false,
+            undone: false,
+            action: top.action_name.clone(),
+            reason: "다른 창으로 전환되어 안전하게 되돌리지 않았어요.",
+            remaining: remaining,
+        }
+    }
+    let outcome = match inverse {
+        .Scroll { dx, dy, point, modifiers } => try { execution.OsBackend.scroll(dx, dy, point, modifiers)? } catch { e => verify.refused("$e") },
+        .KeyCombo { keys } => try { execution.OsBackend.key_combo(keys)? } catch { e => verify.refused("$e") },
+        _ => verify.refused("unsupported undo inverse"),
+    }
+    if !outcome.ok {
+        mark_top_irreversible(journal)
+        return protocol.UndoOutcome {
+            ok: false,
+            undone: false,
+            action: top.action_name.clone(),
+            reason: outcome.detail.clone(),
+            remaining: remaining,
+        }
+    }
+    let left = pop_top(journal)
+    let summary = "${top.label} 되돌렸어요."
+    EventSink.emit(protocol.SessionEvent.Undone { action: top.action_name.clone(), summary: summary.clone() })
+    protocol.UndoOutcome {
+        ok: true,
+        undone: true,
+        action: top.action_name.clone(),
+        summary: summary,
+        remaining: left,
+    }
+}

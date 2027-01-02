@@ -261,19 +261,35 @@ priv fn node_state(n: protocol.UiNode) -> str {
     out
 }
 
+priv fn format_node_line(n: protocol.UiNode) -> str {
+    let mark = if n.som_mark is .Some(m) {
+        " ${m}"
+    } else if n.id.starts_with("@") {
+        " ${n.id}"
+    } else {
+        ""
+    }
+    let title = if n.secure { "[redacted]" } else { screen_safe(n.title) }
+    let b = n.bounds
+    "[${n.role.short_tag()}${mark} \"${title}\" (${b.x},${b.y},${b.w},${b.h})${node_state(n)}]"
+}
+
 pub fn format_compact_tree(snap: protocol.UiTreeSnapshot) -> str {
     let lines: Vec<str> = []
     for n in snap.nodes {
-        let mark = if n.som_mark is .Some(m) {
-            " ${m}"
-        } else if n.id.starts_with("@") {
-            " ${n.id}"
-        } else {
-            ""
+        lines.push(format_node_line(n))
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn format_deltas(deltas: Vec<protocol.UiDelta>) -> str {
+    let lines: Vec<str> = []
+    for delta in deltas {
+        match delta {
+            .Added { node } => lines.push("+ ${format_node_line(node)}"),
+            .Changed { node } => lines.push("~ ${format_node_line(node)}"),
+            .Removed { id } => lines.push("- ${screen_safe(id)}"),
         }
-        let title = if n.secure { "[redacted]" } else { screen_safe(n.title) }
-        let b = n.bounds
-        lines.push("[${n.role.short_tag()}${mark} \"${title}\" (${b.x},${b.y},${b.w},${b.h})${node_state(n)}]")
     }
     std.text.join(lines, "\n")
 }

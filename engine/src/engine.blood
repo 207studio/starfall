@@ -11,6 +11,9 @@ pub enum EngineError {
 pub shareable service Planner {
     fn status() -> Vec<protocol.EngineStatus>
     fn plan_step(goal: str, packet: protocol.PerceptionPacket, history: Vec<str>) -> protocol.ActionCommand fails { EngineError }
+    fn next_streamed_action() -> Option<protocol.ActionCommand>
+    fn cancel_streamed_turn()
+    fn set_escalated(escalate: bool)
 }
 
 pub layer ScriptedPlanner(steps: Vec<protocol.ActionCommand>): Planner {
@@ -34,4 +37,12 @@ pub layer ScriptedPlanner(steps: Vec<protocol.ActionCommand>): Planner {
         }
         steps.get_cloned(index) ?? protocol.ActionCommand.Done { summary: "scripted complete" }
     }
+
+    fn next_streamed_action() -> Option<protocol.ActionCommand> {
+        Option.None
+    }
+
+    fn cancel_streamed_turn() {}
+
+    fn set_escalated(_escalate: bool) {}
 }

@@ -20,6 +20,8 @@ priv const STEER_ROUTE: u32 = 27
 priv const SETTINGS_GET_ROUTE: u32 = 28
 priv const SETTINGS_SET_ROUTE: u32 = 29
 priv const ANNOTATE_ROUTE: u32 = 30
+priv const UNDO_STATUS_ROUTE: u32 = 31
+priv const UNDO_ROUTE: u32 = 32
 
 priv const VERSIONED: u32 = 100
 
@@ -191,7 +193,7 @@ priv fn control_authorized(req: http.Request, config: ServerConfig) -> bool {
 
 priv fn mutates(route: u32) -> bool {
     match route {
-        STEER_ROUTE | SETTINGS_SET_ROUTE | ANNOTATE_ROUTE => true,
+        STEER_ROUTE | SETTINGS_SET_ROUTE | ANNOTATE_ROUTE | UNDO_ROUTE => true,
         RUN_ROUTE | ASK_ROUTE | STOP_ROUTE | MODE_ROUTE | PEER_SEND_ROUTE | APPROVE_ROUTE | RESPOND_ROUTE | OVERLAY_ROUTE | AUDIO_SET_ROUTE | SHIELD_ROUTE | TEST_ROUTE => true,
         _ => false,
     }
@@ -237,6 +239,13 @@ priv fn dispatch(
                 if permission_refusal(request.mode == .Drive || request.mode == .Background, false) is .Some(denied) {
                     return http.Outcome.Reply(reply_json(denied))
                 }
+                if perception.is_undo_command(request.goal) {
+                    let status = undo_as_task_status(session, request.mode)
+                    trim_events(events)
+                    return http.Outcome.Reply(reply_json(answer(std.json.encode(localized_status(status)))))
+                }
+                let default_restore = session.state.with { mut g => g.restore_focus }
+                if default_restore && request.target_app.is_some() { request.restore_focus = true }
                 let status = launch(request, config, session, locks, kill_switch, events, driver, muted)
                 reply_json(answer(std.json.encode(localized_status(status))))
             } else {
@@ -273,6 +282,15 @@ priv fn dispatch(
             } else {
                 reply_json(refusal(400, "invalid annotation request"))
             }
+        },
+        UNDO_STATUS_ROUTE => reply_json(undo_status_answer(session)),
+        UNDO_ROUTE => {
+            if permission_refusal(true, false) is .Some(denied) {
+                return http.Outcome.Reply(reply_json(denied))
+            }
+            let out = undo_run_answer(session)
+            trim_events(events)
+            reply_json(out)
         },
         MODE_ROUTE => {
             let chosen: Option<protocol.InputMode> = if mode_of(req) is .Some(body) { body.mode } else { Option.None }
@@ -380,10 +398,16 @@ priv fn dispatch(
                     reply_json(denied)
                 } else if is_screen_question(text) {
                     reply_json(question_answer(text, body.context, body.r#region, body.targets))
+                } else if perception.is_undo_command(text) {
+                    let status = undo_as_task_status(session, .Drive)
+                    trim_events(events)
+                    reply_json(answer(std.json.encode(localized_status(status))))
                 } else {
                     match ask_request(text, body.r#region, body.targets) {
                         .Ok(request) => {
-                            request.cursor_speed = session.state.with { mut g => g.cursor_speed }
+                            let defaults = session.state.with { mut g => (g.cursor_speed, g.restore_focus) }
+                            request.cursor_speed = defaults.0
+                            if defaults.1 && request.target_app.is_some() { request.restore_focus = true }
                             let status = launch(request, config, session, locks, kill_switch, events, driver, muted)
                             reply_json(answer(std.json.encode(guide_summary(localized_status(status), request.guide_steps))))
                         },
@@ -408,10 +432,12 @@ priv fn register_live(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/v1/starfall/settings", SETTINGS_GET_ROUTE)?
     b.add(.Post, "/v1/starfall/settings", SETTINGS_SET_ROUTE)?
     b.add(.Post, "/v1/starfall/annotate", ANNOTATE_ROUTE)?
+    b.add(.Get, "/v1/starfall/undo", UNDO_STATUS_ROUTE)?
 }
 
 priv fn register(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     register_live(mut b)?
+    b.add(.Post, "/v1/starfall/undo", UNDO_ROUTE)?
     for base in [0u32, VERSIONED] {
         let prefix = if base == 0 { "" } else { "/v1/starfall" }
         b.add(.Get, "${prefix}/health", base + HEALTH_ROUTE)?
@@ -487,6 +513,7 @@ pub layer StarfallDrivenRoutes(
 priv fn register_worker(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     register_live(mut b)?
     let worker = http.BodyPlan.Worker {}
+    b.add_with_plan(.Post, "/v1/starfall/undo", UNDO_ROUTE, worker)?
     for base in [0u32, VERSIONED] {
         let prefix = if base == 0 { "" } else { "/v1/starfall" }
         b.add(.Get, "${prefix}/health", base + HEALTH_ROUTE)?

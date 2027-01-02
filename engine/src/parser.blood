@@ -122,3 +122,61 @@ pub fn parse_action_response(raw: str) -> protocol.ActionCommand fails { EngineE
         .None => fail EngineError.InvalidResponse { detail: "no action command found in response" },
     }
 }
+
+priv fn find_literal(raw: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || raw.len() < from + needle.len() { return Option.None }
+    let limit = raw.len() - needle.len() + 1
+    for i in from..limit {
+        if raw[i..i + needle.len()] == needle { return .Some(i) }
+    }
+    Option.None
+}
+
+priv fn skip_ws(raw: str, start: u64) -> u64 {
+    let at = start
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            at = at + 1
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn batch_actions_array_start(raw: str) -> Option<u64> {
+    let .Some(act_pos) = find_literal(raw, "\"action\"", 0) else { return Option.None }
+    let .Some(batch_pos) = find_literal(raw, "\"batch\"", act_pos) else { return Option.None }
+    let .Some(arr_key) = find_literal(raw, "\"actions\"", act_pos) else { return Option.None }
+    let colon = skip_ws(raw, arr_key + 9)
+    if colon >= raw.len() || raw.byte(colon) != 58u8 { return Option.None }
+    let bracket = skip_ws(raw, colon + 1)
+    if bracket >= raw.len() || raw.byte(bracket) != 91u8 { return Option.None }
+    if batch_pos > arr_key + 64 { return Option.None }
+    .Some(bracket + 1)
+}
+
+pub fn extract_closed_batch_actions(raw: str) -> Vec<protocol.ActionCommand> {
+    let .Some(start) = batch_actions_array_start(raw) else { return [] }
+    let out: Vec<protocol.ActionCommand> = []
+    let at = start
+    while at < raw.len() {
+        at = skip_ws(raw, at)
+        if at >= raw.len() { break }
+        let c = raw.byte(at)
+        if c == 44u8 {
+            at = at + 1
+            continue
+        }
+        if c == 93u8 { break }
+        if c != 123u8 { break }
+        let .Some(end) = object_end(raw, at) else { break }
+        let span = raw[at..end].clone()
+        let .Some(action) = decode_action(span) else { break }
+        if action is .Batch { .. } { break }
+        out.push(action)
+        at = end
+    }
+    out
+}

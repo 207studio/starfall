@@ -10,6 +10,8 @@ struct RouteState {
     mode: protocol.InputMode,
     cursor_speed: protocol.CursorSpeed = protocol.CursorSpeed.Normal,
     voice_steer: bool = false,
+    takeover_deadzone_pt: u32 = 64,
+    restore_focus: bool = true,
     runs: u64,
 }
 
@@ -21,6 +23,7 @@ pub struct Session {
     approvals: runtime.ApprovalQueue,
     broker: runtime.HumanInputBroker,
     steering: runtime.SteeringQueue,
+    journal: runtime.ActionJournal,
     repro: std.sync.Mutex<Vec<protocol.ReproEvent>>,
 }
 
@@ -47,12 +50,13 @@ pub fn Session.with_cursor_speed(speed: protocol.CursorSpeed) -> Session {
         approvals: runtime.ApprovalQueue.new(),
         broker: runtime.HumanInputBroker.new(),
         steering: runtime.SteeringQueue.new(),
+        journal: runtime.ActionJournal.new(),
         repro: std.sync.Mutex.new([]),
     }
 }
 
 pub fn Session.close(move session: Session) {
-    let Session { summons, state, shield, suspensions, approvals, broker, steering, repro } = move session
+    let Session { summons, state, shield, suspensions, approvals, broker, steering, journal, repro } = move session
     let _ = std.sync.Atomic.into_inner(move summons)
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move shield)
@@ -61,6 +65,7 @@ pub fn Session.close(move session: Session) {
     runtime.ApprovalQueue.close(move approvals)
     runtime.HumanInputBroker.close(move broker)
     runtime.SteeringQueue.close(move steering)
+    runtime.ActionJournal.close(move journal)
 }
 
 priv fn load_cache(path: str) -> runtime.SkillCache needs { std.sys.Fs } {
@@ -215,7 +220,7 @@ fn start_run(
     let before = cache_snapshot(session, config)
     let cache = before.clone()
     kill_switch.reset()
-    let status = runtime.run_task_steered(req, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions, session.steering)
+    let status = runtime.run_task_full(req, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions, session.steering, session.journal)
     merge_promoted(session, config, req.goal, before, cache, status.receipts)
     record_repro_status(session, status)
     status
@@ -231,7 +236,7 @@ fn resume_run(
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, runtime.EventSink, std.sys.Clock, std.sys.Fs } {
     let before = cache_snapshot(session, config)
     let cache = before.clone()
-    let status = runtime.resume_task_steered(cont, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions, session.steering)
+    let status = runtime.resume_task_full(cont, run_id, locks, kill_switch, dispatch_shield(session), mut cache, session.approvals, session.broker, session.suspensions, session.steering, session.journal)
     merge_promoted(session, config, cont.req.goal, before, cache, status.receipts)
     record_repro_status(session, status_since(status, cont.receipts.len()))
     status

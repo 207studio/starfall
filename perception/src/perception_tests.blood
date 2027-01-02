@@ -420,3 +420,36 @@ test "resolve spacing aliases and one edit without breaking ties" {
     assert matched_id(editor(), "취지") == "none"
     assert reflex("click Saev") == reflex("click save")
 }
+
+test "format deltas emits added changed and removed lines" {
+    let before = snapshot([node("a", .Button, "A", 0), node("b", .Button, "B", 50)])
+    let after = assign_som_marks(snapshot([node("a", .Button, "A2", 0), node("c", .Button, "C", 90)])).0
+    let text = format_deltas(diff_trees(.Some(before), after))
+    assert text.contains("~ [btn @m1 \"A2\"")
+    assert text.contains("+ [btn @m2 \"C\"")
+    assert text.contains("- b")
+}
+
+test "focused editable enables zero-llm typing and fast plan handles compounds and undo" {
+    let focused = editor()
+    focused.nodes[2].focused = true
+    assert match_reflex("안녕 입력해줘", focused) == .Some(protocol.ActionCommand.TypeText { text: "안녕", target_ref: .Some("search_field"), submit: false })
+    assert match_reflex("hello world 입력하고 엔터", focused) == .Some(protocol.ActionCommand.TypeText { text: "hello world", target_ref: .Some("search_field"), submit: true })
+    assert match_reflex("type starfall and enter", focused) == .Some(protocol.ActionCommand.TypeText { text: "starfall", target_ref: .Some("search_field"), submit: true })
+    let secure = focused.clone()
+    secure.nodes[2].secure = true
+    assert match_reflex("secret 입력해줘", secure) == Option.None
+
+    let fast = match_fast_plan("크롬 열고 naver.com 열어줘", editor())
+    assert fast == .Some(protocol.ActionCommand.Batch {
+        actions: [
+            protocol.ActionCommand.OpenApp { app_name: "Google Chrome" },
+            protocol.ActionCommand.OpenUrl { url: "https://naver.com" },
+        ],
+    })
+    assert is_undo_command("방금 거 취소해")
+    assert is_undo_command("undo last")
+    assert !is_undo_command("undo")
+    assert match_steering_reflex("멈춰", editor()) == .Some(protocol.ActionCommand.Abort { reason: "stopped by user steering" })
+    assert match_steering_reflex("스크롤 내려", editor()) is .Some(protocol.ActionCommand.Scroll { .. })
+}

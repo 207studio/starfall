@@ -715,13 +715,13 @@ test "settings patch the backend and supply cursor defaults to run and ask" {
         StarfallRoutes(ServerConfig {}, move locks, move kill, events),
     } {
         let path = "/v1/starfall/settings"
-        assert fetched(http.TestReq.get(path)) == r#"{"cursor_speed":"normal","voice_steer":false}"#
+        assert fetched(http.TestReq.get(path)) == r#"{"cursor_speed":"normal","voice_steer":false,"takeover_deadzone_pt":64,"restore_focus":true}"#
         assert posted(path, r#"{"cursor_speed":"invalid"}"#).status == 400
-        assert body_of(posted(path, r#"{"voice_steer":true}"#)) == r#"{"cursor_speed":"normal","voice_steer":true}"#
+        assert body_of(posted(path, r#"{"voice_steer":true,"takeover_deadzone_pt":300,"restore_focus":false}"#)) == r#"{"cursor_speed":"normal","voice_steer":true,"takeover_deadzone_pt":200,"restore_focus":false}"#
         assert state.with_mutex { mut g => g.log.is_empty() }
-        let updated = posted(path, r#"{"cursor_speed":"fast"}"#)
+        let updated = posted(path, r#"{"cursor_speed":"fast","takeover_deadzone_pt":64,"restore_focus":true}"#)
         assert updated.status == 200
-        assert body_of(updated) == r#"{"cursor_speed":"fast","voice_steer":true}"#
+        assert body_of(updated) == r#"{"cursor_speed":"fast","voice_steer":true,"takeover_deadzone_pt":64,"restore_focus":true}"#
         assert state.with_mutex { mut g => g.cursor_speed } == protocol.CursorSpeed.Fast
         assert fetched(http.TestReq.get(path)) == body_of(updated)
         let override_body = r#"{"goal":"click Save","cursor_speed":"normal"}"#
@@ -733,7 +733,7 @@ test "settings patch the backend and supply cursor defaults to run and ask" {
         assert state.with_mutex { mut g => g.cursor_speed } == protocol.CursorSpeed.Normal
         assert status_of(posted("/v1/starfall/run", r#"{"goal":"click Save"}"#)).state == protocol.RunState.Completed
         assert state.with_mutex { mut g => g.cursor_speed } == protocol.CursorSpeed.Fast
-        assert body_of(posted(path, r#"{"voice_steer":false}"#)) == r#"{"cursor_speed":"fast","voice_steer":false}"#
+        assert body_of(posted(path, r#"{"voice_steer":false}"#)) == r#"{"cursor_speed":"fast","voice_steer":false,"takeover_deadzone_pt":64,"restore_focus":true}"#
     }
 }
 
@@ -1269,6 +1269,10 @@ priv layer HistoryPlanner(steps: Vec<protocol.ActionCommand>, asks: std.sync.Sha
         }
         steps.get_cloned(index) ?? protocol.ActionCommand.Done { summary: "all done" }
     }
+
+    fn next_streamed_action() -> Option<protocol.ActionCommand> { Option.None }
+    fn cancel_streamed_turn() {}
+    fn set_escalated(_escalate: bool) {}
 }
 
 priv layer RivalPlanner(session: std.sync.Shared<Session>): engine.Planner {
@@ -1283,6 +1287,10 @@ priv layer RivalPlanner(session: std.sync.Shared<Session>): engine.Planner {
         }
         protocol.ActionCommand.Click { target_ref: .Some("n1") }
     }
+
+    fn next_streamed_action() -> Option<protocol.ActionCommand> { Option.None }
+    fn cancel_streamed_turn() {}
+    fn set_escalated(_escalate: bool) {}
 }
 
 priv layer QueryPeerBus(): execution.PeerAgentBus {
@@ -1797,4 +1805,42 @@ test "repro keeps the newest entries and never records secret fills" {
     assert kept[511].target == "window 599" && kept[511].at_ms == 1
     let wire = std.json.encode(kept)
     assert !wire.contains("fill_secret") && !wire.contains("Bearer")
+}
+
+test "undo routes and zero-llm undo command reverse recent scroll" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events = std.sync.Shared.new(std.sync.Mutex.new(Vec<protocol.SessionEvent>.new()))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    let kill = safety.KillSwitch.new()
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        execution.NoopShellExecutor(),
+        execution.NoopAudioBridge(),
+        execution.NoopPeerAgentBus(),
+        engine.ScriptedPlanner([]),
+        runtime.MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Env.Empty,
+        std.sys.SystemProcess,
+        StarfallRoutes(ServerConfig {}, move locks, move kill, events),
+    } {
+        assert fetched(http.TestReq.get("/v1/starfall/undo")) == r#"{"can_undo":false,"label":"","remaining":0}"#
+        assert posted("/v1/starfall/undo", "{}").status == 409
+        assert status_of(posted("/v1/starfall/run", r#"{"goal":"scroll down"}"#)).state == protocol.RunState.Completed
+        assert fetched(http.TestReq.get("/v1/starfall/undo")) == r#"{"can_undo":true,"label":"스크롤","remaining":1}"#
+        let undone = posted("/v1/starfall/undo", "{}")
+        assert undone.status == 200 && body_of(undone).contains(r#""undone":true"#)
+        assert state.with_mutex { mut g => g.log.contains("scroll:0,600") }
+        assert status_of(posted("/v1/starfall/run", r#"{"goal":"scroll up"}"#)).state == protocol.RunState.Completed
+        assert status_of(posted("/v1/starfall/ask", r#"{"text":"방금 거 취소해"}"#)).state == protocol.RunState.Completed
+        assert state.with_mutex { mut g => g.log.contains("scroll:0,-600") }
+    }
 }

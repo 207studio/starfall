@@ -638,6 +638,7 @@ priv layer TripAfter(event: str, switch: std.sync.Shared<safety.KillSwitch>, sta
     fn key_hold(key: str, down: bool) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.key_hold(key, down)? }
     fn reset_input() -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.reset_input()? }
     fn open_app(app_name: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.open_app(app_name)? }
+    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.focus_app(app_pid, window_id, app_name)? }
     fn open_url(url: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.open_url(url)? }
     fn ax_action(node_id: str, action: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.ax_action(node_id, action)? }
     fn ax_set_value(node_id: str, value: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.ax_set_value(node_id, value)? }

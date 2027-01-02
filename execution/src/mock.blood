@@ -244,6 +244,16 @@ pub layer MockOsBackend(state: std.sync.Shared<std.sync.Mutex<MockOsState>>): Os
         ExecOutcome { ok: true, rung: .PostToPid, detail: "opened ${app_name}" }
     }
 
+    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> ExecOutcome fails { OsError } {
+        state.with_mutex { mut g =>
+            if !app_name.is_empty() { g.tree.app_name = app_name.clone() }
+            if app_pid > 0 { g.tree.app_pid = app_pid }
+            if window_id > 0 { g.tree.window_id = window_id }
+            mock_input(mut g, "focus_app:${app_pid}:${window_id}:${app_name}")
+        }
+        ExecOutcome { ok: true, rung: .PostToPid, detail: "focused ${app_name}" }
+    }
+
     fn open_url(url: str) -> ExecOutcome fails { OsError } {
         state.with_mutex { mut g =>
             mock_input(mut g, "open_url:${url}")

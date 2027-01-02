@@ -41,6 +41,8 @@ struct ShieldBody {
 struct SettingsPatch {
     cursor_speed: Option<protocol.CursorSpeed> = Option.None,
     voice_steer: Option<bool> = Option.None,
+    takeover_deadzone_pt: Option<u32> = Option.None,
+    restore_focus: Option<bool> = Option.None,
 }
 
 @derive(std.Json)
@@ -200,20 +202,57 @@ fn steer_answer(session: Session, body: protocol.SteerRequest) -> Answer {
 
 fn settings_get_answer(session: Session) -> Answer {
     let settings = session.state.with { mut g =>
-        protocol.RuntimeSettings { cursor_speed: g.cursor_speed, voice_steer: g.voice_steer }
+        protocol.RuntimeSettings {
+            cursor_speed: g.cursor_speed,
+            voice_steer: g.voice_steer,
+            takeover_deadzone_pt: g.takeover_deadzone_pt,
+            restore_focus: g.restore_focus,
+        }
     }
     answer(std.json.encode(settings))
+}
+
+fn clamp_deadzone(value: u32) -> u32 {
+    if value > 200 { 200 } else { value }
 }
 
 fn settings_set_answer(session: Session, patch: SettingsPatch) -> Answer needs { execution.OsBackend } {
     session.state.with { mut g =>
         if patch.cursor_speed is .Some(speed) { g.cursor_speed = speed }
         if patch.voice_steer is .Some(enabled) { g.voice_steer = enabled }
+        if patch.takeover_deadzone_pt is .Some(px) { g.takeover_deadzone_pt = clamp_deadzone(px) }
+        if patch.restore_focus is .Some(enabled) { g.restore_focus = enabled }
     }
     if patch.cursor_speed is .Some(speed) {
         let _ = try execution.OsBackend.set_cursor_speed(speed)
     }
     settings_get_answer(session)
+}
+
+fn undo_status_answer(session: Session) -> Answer {
+    answer(std.json.encode(session.journal.status()))
+}
+
+fn undo_run_answer(session: Session) -> Answer needs { execution.OsBackend, runtime.EventSink } {
+    let out = runtime.undo_last(session.journal)
+    if out.ok {
+        answer(std.json.encode(out))
+    } else {
+        Answer { status: 409, body: std.json.encode(out) }
+    }
+}
+
+fn undo_as_task_status(session: Session, mode: protocol.InputMode) -> protocol.TaskRunStatus needs { execution.OsBackend, runtime.EventSink } {
+    let out = runtime.undo_last(session.journal)
+    protocol.TaskRunStatus {
+        run_id: "undo",
+        state: if out.ok { .Completed } else { .Failed },
+        mode: mode,
+        steps_taken: if out.undone { 1 } else { 0 },
+        max_steps: 1,
+        stop_reason: .Some(if out.ok { .Completed } else { .Error }),
+        summary: if out.ok { out.summary } else { out.reason },
+    }
 }
 
 fn annotate_answer(driver: std.sync.Shared<OverlayDriver>, body: AnnotateBody, muted: bool) -> Answer needs { execution.OsBackend, runtime.EventSink, std.sys.Process } {

@@ -178,7 +178,7 @@ pub fn build_planner_prompt(goal: str, packet: protocol.PerceptionPacket, histor
     prompt.push("Minimize clicks: prefer open_app, open_url, key_combo and direct type_text with submit:true when submission is intended (false for drafts). Use only current target refs.\n")
     prompt.push("For each/all (각각, 하나씩, 모두), traverse sidebar/list items one by one in order. Use history to track completed vs remaining by label and position. Inspect each result before moving on; prefer arrow keys when focused. Scroll for unseen items until the end, checking for overlap and no progress.\n")
     prompt.push("Verify effects; change strategy rather than repeat failed actions. Use ask_user only when blocked by missing secrets (request manual entry) or ambiguity about an irreversible action. Use done only after verification; summarize per-item findings and gaps from evidence, never guess.\n")
-    prompt.push("Use batch for 2–4 predictable actions (click + type_text + key_combo) in one turn to reduce latency. Use annotate for circles, boxes, arrows or floating text hints on screen without changing the app.\n")
+    prompt.push("Use batch for 2–4 predictable actions (click + type_text + key_combo) in one turn to reduce latency. When a batch completes the goal, append {\"action\":\"done\",\"summary\":\"RESULT\"} as its final action so no extra confirmation turn is needed. Use annotate for circles, boxes, arrows or floating text hints on screen without changing the app.\n")
     prompt.push("Reply with exactly one JSON object in one of these shapes:\n")
     for shape in ACTION_SHAPES {
         prompt.push(shape)
@@ -211,6 +211,68 @@ pub fn build_planner_prompt(goal: str, packet: protocol.PerceptionPacket, histor
     prompt.push("UI tree (filtered AX/OCR):\n")
     prompt.push(compact_ui(packet.compact_tree))
     prompt
+}
+
+priv fn format_delta_node(n: protocol.UiNode) -> str {
+    let mark = if n.som_mark is .Some(m) {
+        " ${m}"
+    } else if n.id.starts_with("@") {
+        " ${n.id}"
+    } else {
+        ""
+    }
+    let title = if n.secure { "[redacted]" } else { single_line(clipped(n.title, 120)) }
+    let b = n.bounds
+    let state = ""
+    if !n.secure {
+        if n.value is .Some(v) {
+            if !v.trim().is_empty() { state.push(" val=\"${single_line(clipped(v, 80))}\"") }
+        }
+        if n.focused { state.push(" focused=true") }
+        if !n.enabled { state.push(" disabled") }
+    }
+    "[${n.role.short_tag()}${mark} \"${title}\" (${b.x},${b.y},${b.w},${b.h})${state}]"
+}
+
+pub fn format_delta_ui(deltas: Vec<protocol.UiDelta>) -> str {
+    let out = ""
+    for delta in deltas {
+        let line = match delta {
+            .Added { node } => "+ ${format_delta_node(node)}\n",
+            .Changed { node } => "~ ${format_delta_node(node)}\n",
+            .Removed { id } => "- ${single_line(clipped(id, 96))}\n",
+        }
+        if out.len() + line.len() > 6000 { break }
+        out.push(line)
+    }
+    out
+}
+
+pub fn build_delta_planner_prompt(goal: str, packet: protocol.PerceptionPacket, history: Vec<str>) -> str {
+    let prompt = "Continue goal: ${single_line(clipped(goal, 512))}\n"
+    prompt.push("Reply with one JSON action (or batch ending with done when complete).\n")
+    if !history.is_empty() {
+        prompt.push("Recent updates:\n")
+        let first = if history.len() > 3 { history.len() - 3 } else { 0 }
+        for i in first..history.len() {
+            prompt.push("- ${single_line(clipped(history[i], 320))}\n")
+        }
+    }
+    prompt.push("App: ${single_line(clipped(packet.app_name, 128))} | Window: ${single_line(clipped(packet.window_title, 256))}\n")
+    let delta_text = format_delta_ui(packet.deltas)
+    if delta_text.is_empty() {
+        prompt.push("UI unchanged since last step.\n")
+    } else {
+        prompt.push("UI changes (+added, ~changed, -removed):\n")
+        prompt.push(delta_text)
+    }
+    prompt
+}
+
+pub fn should_use_delta_prompt(same_session: bool, packet: protocol.PerceptionPacket, full_len: u64, delta_len: u64) -> bool {
+    if !same_session { return false }
+    if packet.deltas.is_empty() { return delta_len * 10 < full_len * 6 }
+    delta_len * 10 < full_len * 6
 }
 
 pub fn build_chat_request_body(model: str, system_prompt: str, user_prompt: str) -> str {
@@ -404,9 +466,9 @@ pub fn probe_constellation_agents(base_url: str) -> Vec<protocol.EngineStatus> n
     }
 }
 
-priv fn ordered_constellation_agents(statuses: Vec<protocol.EngineStatus>, preferred: str, has_vision: bool, stream_vision: bool) -> Vec<str> {
+priv fn ordered_constellation_agents(statuses: Vec<protocol.EngineStatus>, preferred: str, has_vision: bool, stream_vision: bool, escalated: bool) -> Vec<str> {
     let out: Vec<str> = []
-    if !preferred.is_empty() {
+    if !preferred.is_empty() && !escalated {
         let wanted = cli_name(preferred)
         for status in statuses {
             if status.available && !status.detail.is_empty() && (status.id == preferred || status.id == wanted || cli_name(status.detail) == wanted) {
@@ -414,7 +476,9 @@ priv fn ordered_constellation_agents(statuses: Vec<protocol.EngineStatus>, prefe
             }
         }
     }
-    let order = if has_vision && stream_vision {
+    let order = if escalated {
+        ["codex", "claude", "gemini"]
+    } else if has_vision && stream_vision {
         ["claude", "gemini", "codex"]
     } else if has_vision {
         ["codex", "claude", "gemini"]
@@ -428,11 +492,21 @@ priv fn ordered_constellation_agents(statuses: Vec<protocol.EngineStatus>, prefe
             }
         }
     }
+    if escalated && !preferred.is_empty() {
+        let wanted = cli_name(preferred)
+        let rotated: Vec<str> = []
+        let primary: Vec<str> = []
+        for bin in out {
+            if cli_name(bin) == wanted { primary.push(bin.clone()) } else { rotated.push(bin.clone()) }
+        }
+        for bin in primary { rotated.push(bin.clone()) }
+        return rotated
+    }
     out
 }
 
 pub fn pick_constellation_agent(statuses: Vec<protocol.EngineStatus>, preferred: str, has_vision: bool) -> Option<str> {
-    ordered_constellation_agents(statuses, preferred, has_vision, false).get_cloned(0)
+    ordered_constellation_agents(statuses, preferred, has_vision, false, false).get_cloned(0)
 }
 
 priv fn chat_completion_with_image(endpoint: str, model: str, api_key: str, prompt: str, image_b64: Option<str>) -> str needs { http.Client } fails { EngineError } {
@@ -468,10 +542,38 @@ pub fn supports_stream_json(bin: str) -> bool {
     name == "claude" || name == "agy" || name == "gemini"
 }
 
+pub fn supports_codex_rpc(bin: str) -> bool {
+    cli_name(bin) == "codex"
+}
+
+pub fn codex_rpc_command(bin: str) -> std.sys.Command {
+    let args: Vec<str> = [
+        "app-server",
+        "-c", "web_search=\"disabled\"",
+        "-c", "features.shell_tool=false",
+        "-c", "features.apps=false",
+        "-c", "features.plugins=false",
+        "-c", "features.hooks=false",
+        "-c", "features.multi_agent=false",
+        "-c", "features.goals=false",
+        "-c", "features.memories=false",
+        "-c", "skills.include_instructions=false",
+        "-c", "include_permissions_instructions=false",
+    ]
+    std.sys.Command {
+        program: bin.clone(),
+        args: args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: CLI_TIMEOUT_NS,
+    }
+}
+
 pub fn stream_json_command(bin: str) -> std.sys.Command {
     let name = cli_name(bin)
     let args: Vec<str> = if name == "claude" {
-        ["--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
+        ["--print", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--output-format", "stream-json", "--tools", "", "--strict-mcp-config", "--safe-mode", "--no-session-persistence"]
     } else if name == "agy" || name == "gemini" {
         ["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox", "--disable-slash-commands", "--mode", "plan"]
     } else {
@@ -571,10 +673,28 @@ priv fn stream_event(line: str, pending: str, previous: str) -> Option<(bool, st
             if event.get_view("result").is_none() { return .Some((true, pending.clone())) }
             return .Some((true, result))
         }
+        if kind == "stream_event" {
+            if event.get_view("event") is .Some(inner) {
+                if member_text(inner, "type") == "content_block_delta" {
+                    if inner.get_view("delta") is .Some(delta) {
+                        let text = member_text(delta, "text")
+                        if !text.is_empty() { return .Some((false, text)) }
+                    }
+                }
+            }
+            return Option.None
+        }
         if kind == "assistant" {
             if event.get_view("message") is .Some(message) {
                 let text = stream_content(message)
-                if !text.is_empty() { return .Some((false, text)) }
+                if !text.is_empty() {
+                    if !pending.is_empty() && text.starts_with(pending) {
+                        let rest = text[pending.len()..text.len()].clone()
+                        if !rest.is_empty() { return .Some((false, rest)) }
+                        return Option.None
+                    }
+                    return .Some((false, text))
+                }
             }
         }
         if kind == "message" && member_text(event, "role") == "assistant" {
@@ -690,25 +810,193 @@ priv fn configured_cli(bin: str) -> protocol.EngineStatus {
     }
 }
 
-priv fn planner_clis(config: LivePlannerConfig, has_vision: bool) -> Vec<str> needs { http.Client } {
+priv fn planner_clis(config: LivePlannerConfig, has_vision: bool, escalated: bool) -> Vec<str> needs { http.Client } {
     if !config.endpoint.is_empty() { return [] }
     if !config.cli_bin.is_empty() { return [config.cli_bin.clone()] }
     if config.constellation_url.is_empty() { return [] }
-    ordered_constellation_agents(probe_constellation_agents(config.constellation_url), config.preferred_engine, has_vision, config.use_stream_json)
+    ordered_constellation_agents(probe_constellation_agents(config.constellation_url), config.preferred_engine, has_vision, config.use_stream_json, escalated)
 }
 
 priv struct WarmStream {
     bin: str,
     child: Option<std.sys.IoChild>,
     previous: str = "",
+    last_goal: str = "",
+    last_app: str = "",
+    last_window: str = "",
+    turn_count: u32 = 0,
+    is_codex: bool = false,
+    codex_thread: str = "",
+    codex_turn: str = "",
+    codex_seq: u64 = 0,
+    in_flight: bool = false,
+    pending_text: str = "",
+    emitted_batch: u64 = 0,
+    stream_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    stream_start: u64 = 0,
+    stream_scanned: u64 = 0,
+    turn_started_ns: u64 = 0,
+    escalated: bool = false,
+}
+
+priv fn reset_flight(mut stream: WarmStream) {
+    stream.in_flight = false
+    stream.pending_text = ""
+    stream.emitted_batch = 0
+    stream.stream_buf = std.bytes.Bytes.new()
+    stream.stream_start = 0
+    stream.stream_scanned = 0
+    stream.turn_started_ns = 0
+    stream.codex_turn = ""
+}
+
+priv fn reset_warm(mut stream: WarmStream) {
+    stream.previous = ""
+    stream.bin = ""
+    stream.last_goal = ""
+    stream.last_app = ""
+    stream.last_window = ""
+    stream.turn_count = 0
+    stream.is_codex = false
+    stream.codex_thread = ""
+    stream.codex_seq = 0
+    reset_flight(mut stream)
 }
 
 priv fn close_stream(move stream: std.sync.Mutex<WarmStream>) needs { std.sys.Process } {
-    let WarmStream { bin: _, child, previous: _ } = std.sync.Mutex.into_inner(move stream)
+    let WarmStream { child, .. } = std.sync.Mutex.into_inner(move stream)
     if move child is .Some(running) { running.abort() }
 }
 
-priv fn stream_child(mut stream: WarmStream, bin: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+pub fn build_codex_turn_request(seq: u64, thread_id: str, prompt: str, image_b64: Option<str>) -> str {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":${seq},\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(thread_id)},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(prompt)},\"text_elements\":[]}"
+    if image_b64 is .Some(image) {
+        if !image.is_empty() {
+            let url = "data:image/jpeg;base64,${image}"
+            req.push(",{\"type\":\"image\",\"url\":${std.json.encode(url)}}")
+        }
+    }
+    req.push("],\"effort\":\"low\"}}")
+    req
+}
+
+pub fn parse_codex_rpc_line(line: str, expected_turn: str) -> Option<(bool, str)> {
+    try {
+        let msg = std.json.Value.parse(line)?
+        let method = member_text(msg, "method")
+        if method == "item/agentMessage/delta" {
+            if msg.get_view("params") is .Some(params) {
+                let tid = member_text(params, "turnId")
+                if !expected_turn.is_empty() && !tid.is_empty() && tid != expected_turn {
+                    return Option.None
+                }
+                let delta = member_text(params, "delta")
+                if !delta.is_empty() { return .Some((false, delta)) }
+            }
+            return Option.None
+        }
+        if method == "turn/completed" {
+            if msg.get_view("params") is .Some(params) {
+                if params.get_view("turn") is .Some(turn) {
+                    let tid = member_text(turn, "id")
+                    if !expected_turn.is_empty() && !tid.is_empty() && tid != expected_turn {
+                        return Option.None
+                    }
+                }
+            }
+            return .Some((true, ""))
+        }
+        Option.None
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn codex_rpc_id(line: str) -> Option<u64> {
+    try {
+        let msg = std.json.Value.parse(line)?
+        if msg.get_view("id") is .Some(id) {
+            if id.as_i64() is .Some(n) {
+                if n >= 0 { return .Some(n.to_u64()) }
+            }
+        }
+        Option.None
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn codex_thread_id(line: str) -> Option<str> {
+    try {
+        let msg = std.json.Value.parse(line)?
+        if msg.get_view("result") is .Some(res) {
+            if res.get_view("thread") is .Some(thread) {
+                let id = member_text(thread, "id")
+                if !id.is_empty() { return .Some(id) }
+            }
+        }
+        Option.None
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn codex_turn_id(line: str) -> Option<str> {
+    try {
+        let msg = std.json.Value.parse(line)?
+        if msg.get_view("result") is .Some(res) {
+            if res.get_view("turn") is .Some(turn) {
+                let id = member_text(turn, "id")
+                if !id.is_empty() { return .Some(id) }
+            }
+        }
+        Option.None
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn read_rpc_until_id(mut child: std.sys.IoChild, want_id: u64, timeout_ns: u64) -> Option<str> needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let buffer = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let scanned: u64 = 0
+    try {
+        loop {
+            let data = buffer.view_of()
+            if data.len() > CHAT_MAX_RESPONSE_BYTES { return Option.None }
+            while scanned < data.len() {
+                scanned += 1
+                if data[scanned - 1] != 10u8 { continue }
+                let line = std.text.from_utf8_slice(data[start..scanned - 1])?
+                start = scanned
+                if codex_rpc_id(line) == .Some(want_id) { return .Some(line) }
+            }
+            let elapsed = std.sys.Clock.now() - started
+            if elapsed >= timeout_ns { return Option.None }
+            if child.read_stdout_within(mut buffer, timeout_ns - elapsed)? == 0 { return Option.None }
+        }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn codex_handshake(mut child: std.sys.IoChild) -> Option<str> needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let scratch = std.bytes.Bytes.new()
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"starfall","title":"Starfall","version":"0.1.0"},"capabilities":{"experimentalApi":true}}}"#
+    if !send_turn(mut child, "${init}\n", started, mut scratch) { return Option.None }
+    if read_rpc_until_id(mut child, 1, 10_000_000_000).is_none() { return Option.None }
+    let ack = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#
+    if !send_turn(mut child, "${ack}\n", started, mut scratch) { return Option.None }
+    let start_thread = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"thread/start\",\"params\":{\"ephemeral\":true,\"sandbox\":\"read-only\",\"approvalPolicy\":\"never\",\"baseInstructions\":${std.json.encode(PLANNER_SYSTEM_PROMPT)},\"developerInstructions\":\"\"}}"
+    if !send_turn(mut child, "${start_thread}\n", started, mut scratch) { return Option.None }
+    let .Some(reply) = read_rpc_until_id(mut child, 2, 10_000_000_000) else { return Option.None }
+    codex_thread_id(reply)
+}
+
+priv fn stream_child(mut stream: WarmStream, bin: str) -> Option<std.sys.IoChild> needs { std.sys.Clock, std.sys.Process } {
     if std.mem.replace(mut stream.child, Option.None) is .Some(current) {
         let running = try {
             stream.bin == bin && current.try_wait()?.is_none()
@@ -718,14 +1006,23 @@ priv fn stream_child(mut stream: WarmStream, bin: str) -> Option<std.sys.IoChild
         if running { return .Some(move current) }
         current.abort()
     }
-    stream.previous = ""
-    stream.bin = ""
+    reset_warm(mut stream)
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Null
-    let command = stream_json_command(bin)
+    let is_codex = supports_codex_rpc(bin)
+    let command = if is_codex { codex_rpc_command(bin) } else { stream_json_command(bin) }
     if !(std.os.target() is .Windows) { command.timeout_ns = 0 }
     try {
         let child = std.sys.spawn_io(command, options)?
+        if is_codex {
+            let .Some(tid) = codex_handshake(mut child) else {
+                child.abort()
+                return Option.None
+            }
+            stream.is_codex = true
+            stream.codex_thread = tid
+            stream.codex_seq = 2
+        }
         stream.bin = bin.clone()
         Option.Some(move child)
     } catch {
@@ -757,37 +1054,93 @@ priv fn send_turn(mut child: std.sys.IoChild, turn: str, started: u64, mut buffe
     true
 }
 
-priv fn stream_reply(mut child: std.sys.IoChild, turn: str, mut previous: str, allow_early: bool) -> Option<protocol.ActionCommand> needs { std.sys.Clock } {
-    let started = std.sys.Clock.now()
-    let buffer = std.bytes.Bytes.new()
-    if !send_turn(mut child, turn, started, mut buffer) { return .None }
-    let pending = ""
-    let start: u64 = 0
-    let scanned: u64 = 0
+priv fn pull_stream_next(mut child: std.sys.IoChild, mut stream: WarmStream, allow_early: bool, want_rpc_id: u64) -> Option<protocol.ActionCommand> needs { std.sys.Clock } {
+    let started = stream.turn_started_ns
     try {
         loop {
-            let data = buffer.view_of()
+            let data = stream.stream_buf.view_of()
             if data.len() > CHAT_MAX_RESPONSE_BYTES { return Option.None }
-            while scanned < data.len() {
-                scanned += 1
-                if data[scanned - 1] != 10u8 { continue }
-                let line = std.text.from_utf8_slice(data[start..scanned - 1])?
-                start = scanned
-                if stream_event(line, pending, previous) is .Some(event) {
-                    previous = ""
-                    if event.0 { return find_action(event.1) }
-                    pending.push(event.1)
+            while stream.stream_scanned < data.len() {
+                stream.stream_scanned += 1
+                if data[stream.stream_scanned - 1] != 10u8 { continue }
+                let line = std.text.from_utf8_slice(data[stream.stream_start..stream.stream_scanned - 1])?
+                stream.stream_start = stream.stream_scanned
+                if stream.is_codex {
+                    if want_rpc_id > 0 && codex_rpc_id(line) == .Some(want_rpc_id) {
+                        if codex_turn_id(line) is .Some(tid) { stream.codex_turn = tid }
+                        continue
+                    }
+                    if parse_codex_rpc_line(line, stream.codex_turn) is .Some(ev) {
+                        if ev.0 {
+                            let closed = extract_closed_batch_actions(stream.pending_text)
+                            if stream.emitted_batch > 0 {
+                                if stream.emitted_batch < closed.len() {
+                                    let next_item = closed[stream.emitted_batch].clone()
+                                    stream.emitted_batch += 1
+                                    stream.in_flight = stream.emitted_batch < closed.len()
+                                    return .Some(next_item)
+                                }
+                                stream.in_flight = false
+                                return Option.None
+                            }
+                            stream.in_flight = false
+                            return find_action(stream.pending_text)
+                        }
+                        stream.pending_text.push(ev.1)
+                    }
+                } else if stream_event(line, stream.pending_text, stream.previous) is .Some(event) {
+                    stream.previous = ""
+                    if event.0 {
+                        let final_text = if event.1.is_empty() { stream.pending_text.clone() } else { event.1.clone() }
+                        if stream.emitted_batch > 0 {
+                            let closed = extract_closed_batch_actions(final_text)
+                            if stream.emitted_batch < closed.len() {
+                                let next_item = closed[stream.emitted_batch].clone()
+                                stream.emitted_batch += 1
+                                stream.in_flight = stream.emitted_batch < closed.len()
+                                return .Some(next_item)
+                            }
+                            stream.in_flight = false
+                            return Option.None
+                        }
+                        stream.in_flight = false
+                        return find_action(final_text)
+                    }
+                    stream.pending_text.push(event.1)
+                }
+                if allow_early {
+                    let closed = extract_closed_batch_actions(stream.pending_text)
+                    if closed.len() > stream.emitted_batch {
+                        let next_item = closed[stream.emitted_batch].clone()
+                        stream.emitted_batch += 1
+                        stream.in_flight = true
+                        return .Some(next_item)
+                    }
                 }
             }
-            if allow_early && start == scanned && pending.trim().ends_with("}") {
-                if decode_action(pending) is .Some(action) {
-                    previous = pending.clone()
+            if allow_early && stream.stream_start == stream.stream_scanned && stream.pending_text.trim().ends_with("}") {
+                if stream.emitted_batch > 0 {
+                    let closed = extract_closed_batch_actions(stream.pending_text)
+                    if stream.emitted_batch < closed.len() {
+                        let next_item = closed[stream.emitted_batch].clone()
+                        stream.emitted_batch += 1
+                        stream.in_flight = stream.emitted_batch < closed.len()
+                        return .Some(next_item)
+                    }
+                    if decode_action(stream.pending_text).is_some() {
+                        stream.previous = stream.pending_text.clone()
+                        stream.in_flight = false
+                        return Option.None
+                    }
+                } else if decode_action(stream.pending_text) is .Some(action) {
+                    stream.previous = stream.pending_text.clone()
+                    stream.in_flight = false
                     return Option.Some(action.clone())
                 }
             }
             let elapsed = std.sys.Clock.now() - started
             if elapsed >= CLI_TIMEOUT_NS { return Option.None }
-            if child.read_stdout_within(mut buffer, CLI_TIMEOUT_NS - elapsed)? == 0 { return Option.None }
+            if child.read_stdout_within(mut stream.stream_buf, CLI_TIMEOUT_NS - elapsed)? == 0 { return Option.None }
         }
     } catch {
         std.sys.IoError { .. } => Option.None,
@@ -795,18 +1148,47 @@ priv fn stream_reply(mut child: std.sys.IoChild, turn: str, mut previous: str, a
     }
 }
 
-priv fn stream_action(mut stream: WarmStream, bin: str, prompt: str, image_b64: Option<str>) -> Option<protocol.ActionCommand> needs { std.sys.Clock, std.sys.Process } {
+priv fn stream_action(mut stream: WarmStream, bin: str, goal: str, packet: protocol.PerceptionPacket, full_prompt: str, history: Vec<str>, image_b64: Option<str>) -> Option<protocol.ActionCommand> needs { std.sys.Clock, std.sys.Process } {
+    if stream.in_flight {
+        if std.mem.replace(mut stream.child, Option.None) is .Some(stale) { stale.abort() }
+        reset_warm(mut stream)
+    }
     let .Some(child) = stream_child(mut stream, bin) else { return .None }
-    let turn = build_stream_json_turn_for(bin, prompt, image_b64)
-    turn.push("\n")
+    let same_session = stream.turn_count > 0 && stream.last_goal == goal && stream.last_app == packet.app_name && stream.last_window == packet.window_title
+    let delta_prompt = if same_session { build_delta_planner_prompt(goal, packet, history) } else { "" }
+    let chosen_prompt = if same_session && should_use_delta_prompt(true, packet, full_prompt.len(), delta_prompt.len()) {
+        delta_prompt
+    } else if stream.is_codex {
+        full_prompt.clone()
+    } else {
+        "${PLANNER_SYSTEM_PROMPT}\n\n${full_prompt}"
+    }
+    reset_flight(mut stream)
+    stream.turn_started_ns = std.sys.Clock.now()
+    let want_rpc_id: u64 = 0
+    let turn = if stream.is_codex {
+        stream.codex_seq += 1
+        want_rpc_id = stream.codex_seq
+        "${build_codex_turn_request(want_rpc_id, stream.codex_thread, chosen_prompt, image_b64)}\n"
+    } else {
+        "${build_stream_json_turn_for(bin, chosen_prompt, image_b64)}\n"
+    }
+    if !send_turn(mut child, turn, stream.turn_started_ns, mut stream.stream_buf) {
+        reset_warm(mut stream)
+        child.abort()
+        return Option.None
+    }
     let name = cli_name(bin)
     let allow_early = name != "agy" && name != "gemini"
-    let action = stream_reply(mut child, turn, mut stream.previous, allow_early)
+    let action = pull_stream_next(mut child, mut stream, allow_early, want_rpc_id)
     if action.is_none() {
-        stream.previous = ""
-        stream.bin = ""
+        reset_warm(mut stream)
         child.abort()
     } else {
+        stream.last_goal = goal.clone()
+        stream.last_app = packet.app_name.clone()
+        stream.last_window = packet.window_title.clone()
+        stream.turn_count += 1
         match std.mem.replace(mut stream.child, Option.Some(move child)) {
             .Some(stale) => stale.abort(),
             .None => {},
@@ -815,15 +1197,70 @@ priv fn stream_action(mut stream: WarmStream, bin: str, prompt: str, image_b64: 
     action
 }
 
-priv fn run_planner_clis(stream: std.sync.Mutex<WarmStream>, use_stream_json: bool, bins: Vec<str>, prompt: str, image_b64: Option<str>) -> protocol.ActionCommand needs { std.sys.Clock, std.sys.Process } fails { EngineError } {
+priv fn stream_next(mut stream: WarmStream) -> Option<protocol.ActionCommand> needs { std.sys.Clock, std.sys.Process } {
+    if !stream.in_flight { return Option.None }
+    let closed = extract_closed_batch_actions(stream.pending_text)
+    if stream.emitted_batch < closed.len() {
+        let next_item = closed[stream.emitted_batch].clone()
+        stream.emitted_batch += 1
+        if stream.emitted_batch >= closed.len() && decode_action(stream.pending_text).is_some() {
+            stream.in_flight = false
+        }
+        return .Some(next_item)
+    }
+    let .Some(child) = std.mem.replace(mut stream.child, Option.None) else {
+        reset_flight(mut stream)
+        return Option.None
+    }
+    let name = cli_name(stream.bin)
+    let allow_early = name != "agy" && name != "gemini"
+    let action = pull_stream_next(mut child, mut stream, allow_early, 0)
+    if action.is_none() && stream.in_flight {
+        reset_warm(mut stream)
+        child.abort()
+        return Option.None
+    }
+    match std.mem.replace(mut stream.child, Option.Some(move child)) {
+        .Some(stale) => stale.abort(),
+        .None => {},
+    }
+    action
+}
+
+priv fn cancel_stream(mut stream: WarmStream) needs { std.sys.Clock, std.sys.Process } {
+    if !stream.in_flight { return }
+    if stream.is_codex && !stream.codex_thread.is_empty() && !stream.codex_turn.is_empty() {
+        if std.mem.replace(mut stream.child, Option.None) is .Some(child) {
+            stream.codex_seq += 1
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":${stream.codex_seq},\"method\":\"turn/interrupt\",\"params\":{\"threadId\":${std.json.encode(stream.codex_thread)},\"turnId\":${std.json.encode(stream.codex_turn)}}}\n"
+            let scratch = std.bytes.Bytes.new()
+            let ok = send_turn(mut child, req, std.sys.Clock.now(), mut scratch)
+            if ok {
+                reset_flight(mut stream)
+                match std.mem.replace(mut stream.child, Option.Some(move child)) {
+                    .Some(stale) => stale.abort(),
+                    .None => {},
+                }
+                return
+            }
+            child.abort()
+        }
+        reset_warm(mut stream)
+        return
+    }
+    if std.mem.replace(mut stream.child, Option.None) is .Some(stale) { stale.abort() }
+    reset_warm(mut stream)
+}
+
+priv fn run_planner_clis(stream: std.sync.Mutex<WarmStream>, use_stream_json: bool, bins: Vec<str>, goal: str, packet: protocol.PerceptionPacket, prompt: str, history: Vec<str>, image_b64: Option<str>) -> protocol.ActionCommand needs { std.sys.Clock, std.sys.Process } fails { EngineError } {
     let last_error = EngineError.Unavailable { message: "no CLI planner available" }
     for bin in bins {
-        if use_stream_json && supports_stream_json(bin) {
-            let result = stream.with { mut warm => stream_action(mut warm, bin, prompt, image_b64) }
+        if use_stream_json && (supports_stream_json(bin) || supports_codex_rpc(bin)) {
+            let result = stream.with { mut warm => stream_action(mut warm, bin, goal, packet, prompt, history, image_b64) }
             if result is .Some(action) { return action.clone() }
         }
         try {
-            let reply = run_cli_planner(bin, prompt)?
+            let reply = run_cli_planner(bin, "${PLANNER_SYSTEM_PROMPT}\n\n${prompt}")?
             return parse_action_response(reply)?
         } catch {
             error => { last_error = error.clone() },
@@ -854,14 +1291,27 @@ pub layer LivePlanner(config: LivePlannerConfig): Planner needs { http.Client, s
     fn plan_step(goal: str, packet: protocol.PerceptionPacket, history: Vec<str>) -> protocol.ActionCommand fails { EngineError } {
         let prompt = build_planner_prompt(goal, packet, history)
         let has_vision = !(packet.image_b64 ?? "").is_empty()
-        let clis = planner_clis(config, has_vision)
+        let escalated = stream.with { mut warm => warm.escalated }
+        let clis = planner_clis(config, has_vision, escalated)
         if !clis.is_empty() {
-            return run_planner_clis(stream, config.use_stream_json, clis, "${PLANNER_SYSTEM_PROMPT}\n\n${prompt}", packet.image_b64)?
+            return run_planner_clis(stream, config.use_stream_json, clis, goal, packet, prompt, history, packet.image_b64)?
         }
         let raw = match resolve_provider(config)? {
             .Some(found) => chat_completion_with_image(found.0, found.1, if config.endpoint.is_empty() { "" } else { config.api_key }, prompt, packet.image_b64)?,
             .None => fail EngineError.Unavailable { message: "no local LLM provider or CLI planner available" },
         }
         parse_action_response(raw)?
+    }
+
+    fn next_streamed_action() -> Option<protocol.ActionCommand> {
+        stream.with { mut warm => stream_next(mut warm) }
+    }
+
+    fn cancel_streamed_turn() {
+        stream.with { mut warm => cancel_stream(mut warm) }
+    }
+
+    fn set_escalated(escalate: bool) {
+        stream.with { mut warm => warm.escalated = escalate }
     }
 }

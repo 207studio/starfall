@@ -151,6 +151,7 @@ pub struct TaskRunRequest {
     pub scripted_actions: Vec<ActionCommand> = [],
     @std.Json(omit_empty: true) pub screenshot_dir: str = "",
     pub cursor_speed: CursorSpeed = CursorSpeed.Normal,
+    pub restore_focus: bool = false,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -163,6 +164,25 @@ pub struct SteerRequest {
 pub struct RuntimeSettings {
     pub cursor_speed: CursorSpeed = CursorSpeed.Normal,
     pub voice_steer: bool = false,
+    pub takeover_deadzone_pt: u32 = 64,
+    pub restore_focus: bool = true,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UndoStatus {
+    pub can_undo: bool = false,
+    pub label: str = "",
+    pub remaining: u32 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UndoOutcome {
+    pub ok: bool,
+    pub undone: bool,
+    pub action: str = "",
+    pub summary: str = "",
+    pub reason: str = "",
+    pub remaining: u32 = 0,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -268,5 +288,9 @@ pub enum SessionEvent {
     Steered {
         run_id: str,
         text: str,
+    },
+    Undone {
+        action: str,
+        summary: str,
     },
 }

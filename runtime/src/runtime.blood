@@ -337,6 +337,30 @@ priv fn batch_failure(step: u32, sub: protocol.ActionCommand, tree: protocol.UiT
     verify.refused(reason)
 }
 
+priv fn maybe_restore_focus(
+    restore: bool,
+    initial_app: str,
+    initial_pid: u32,
+    initial_window_id: u64,
+    result: Ending,
+) needs { execution.OsBackend } {
+    if !restore || result.state != .Completed || initial_app.is_empty() { return }
+    let current = try execution.OsBackend.observe_tree()
+    if current is .Ok(tree) {
+        let same = same_app(tree.app_name, initial_app)
+            && (initial_pid == 0 || tree.app_pid == initial_pid)
+            && (initial_window_id == 0 || tree.window_id == initial_window_id)
+        if same { return }
+    }
+    let _ = try execution.OsBackend.focus_app(initial_pid, initial_window_id, initial_app)
+}
+
+priv fn step_verified(receipts: Vec<protocol.StepReceipt>, step: u32) -> bool {
+    if receipts.is_empty() { return true }
+    let last = receipts[receipts.len() - 1].clone()
+    last.step_index != step || last.outcome == .Verified
+}
+
 fn dispatch_checked(
     step: u32,
     action: protocol.ActionCommand,
@@ -347,17 +371,30 @@ fn dispatch_checked(
     kill_switch: safety.KillSwitch,
     shield: DispatchShield,
     steering: SteeringQueue,
+    journal: ActionJournal,
     mut batch_interrupted: bool,
+    mut batch_done: Option<str>,
     mut receipts: Vec<protocol.StepReceipt>,
 ) -> execution.ExecOutcome needs { execution.OsBackend, execution.SurfacePolicy, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
+    let platform = execution.OsBackend.platform()
     let .Batch { actions } = action else {
         if !kill_switch.is_tripped() { annotate(action, tree) }
-        return verify.checked_step(step, action, node, tree, mode, kill_switch, mut receipts)
+        let out = verify.checked_step(step, action, node, tree, mode, kill_switch, mut receipts)
+        if out.ok { journal.record(action, node, tree, platform, step_verified(receipts, step)) }
+        return out
     }
     let batch_tree = tree.clone()
+    let all_verified = true
     for i in 0..actions.len() {
         if kill_switch.is_tripped() { return verify.refused("kill switch tripped") }
         let sub = actions[i].clone()
+        if sub is .Done { summary } {
+            if i + 1 == actions.len() && all_verified && !steering.has_pending() {
+                batch_done = .Some(summary.clone())
+                return verify.done_outcome(summary)
+            }
+            return verify.done_outcome("batch executed (${i} actions)")
+        }
         let pending = i > 0 && steering.has_pending()
         if i > 0 && !pending {
             let observed = try execution.OsBackend.observe_tree()
@@ -401,8 +438,18 @@ fn dispatch_checked(
         annotate(sub, batch_tree)
         let outcome = verify.checked_step(step, sub, sub_node, batch_tree, mode, kill_switch, mut receipts)
         if !outcome.ok { return outcome }
+        let ok_verified = step_verified(receipts, step)
+        journal.record(sub, sub_node, batch_tree, platform, ok_verified)
+        if engine.expects_change(sub) && !ok_verified { all_verified = false }
     }
     verify.done_outcome("batch executed (${actions.len()} actions)")
+}
+
+priv fn has_short_cycle(recent: Vec<str>) -> bool {
+    let n = recent.len()
+    if n >= 2 && recent[n - 1] == recent[n - 2] { return true }
+    if n >= 4 && recent[n - 1] == recent[n - 3] && recent[n - 2] == recent[n - 4] { return true }
+    false
 }
 
 priv fn drive_loop(
@@ -416,8 +463,13 @@ priv fn drive_loop(
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
     steering: SteeringQueue,
+    journal: ActionJournal,
     mut receipts: Vec<protocol.StepReceipt>,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
+    defer {
+        engine.Planner.cancel_streamed_turn()
+        engine.Planner.set_escalated(false)
+    }
     let req = cont.req.clone()
     let start_step = cont.next_step
     let history = cont.history.clone()
@@ -429,11 +481,18 @@ priv fn drive_loop(
     let signatures: Vec<str> = []
     let cacheable = req.allow_skill_cache && !traversal && !scripted && start_step == 0
     let origin_app = ""
+    let initial_app = ""
+    let initial_pid: u32 = 0
+    let initial_window_id: u64 = 0
     let previous: Option<protocol.UiTreeSnapshot> = .None
     let replay: Vec<protocol.ActionCommand> = []
     let replay_sigs: Vec<str> = []
     let replaying = false
     let replan = false
+    let stagnant: u32 = 0
+    let escalation_left: u32 = 0
+    let recent_sigs: Vec<str> = []
+    let last_digest = ""
 
     if req.mode == protocol.InputMode.Drive {
         clear_takeover()
@@ -465,6 +524,11 @@ priv fn drive_loop(
         let current = match observed {
             .Ok(snapshot) => snapshot.clone(),
             .Err(message) => return failed(message, step),
+        }
+        if step == start_step {
+            initial_app = current.app_name.clone()
+            initial_pid = current.app_pid
+            initial_window_id = current.window_id
         }
         let settled: Result<protocol.UiTreeSnapshot, Ending> = if step == start_step {
             enter_target_app(req, run_id, step, current, kill_switch)
@@ -511,6 +575,13 @@ priv fn drive_loop(
             chosen = .Some(req.scripted_actions[step.to_u64()].clone())
             via = "script"
         }
+        if chosen.is_none() && !notes.is_empty() && req.allow_reflex {
+            let last_note = notes[notes.len() - 1].clone()
+            if perception.match_steering_reflex(last_note, marked.0) is .Some(steered_cmd) {
+                chosen = .Some(steered_cmd.clone())
+                via = "reflex"
+            }
+        }
         if replaying {
             let cursor = step.to_u64()
             let candidate = replay[cursor].clone()
@@ -524,7 +595,7 @@ priv fn drive_loop(
             }
         }
         if chosen.is_none() && step == 0 && notes.is_empty() && !traversal && req.allow_reflex {
-            if perception.match_reflex(req.goal, marked.0) is .Some(reflex) {
+            if perception.match_fast_plan(req.goal, marked.0) is .Some(reflex) {
                 chosen = .Some(reflex.clone())
                 via = "reflex"
             }
@@ -708,7 +779,67 @@ priv fn drive_loop(
         if driving { EventSink.emit(protocol.SessionEvent.DriveStateChanged { run_id: run_id.clone(), driving: true }) }
         let exec_ns = std.sys.Clock.now()
         let batch_interrupted = false
-        let outcome = dispatch_checked(step, action, node, tree, marked.0, req.mode, kill_switch, shield, steering, mut batch_interrupted, mut receipts)
+        let batch_done: Option<str> = .None
+        let outcome = dispatch_checked(step, action, node, tree, marked.0, req.mode, kill_switch, shield, steering, journal, mut batch_interrupted, mut batch_done, mut receipts)
+        if outcome.ok && via == "planner" && batch_done.is_none() && !batch_interrupted && !(action is .Done { .. }) && !(action is .Abort { .. }) {
+            let stream_all_verified = step_verified(receipts, step)
+            let platform = execution.OsBackend.platform()
+            loop {
+                if kill_switch.is_tripped() || steering.has_pending() {
+                    engine.Planner.cancel_streamed_turn()
+                    if steering.has_pending() { batch_interrupted = true }
+                    break
+                }
+                let .Some(stream_sub) = engine.Planner.next_streamed_action() else { break }
+                if stream_sub is .Done { summary } {
+                    if stream_all_verified { batch_done = .Some(summary.clone()) }
+                    engine.Planner.cancel_streamed_turn()
+                    break
+                }
+                let observed_next = try execution.OsBackend.observe_tree()
+                let .Ok(next_tree) = observed_next else {
+                    engine.Planner.cancel_streamed_turn()
+                    outcome = batch_failure(step, stream_sub, tree, "observe failed mid-stream", mut receipts)
+                    break
+                }
+                if execution.SurfacePolicy.check_surface(next_tree.app_name, next_tree.window_title) == .Deny {
+                    engine.Planner.cancel_streamed_turn()
+                    outcome = batch_failure(step, stream_sub, next_tree, "surface denied by policy", mut receipts)
+                    break
+                }
+                let live_marked = perception.assign_som_marks(safety.redact_snapshot(next_tree).0)
+                let sub_node = verify.target_node(stream_sub, live_marked.0)
+                let sub_verdict = safety.evaluate(stream_sub, sub_node, kill_switch.is_tripped())
+                if sub_verdict.action != .Allow {
+                    engine.Planner.cancel_streamed_turn()
+                    if sub_verdict.action == .Deny {
+                        outcome = batch_failure(step, stream_sub, next_tree, sub_verdict.reason, mut receipts)
+                    } else {
+                        replan = true
+                    }
+                    break
+                }
+                let shielded = false
+                for point in verify.touched_points(stream_sub, sub_node, req.mode) {
+                    if shield.is_shielded(point) { shielded = true }
+                }
+                if shielded {
+                    engine.Planner.cancel_streamed_turn()
+                    outcome = batch_failure(step, stream_sub, next_tree, "dispatch_shield", mut receipts)
+                    break
+                }
+                annotate(stream_sub, next_tree)
+                let sub_out = verify.checked_step(step, stream_sub, sub_node, next_tree, req.mode, kill_switch, mut receipts)
+                if !sub_out.ok {
+                    engine.Planner.cancel_streamed_turn()
+                    outcome = sub_out
+                    break
+                }
+                let sub_ok_verified = step_verified(receipts, step)
+                journal.record(stream_sub, sub_node, next_tree, platform, sub_ok_verified)
+                if engine.expects_change(stream_sub) && !sub_ok_verified { stream_all_verified = false }
+            }
+        }
         let exec_us = micros_since(exec_ns)
         if driving { EventSink.emit(protocol.SessionEvent.DriveStateChanged { run_id: run_id.clone(), driving: false }) }
 
@@ -778,7 +909,9 @@ priv fn drive_loop(
 
         let finished: Option<str> = .None
         replan = (last_scripted || last_replayed || via == "reflex") && steering.has_pending()
-        if last_scripted && !replan {
+        if batch_done is .Some(summary) && !replan {
+            finished = .Some(summary.clone())
+        } else if last_scripted && !replan {
             finished = .Some("script completed")
         } else if action is .Done(summary) {
             finished = .Some(summary.clone())
@@ -790,7 +923,7 @@ priv fn drive_loop(
                     signatures.push(node_signature(node))
                 }
             }
-            if via == "reflex" && !replan {
+            if via == "reflex" && !replan && notes.is_empty() {
                 finished = .Some("reflex $name completed")
             } else if last_replayed && !replan {
                 finished = .Some("skill replay completed")
@@ -800,7 +933,9 @@ priv fn drive_loop(
             if cacheable && !recorded.is_empty() {
                 cache.promote_signed(origin_app, req.goal, recorded, signatures)
             }
-            return ending(.Completed, .Completed, summary, step + 1)
+            let done = ending(.Completed, .Completed, summary, step + 1)
+            maybe_restore_focus(req.restore_focus, initial_app, initial_pid, initial_window_id, done)
+            return done
         }
         let label = if action is .BrowserRead { selector } { brief(selector) } else { target_label(action, node) }
         let key = if traversal { visit_key(redacted.0, action, node) } else { "" }
@@ -808,12 +943,29 @@ priv fn drive_loop(
             visited.push(key.clone())
             "visited; do not repeat"
         } else { "ok" }
+        let verified_ok = step_verified(receipts, step)
         let detail = if action is .BrowserRead { .. } {
             brief(outcome.detail)
         } else if receipts.len() > 0 && receipts[receipts.len() - 1].step_index == step {
             let receipt = receipts[receipts.len() - 1].clone()
             if receipt.outcome == .Verified { "verified" } else { brief(receipt.reason) }
         } else { brief(outcome.detail) }
+        let cur_digest = engine.tree_digest(redacted.0)
+        recent_sigs.push("${name}:${label}")
+        if recent_sigs.len() > 6 { recent_sigs = recent_sigs.slice(recent_sigs.len() - 6, recent_sigs.len()) }
+        if engine.expects_change(action) && (!verified_ok || (!last_digest.is_empty() && cur_digest == last_digest)) {
+            stagnant = stagnant + 1
+        } else {
+            stagnant = 0
+        }
+        last_digest = cur_digest
+        if stagnant >= 2 || has_short_cycle(recent_sigs) {
+            escalation_left = 3
+            engine.Planner.set_escalated(true)
+        } else if escalation_left > 0 {
+            escalation_left = escalation_left - 1
+            if escalation_left == 0 { engine.Planner.set_escalated(false) }
+        }
         history.push("#$step ${brief(redacted.0.app_name)} $via $name [$label]: $result; $detail")
         previous = .Some(redacted.0.clone())
     }
@@ -832,6 +984,7 @@ priv fn drive_leased(
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
     steering: SteeringQueue,
+    journal: ActionJournal,
     mut receipts: Vec<protocol.StepReceipt>,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let start_step = cont.next_step
@@ -846,7 +999,7 @@ priv fn drive_leased(
         .Err(message) => return failed(message, start_step),
     }
     if lease_conflict(locks, display_id, run_id) is .Some(message) { return failed(message, start_step) }
-    let result = drive_loop(cont, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, steering, mut receipts)
+    let result = drive_loop(cont, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, steering, journal, mut receipts)
     let _ = locks.release(display_id, run_id)
     result
 }
@@ -862,6 +1015,7 @@ priv fn run_from(
     broker: HumanInputBroker,
     suspensions: SuspensionStore,
     steering: SteeringQueue,
+    journal: ActionJournal,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     let started_ns = std.sys.Clock.now()
     let req = cont.req.clone()
@@ -869,9 +1023,9 @@ priv fn run_from(
     let result = if req.mode == protocol.InputMode.Guide {
         guide(req, run_id, kill_switch)
     } else if execution.DisplayLockTable.requires_lease(req.mode) {
-        drive_leased(cont, run_id, locks, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, steering, mut receipts)
+        drive_leased(cont, run_id, locks, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, steering, journal, mut receipts)
     } else {
-        drive_loop(cont, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, steering, mut receipts)
+        drive_loop(cont, run_id, kill_switch, shield, mut cache, started_ns, approvals, broker, suspensions, steering, journal, mut receipts)
     }
     let status = protocol.TaskRunStatus {
         run_id: run_id.clone(),
@@ -946,9 +1100,27 @@ pub fn run_task_steered(
     suspensions: SuspensionStore,
     steering: SteeringQueue,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
+    let journal = ActionJournal.new()
+    defer { ActionJournal.close(move journal) }
+    run_task_full(req, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering, journal)
+}
+
+pub fn run_task_full(
+    req: protocol.TaskRunRequest,
+    run_id: str,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    mut cache: SkillCache,
+    approvals: ApprovalQueue,
+    broker: HumanInputBroker,
+    suspensions: SuspensionStore,
+    steering: SteeringQueue,
+    journal: ActionJournal,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
     EventSink.emit(protocol.SessionEvent.RunStarted { run_id: run_id.clone(), goal: req.goal.clone(), mode: req.mode })
     let cont = RunContinuation { req: req.clone(), next_step: 0, history: [], receipts: [] }
-    run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering)
+    run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering, journal)
 }
 
 pub fn resume_task_with_approvals(
@@ -994,5 +1166,23 @@ pub fn resume_task_steered(
     suspensions: SuspensionStore,
     steering: SteeringQueue,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
-    run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering)
+    let journal = ActionJournal.new()
+    defer { ActionJournal.close(move journal) }
+    resume_task_full(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering, journal)
+}
+
+pub fn resume_task_full(
+    cont: RunContinuation,
+    run_id: str,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    mut cache: SkillCache,
+    approvals: ApprovalQueue,
+    broker: HumanInputBroker,
+    suspensions: SuspensionStore,
+    steering: SteeringQueue,
+    journal: ActionJournal,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, engine.Planner, EventSink, std.sys.Clock, std.sys.Fs } {
+    run_from(cont, run_id, locks, kill_switch, shield, mut cache, approvals, broker, suspensions, steering, journal)
 }

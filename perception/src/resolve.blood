@@ -8,12 +8,50 @@ pub enum ResolveOutcome {
     NotFound,
 }
 
-priv fn tokens(s: str) -> Vec<str> {
-    let flat = std.text.lower(s)
-    for mark in [".", ",", ":", ";", "!", "?", "\"", "'", "(", ")", "-", "_", "/", "…"] {
-        if flat.contains(mark) { flat = flat.replace(mark, " ") }
+priv fn tokens_folded(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        if c == 32u32 || c == 10u32 || c == 9u32 || c == 13u32 || c == 11u32 || c == 12u32
+            || c == 0xA0u32 || c == 0x3000u32 || c == 0x2026u32
+            || c == 46u32 || c == 44u32 || c == 58u32 || c == 59u32
+            || c == 33u32 || c == 63u32 || c == 34u32 || c == 39u32
+            || c == 40u32 || c == 41u32 || c == 45u32 || c == 95u32
+            || c == 47u32 {
+            if !cur.is_empty() {
+                out.push(std.mem.replace(mut cur, ""))
+            }
+        } else {
+            std.text.push_char(mut cur, c)
+        }
     }
-    words(flat)
+    if !cur.is_empty() { out.push(move cur) }
+    out
+}
+
+priv fn tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        if c == 32u32 || c == 10u32 || c == 9u32 || c == 13u32 || c == 11u32 || c == 12u32
+            || c == 0xA0u32 || c == 0x3000u32 || c == 0x2026u32
+            || c == 46u32 || c == 44u32 || c == 58u32 || c == 59u32
+            || c == 33u32 || c == 63u32 || c == 34u32 || c == 39u32
+            || c == 40u32 || c == 41u32 || c == 45u32 || c == 95u32
+            || c == 47u32 {
+            if !cur.is_empty() {
+                out.push(std.mem.replace(mut cur, ""))
+            }
+        } else if c >= 65u32 && c <= 90u32 {
+            std.text.push_char(mut cur, std.text.Char(c + 32u32))
+        } else if c < 128u32 || (c >= 0xAC00u32 && c <= 0xD7A3u32) || (c >= 0x3130u32 && c <= 0x318Fu32) {
+            std.text.push_char(mut cur, c)
+        } else {
+            return tokens_folded(std.text.lower(s))
+        }
+    }
+    if !cur.is_empty() { out.push(move cur) }
+    out
 }
 
 priv fn canonical(t: str) -> str {
@@ -188,6 +226,19 @@ priv fn matched(n: protocol.UiNode, score: u32) -> ResolveOutcome {
     ResolveOutcome.Matched { node: n.clone(), point: n.bounds.center(), score: score }
 }
 
+priv fn parse_som_index(folded: str) -> Option<u64> {
+    if !folded.starts_with("@m") || folded.len() <= 2u64 { return Option.None }
+    let value: u64 = 0u64
+    for i in 2u64..folded.len() {
+        let b = folded.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+        if i == 2u64 && b == 48u8 { return Option.None }
+        if value > 1_000_000_000u64 { return Option.None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+    }
+    if value == 0u64 { Option.None } else { .Some(value) }
+}
+
 pub fn resolve_target(snap: protocol.UiTreeSnapshot, query: str) -> ResolveOutcome {
     let q = query.trim()
     if q.is_empty() { return .NotFound }
@@ -199,13 +250,21 @@ pub fn resolve_target(snap: protocol.UiTreeSnapshot, query: str) -> ResolveOutco
             }
         }
     }
-    let marked = assign_som_marks(snap)
-    for n in marked.0.nodes {
-        if n.som_mark is .Some(m) {
-            if m == folded { return matched(n, 100) }
+    if parse_som_index(folded) is .Some(target_idx) {
+        let viewport = display_rect(snap.display)
+        let seen_idx: u64 = 0u64
+        for n in snap.nodes {
+            if is_actionable_in(n, viewport) {
+                seen_idx += 1u64
+                if seen_idx == target_idx {
+                    let hit = n.clone()
+                    hit.som_mark = .Some(folded.clone())
+                    return ResolveOutcome.Matched { node: move hit, point: n.bounds.center(), score: 100 }
+                }
+            }
         }
     }
-    for n in marked.0.nodes {
+    for n in snap.nodes {
         if n.id == q {
             if is_candidate(n) { return matched(n, 100) }
             return .NotFound
@@ -236,7 +295,7 @@ pub fn resolve_target(snap: protocol.UiTreeSnapshot, query: str) -> ResolveOutco
     let scores: Vec<u32> = []
     let best: u32 = 0
     let best_control: u32 = 0
-    for n in marked.0.nodes {
+    for n in snap.nodes {
         let score = if is_candidate(n) {
             node_score(n, spec, hints)
         } else {
@@ -250,10 +309,10 @@ pub fn resolve_target(snap: protocol.UiTreeSnapshot, query: str) -> ResolveOutco
     let controls_only = best_control >= 60
     if controls_only { best = best_control }
     let top: Vec<protocol.UiNode> = []
-    let count = marked.0.nodes.len()
+    let count = snap.nodes.len()
     for i in 0..count {
-        if scores[i] + 5 > best && (!controls_only || marked.0.nodes[i].role.is_interactive()) {
-            top.push(marked.0.nodes[i].clone())
+        if scores[i] + 5 > best && (!controls_only || snap.nodes[i].role.is_interactive()) {
+            top.push(snap.nodes[i].clone())
         }
     }
     if top.len() > 1 { return .Ambiguous { candidates: top } }

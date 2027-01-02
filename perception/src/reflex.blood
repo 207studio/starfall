@@ -37,7 +37,7 @@ priv fn is_free_text(g: str) -> bool {
     for prefix in ["type ", "paste ", "enter ", "write ", "input "] {
         if g.starts_with(prefix) { return true }
     }
-    for suffix in ["입력", "입력해", "입력해줘", "붙여넣기", "붙여넣어", "붙여넣어줘", "타이핑해", "타이핑해줘", "써줘", "적어줘"] {
+    for suffix in ["입력", "입력해", "입력해줘", "입력해 줘", "입력 해줘", "입력 해 줘", "입력 해", "붙여넣기", "붙여넣어", "붙여넣어줘", "붙여넣어 줘", "타이핑해", "타이핑해줘", "타이핑해 줘", "타이핑 해줘", "타이핑 해 줘", "써줘", "써 줘", "적어줘", "적어 줘"] {
         if g.ends_with(suffix) { return true }
     }
     false
@@ -58,32 +58,32 @@ priv fn scroll(snap: protocol.UiTreeSnapshot, dy: i32) -> Option<protocol.Action
 
 priv fn fixed_command(g: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
     match g {
-        "copy" | "복사" | "복사해" | "복사해줘" => combo(["cmd", "c"]),
-        "paste" | "붙여넣기" | "붙여 넣기" | "붙여넣어" | "붙여넣어줘" | "붙여 넣어줘" => combo(["cmd", "v"]),
-        "undo" | "실행취소" | "실행 취소" | "되돌려" | "되돌려줘" => combo(["cmd", "z"]),
+        "copy" | "복사" | "복사해" | "복사해줘" | "복사해 줘" => combo(["cmd", "c"]),
+        "paste" | "붙여넣기" | "붙여 넣기" | "붙여넣어" | "붙여넣어줘" | "붙여넣어 줘" | "붙여 넣어줘" | "붙여 넣어 줘" => combo(["cmd", "v"]),
+        "undo" | "실행취소" | "실행 취소" | "되돌려" | "되돌려줘" | "되돌려 줘" => combo(["cmd", "z"]),
         "redo" | "다시실행" | "다시 실행" => combo(["cmd", "shift", "z"]),
         "select all" | "전체선택" | "전체 선택" | "모두 선택" | "모두선택" => combo(["cmd", "a"]),
-        "save" | "저장" | "저장해" | "저장해줘" => combo(["cmd", "s"]),
+        "save" | "저장" | "저장해" | "저장해줘" | "저장해 줘" => combo(["cmd", "s"]),
         "find" | "search" | "검색" | "찾기" => combo(["cmd", "f"]),
-        "new tab" | "open new tab" | "open a new tab" | "새 탭" | "새탭" | "새 탭 열어" | "새 탭 열어줘" => combo(["cmd", "t"]),
-        "close tab" | "탭 닫기" | "탭 닫아" | "탭 닫아줘" => combo(["cmd", "w"]),
+        "new tab" | "open new tab" | "open a new tab" | "새 탭" | "새탭" | "새 탭 열어" | "새 탭 열어줘" | "새 탭 열어 줘" => combo(["cmd", "t"]),
+        "close tab" | "탭 닫기" | "탭 닫아" | "탭 닫아줘" | "탭 닫아 줘" => combo(["cmd", "w"]),
         "next tab" | "다음 탭" | "다음탭" => combo(["ctrl", "tab"]),
         "previous tab" | "prev tab" | "이전 탭" | "이전탭" => combo(["ctrl", "shift", "tab"]),
-        "close window" | "창 닫기" | "창 닫아" | "창 닫아줘" => combo(["cmd", "shift", "w"]),
+        "close window" | "창 닫기" | "창 닫아" | "창 닫아줘" | "창 닫아 줘" => combo(["cmd", "shift", "w"]),
         "minimize" | "minimize window" | "최소화" | "창 최소화" => combo(["cmd", "m"]),
         "enter" | "return" | "confirm" | "엔터" | "확인" => combo(["enter"]),
         "escape" | "esc" | "cancel" | "취소" => combo(["escape"]),
         "back" | "go back" | "뒤로" | "뒤로 가" | "뒤로 가기" => combo(["browser_back"]),
         "forward" | "go forward" | "앞으로" | "앞으로 가" | "앞으로 가기" => combo(["browser_forward"]),
-        "reload" | "refresh" | "새로고침" | "새로고침 해줘" => combo(["cmd", "r"]),
-        "scroll down" | "스크롤 내려" | "스크롤 내려줘" => scroll(snap, -600),
-        "scroll up" | "스크롤 올려" | "스크롤 올려줘" => scroll(snap, 600),
+        "reload" | "refresh" | "새로고침" | "새로고침해줘" | "새로고침 해줘" | "새로고침 해 줘" => combo(["cmd", "r"]),
+        "scroll down" | "스크롤 내려" | "스크롤 내려줘" | "스크롤 내려 줘" => scroll(snap, -600),
+        "scroll up" | "스크롤 올려" | "스크롤 올려줘" | "스크롤 올려 줘" => scroll(snap, 600),
         "scroll top" | "scroll to top" | "맨 위로" => scroll(snap, 100000),
         "scroll bottom" | "scroll to bottom" | "맨 아래로" => scroll(snap, -100000),
         "pause" | "play" | "일시정지" | "재생" => combo(["play_pause"]),
         "mute" | "음소거" => combo(["mute"]),
-        "volume up" | "볼륨 올려" | "볼륨 올려줘" => combo(["volume_up"]),
-        "volume down" | "볼륨 내려" | "볼륨 내려줘" => combo(["volume_down"]),
+        "volume up" | "볼륨 올려" | "볼륨 올려줘" | "볼륨 올려 줘" => combo(["volume_up"]),
+        "volume down" | "볼륨 내려" | "볼륨 내려줘" | "볼륨 내려 줘" => combo(["volume_down"]),
         _ => Option.None,
     }
 }
@@ -92,7 +92,7 @@ priv fn click_label(g: str) -> Option<str> {
     for prefix in ["click on ", "click "] {
         if strip_start(g, prefix) is .Some(rest) { return .Some(move rest) }
     }
-    for suffix in [" 클릭", " 클릭해", " 클릭해줘", " 눌러", " 눌러줘"] {
+    for suffix in [" 클릭해 줘", " 클릭 해 줘", " 클릭 해줘", " 클릭해줘", " 클릭해", " 클릭", " 눌러 줘", " 눌러줘", " 눌러"] {
         if strip_end(g, suffix) is .Some(rest) { return .Some(move rest) }
     }
     Option.None
@@ -116,13 +116,24 @@ priv fn click_command(snap: protocol.UiTreeSnapshot, label: str) -> Option<proto
     }
 }
 
+priv fn is_blocked_app_word(w: str) -> bool {
+    match w {
+        "open" | "launch" | "click" | "type" | "paste" | "save"
+        | "열어" | "열어줘" | "실행해줘" | "켜줘" | "실행해"
+        | "the" | "a" | "an" | "new" | "this" | "that" | "it" | "to" | "in" | "on" | "with" | "for"
+        | "file" | "folder" | "tab" | "window" | "menu" | "link" | "page"
+        | "새" | "파일" | "폴더" | "탭" | "창" | "메뉴" | "링크" | "페이지" | "이" | "그" | "저" => true,
+        _ => false,
+    }
+}
+
 priv fn is_app_name(name: Vec<str>) -> bool {
     if name.is_empty() || name.len() > 4 { return false }
-    let blocked: Vec<str> = ["open", "launch", "click", "type", "paste", "save", "열어", "열어줘", "실행해줘", "켜줘", "실행해", "the", "a", "an", "new", "this", "that", "it", "to", "in", "on", "with", "for", "file", "folder", "tab", "window", "menu", "link", "page", "새", "파일", "폴더", "탭", "창", "메뉴", "링크", "페이지", "이", "그", "저"]
     for w in name {
         let folded = std.text.lower(w)
-        if folded.contains(":") || folded.contains("@") || folded.contains("&") { return false }
-        if blocked.contains(folded) || folded.contains("/") || folded.contains(".") { return false }
+        if folded.contains(":") || folded.contains("@") || folded.contains("&") || folded.contains("/") || folded.contains(".") || is_blocked_app_word(folded) {
+            return false
+        }
     }
     true
 }
@@ -141,6 +152,32 @@ priv fn app_alias(name: str) -> str {
         "비에스코드" | "vscode" | "vs code" | "visual studio code" => "Visual Studio Code",
         "별채" | "컨스털레이션" | "constellation" => "Constellation",
         "안티그래비티" | "antigravity" => "Antigravity",
+        "디스코드" | "discord" => "Discord",
+        "스포티파이" | "spotify" => "Spotify",
+        "메일" | "mail" => "Mail",
+        "메시지" | "messages" => "Messages",
+        "캘린더" | "달력" | "calendar" => "Calendar",
+        "계산기" | "calculator" => "Calculator",
+        "시스템 설정" | "system settings" => "System Settings",
+        "아크" | "arc" => "Arc",
+        "파이어폭스" | "firefox" => "Firefox",
+        "엣지" | "edge" | "microsoft edge" => "Microsoft Edge",
+        "아이텀" | "iterm" | "iterm2" => "iTerm",
+        "워프" | "warp" => "Warp",
+        "커서" | "cursor" => "Cursor",
+        "엑스코드" | "xcode" => "Xcode",
+        "줌" | "zoom" => "Zoom",
+        "텔레그램" | "telegram" => "Telegram",
+        "옵시디언" | "obsidian" => "Obsidian",
+        "리니어" | "linear" => "Linear",
+        "포스트맨" | "postman" => "Postman",
+        "미리보기" | "preview" => "Preview",
+        "음악" | "애플 뮤직" | "apple music" | "music" => "Music",
+        "사진" | "photos" => "Photos",
+        "클로드" | "claude" => "Claude",
+        "챗지피티" | "chatgpt" => "ChatGPT",
+        "고스티" | "ghostty" => "Ghostty",
+        "제드" | "zed" => "Zed",
         _ => name.clone(),
     }
 }
@@ -180,7 +217,19 @@ priv fn web_url(target: str) -> Option<protocol.ActionCommand> {
         if !(b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b == 46 || b >= 128) { return Option.None }
     }
     if explicit { return .Some(protocol.ActionCommand.OpenUrl { url: target.clone() }) }
-    if host.starts_with("www.") || host.ends_with(".com") || host.ends_with(".kr") || host.ends_with(".ai") || host.ends_with(".dev") {
+    if host == "localhost" && parts.len() == 2 {
+        return .Some(protocol.ActionCommand.OpenUrl { url: "http://${target}" })
+    }
+    if host.starts_with("www.")
+        || host.ends_with(".com")
+        || host.ends_with(".kr")
+        || host.ends_with(".ai")
+        || host.ends_with(".dev")
+        || host.ends_with(".org")
+        || host.ends_with(".net")
+        || host.ends_with(".io")
+        || host.ends_with(".co")
+        || host.ends_with(".app") {
         return .Some(protocol.ActionCommand.OpenUrl { url: "https://${target}" })
     }
     Option.None
@@ -200,9 +249,9 @@ priv fn open_command(goal: str) -> Option<protocol.ActionCommand> {
         target = std.text.join(parts, " ")
         requested = true
     } else {
-        if count == 1 && (first.contains("://") || first.starts_with("www.")) { return web_url(target) }
+        if count == 1 && (first.contains("://") || first.starts_with("www.") || first.starts_with("localhost:")) { return web_url(target) }
         let clean = trim_punctuation(target)
-        for suffix in ["열어줘", "열어 줘", "열어", "켜줘", "켜 줘", "켜", "실행해줘", "실행해 줘", "실행해", "보여줘"] {
+        for suffix in ["열어주세요", "열어줘", "열어 줘", "열어", "켜주세요", "켜줘", "켜 줘", "켜", "실행해주세요", "실행해줘", "실행해 줘", "실행 해줘", "실행 해 줘", "실행해", "실행 해", "보여줘", "보여 줘"] {
             if strip_end(clean, suffix) is .Some(name) {
                 target = name
                 for particle in ["을", "를"] {
@@ -216,7 +265,7 @@ priv fn open_command(goal: str) -> Option<protocol.ActionCommand> {
             }
         }
     }
-    if !target.contains(" ") && (target.contains(".") || target.contains("://")) {
+    if !target.contains(" ") && (target.contains(".") || target.contains("://") || std.text.lower(target).starts_with("localhost:")) {
         if !target.contains("/") && !target.contains("?") && !target.contains("#") { return web_url(trim_punctuation(target)) }
         return web_url(target)
     }
@@ -265,14 +314,21 @@ priv fn strip_korean_object(text: str) -> str {
 
 priv fn has_clause_split(text: str) -> bool {
     let padded = " ${std.text.lower(text)} "
-    for sep in [" 열고 ", " 켜고 ", " 하고 ", "하고 ", " then ", ";", "\n"] {
+    for sep in [" 열고 ", " 켜고 ", " 열어서 ", " 켜서 ", " 누르고 ", " 그리고 ", " 하고 ", "하고 ", " then ", ";", "\n"] {
         if padded.contains(sep) { return true }
     }
     false
 }
 
-priv fn type_command(raw: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
-    let .Some(target) = focused_editable(snap) else { return Option.None }
+priv fn type_command(raw: str, snap: protocol.UiTreeSnapshot, fallback_editable_id: Option<str>) -> Option<protocol.ActionCommand> {
+    let target_id: Option<str> = if fallback_editable_id is .Some(id) {
+        .Some(id.clone())
+    } else if focused_editable(snap) is .Some(target) {
+        .Some(target.id.clone())
+    } else {
+        Option.None
+    }
+    let .Some(resolved_id) = target_id else { return Option.None }
     let trimmed = raw.trim()
     let lower = std.text.lower(trimmed)
     for prefix in ["type "] {
@@ -291,35 +347,35 @@ priv fn type_command(raw: str, snap: protocol.UiTreeSnapshot) -> Option<protocol
             if !text.is_empty() && !has_clause_split(text) {
                 return .Some(protocol.ActionCommand.TypeText {
                     text: text,
-                    target_ref: .Some(target.id.clone()),
+                    target_ref: .Some(resolved_id.clone()),
                     submit: submit,
                 })
             }
             return Option.None
         }
     }
-    for suffix in [" 입력하고 엔터", " 입력 후 엔터", " 입력하고 전송", " 치고 엔터", " 쳐주고 엔터"] {
+    for suffix in [" 입력하고 엔터", " 입력 하고 엔터", " 입력 후 엔터", " 입력하고 전송", " 입력 하고 전송", " 치고 엔터", " 쳐주고 엔터", " 쳐 주고 엔터"] {
         if trimmed.ends_with(suffix) {
             let body = strip_korean_object(trimmed[0..trimmed.len() - suffix.len()].trim())
             let text = strip_quotes(body)
             if !text.is_empty() && !has_clause_split(text) {
                 return .Some(protocol.ActionCommand.TypeText {
                     text: text,
-                    target_ref: .Some(target.id.clone()),
+                    target_ref: .Some(resolved_id.clone()),
                     submit: true,
                 })
             }
             return Option.None
         }
     }
-    for suffix in [" 입력해줘", " 입력해", " 입력", " 타이핑해줘", " 타이핑해", " 적어줘", " 써줘"] {
+    for suffix in [" 입력해 줘", " 입력 해 줘", " 입력 해줘", " 입력해줘", " 입력해", " 입력 해", " 입력", " 타이핑해 줘", " 타이핑 해 줘", " 타이핑 해줘", " 타이핑해줘", " 타이핑해", " 적어 줘", " 적어줘", " 써 줘", " 써줘"] {
         if trimmed.ends_with(suffix) {
             let body = strip_korean_object(trimmed[0..trimmed.len() - suffix.len()].trim())
             let text = strip_quotes(body)
             if !text.is_empty() && !has_clause_split(text) {
                 return .Some(protocol.ActionCommand.TypeText {
                     text: text,
-                    target_ref: .Some(target.id.clone()),
+                    target_ref: .Some(resolved_id.clone()),
                     submit: false,
                 })
             }
@@ -333,23 +389,32 @@ pub fn is_undo_command(goal: str) -> bool {
     let g = trim_punctuation(normalize_text(goal))
     match g {
         "undo last" | "undo that" | "undo last action" | "revert last"
-        | "방금 거 취소" | "방금 거 취소해" | "방금 거 취소해줘"
-        | "방금 한 거 취소" | "방금 한 거 취소해" | "방금 한 거 취소해줘"
-        | "방금 거 되돌려" | "방금 거 되돌려줘"
-        | "방금 한 거 되돌려" | "방금 한 거 되돌려줘"
-        | "방금 취소" | "방금 취소해" | "방금 취소해줘" => true,
+        | "방금 거 취소" | "방금 거 취소해" | "방금 거 취소해줘" | "방금 거 취소해 줘"
+        | "방금 한 거 취소" | "방금 한 거 취소해" | "방금 한 거 취소해줘" | "방금 한 거 취소해 줘"
+        | "방금 거 되돌려" | "방금 거 되돌려줘" | "방금 거 되돌려 줘"
+        | "방금 한 거 되돌려" | "방금 한 거 되돌려줘" | "방금 한 거 되돌려 줘"
+        | "방금 취소" | "방금 취소해" | "방금 취소해줘" | "방금 취소해 줘" => true,
         _ => false,
     }
 }
 
 priv fn split_compound(raw: str) -> Vec<str> {
     let text = raw.trim()
-    for sep in [" and then ", " then ", " and ", " 열고 ", " 켜고 ", " 하고 ", "하고 "] {
-        if find_substring_case_insensitive(text, sep) is .Some(idx) {
+    let folded = std.text.lower(text)
+    for sep in [" and then ", " then ", " and ", " 열어서 ", " 켜서 ", " 열고 ", " 켜고 ", " 누르고 ", " 그리고 ", " 하고 ", "하고 ", ";"] {
+        if find_in_folded(text, folded, sep) is .Some(idx) {
             let left = text[0..idx].trim()
             let right = text[idx + sep.len()..text.len()].trim()
             if !left.is_empty() && !right.is_empty() {
-                let first = if sep == " 열고 " { "${left} 열어줘" } else if sep == " 켜고 " { "${left} 켜줘" } else { left.clone() }
+                let first = if sep == " 열고 " || sep == " 열어서 " {
+                    "${left} 열어줘"
+                } else if sep == " 켜고 " || sep == " 켜서 " {
+                    "${left} 켜줘"
+                } else if sep == " 누르고 " {
+                    "${left} 눌러줘"
+                } else {
+                    left.clone()
+                }
                 let parts: Vec<str> = [first]
                 for tail in split_compound(right) { parts.push(tail.clone()) }
                 return parts
@@ -359,16 +424,31 @@ priv fn split_compound(raw: str) -> Vec<str> {
     [text.clone()]
 }
 
-priv fn find_substring_case_insensitive(text: str, needle: str) -> Option<u64> {
-    let folded = std.text.lower(text)
-    let want = std.text.lower(needle)
-    if want.is_empty() || folded.len() < want.len() { return Option.None }
-    let limit = folded.len() - want.len() + 1
-    for i in 0..limit {
-        if !folded.is_char_boundary(i) || !folded.is_char_boundary(i + want.len()) { continue }
+priv fn find_in_folded(text: str, folded: str, want: str) -> Option<u64> {
+    let wlen = want.len()
+    if wlen == 0u64 || folded.len() < wlen { return Option.None }
+    let first = want.byte(0u64)
+    let limit = folded.len() - wlen + 1u64
+    for i in 0u64..limit {
+        if folded.byte(i) != first { continue }
+        if !folded.is_char_boundary(i) || !folded.is_char_boundary(i + wlen) { continue }
         if std.text.matches_at(folded, i, want) {
-            if text.is_char_boundary(i) && text.is_char_boundary(i + want.len()) {
+            if i + wlen <= text.len() && text.is_char_boundary(i) && text.is_char_boundary(i + wlen) {
                 return .Some(i)
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn editable_id_for_ref(target_ref: Option<str>, snap: protocol.UiTreeSnapshot) -> Option<str> {
+    if target_ref is .Some(ref_id) {
+        for node in snap.nodes {
+            if node.id == ref_id {
+                if node.enabled && !node.secure && is_editable_role(node.role) {
+                    return .Some(node.id.clone())
+                }
+                return Option.None
             }
         }
     }
@@ -382,16 +462,20 @@ priv fn compound_safe_action(action: protocol.ActionCommand) -> bool {
     }
 }
 
-pub fn match_reflex(goal: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
+priv fn match_reflex_with_target(goal: str, snap: protocol.UiTreeSnapshot, fallback_editable_id: Option<str>) -> Option<protocol.ActionCommand> {
     let raw = goal.trim()
     if raw.is_empty() || raw.contains("\n") || raw.contains("\r") { return Option.None }
     let g = trim_punctuation(normalize_text(raw))
     if g.is_empty() { return Option.None }
     if fixed_command(g, snap) is .Some(command) { return .Some(move command) }
-    if type_command(raw, snap) is .Some(typed) { return .Some(move typed) }
+    if type_command(raw, snap, fallback_editable_id) is .Some(typed) { return .Some(move typed) }
     if is_compound(g) || is_free_text(g) { return Option.None }
     if click_label(g) is .Some(label) { return click_command(snap, label) }
     open_command(goal)
+}
+
+pub fn match_reflex(goal: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
+    match_reflex_with_target(goal, snap, Option.None)
 }
 
 pub fn match_fast_plan(goal: str, snap: protocol.UiTreeSnapshot) -> Option<protocol.ActionCommand> {
@@ -401,9 +485,18 @@ pub fn match_fast_plan(goal: str, snap: protocol.UiTreeSnapshot) -> Option<proto
     let parts = split_compound(raw)
     if parts.len() < 2 || parts.len() > 3 { return Option.None }
     let actions: Vec<protocol.ActionCommand> = []
+    let pending_editable_id: Option<str> = Option.None
     for part in parts {
-        let .Some(cmd) = match_reflex(part, snap) else { return Option.None }
+        let .Some(cmd) = match_reflex_with_target(part, snap, pending_editable_id) else { return Option.None }
         if !compound_safe_action(cmd) { return Option.None }
+        match cmd {
+            .Click { target_ref, .. } => { pending_editable_id = editable_id_for_ref(target_ref, snap) },
+            .TypeText { submit, .. } => {
+                if submit { pending_editable_id = Option.None }
+            },
+            .Scroll { .. } => {},
+            _ => { pending_editable_id = Option.None },
+        }
         actions.push(move cmd)
     }
     .Some(protocol.ActionCommand.Batch { actions: actions })

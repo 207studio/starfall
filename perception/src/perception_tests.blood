@@ -453,3 +453,117 @@ test "focused editable enables zero-llm typing and fast plan handles compounds a
     assert match_steering_reflex("멈춰", editor()) == .Some(protocol.ActionCommand.Abort { reason: "stopped by user steering" })
     assert match_steering_reflex("스크롤 내려", editor()) is .Some(protocol.ActionCommand.Scroll { .. })
 }
+
+test "build_packet_from_marked matches build_packet without re-marking" {
+    let base = editor()
+    let direct = build_packet(Option.None, base, true, 3, [])
+    let marked = assign_som_marks(base)
+    let reused = build_packet_from_marked(Option.None, marked.0, marked.1, true, 3, [])
+    assert reused == direct
+}
+
+test "offscreen viewport culling skips nodes outside display bounds only when display is sized" {
+    let snap = snapshot([
+        node("visible", .Button, "Visible", 100),
+        node("off_right", .Button, "OffRight", 1400),
+        node("off_left", .Button, "OffLeft", -100),
+    ])
+    let marked = assign_som_marks(snap)
+    assert marked.1.len() == 1
+    assert marked.0.nodes[0].som_mark == .Some("@m1")
+    assert marked.0.nodes[1].som_mark == Option.None
+    assert marked.0.nodes[2].som_mark == Option.None
+    assert matched_id(snap, "@m1") == "visible"
+    assert matched_id(snap, "@m2") == "none"
+
+    let unsized = snap.clone()
+    unsized.display = protocol.DisplayInfo { width_pt: 0.0, height_pt: 0.0, width_px: 0, height_px: 0 }
+    let all_marked = assign_som_marks(unsized)
+    assert all_marked.1.len() == 3
+    assert matched_id(unsized, "@m2") == "off_right"
+}
+
+test "format_compact_tree prunes empty pure structural wrappers while preserving informative nodes" {
+    let snap = snapshot([
+        node("wrap_empty", .Group, "", 0),
+        node("wrap_titled", .Group, "Sidebar", 0),
+        node("wrap_focused", .Group, "", 10),
+        node("btn_save", .Button, "Save", 100),
+    ])
+    snap.nodes[2].focused = true
+    let marked = assign_som_marks(snap).0
+    let lines = format_compact_tree(marked).split("\n")
+    assert lines.len() == 3
+    assert lines[0].contains("Sidebar")
+    assert lines[1].contains("focused=true")
+    assert lines[2].contains(r#"[btn @m1 "Save""#)
+}
+
+test "compound reflex tracks clicked editable target and expanded connectors and urls" {
+    let search_only = snapshot([
+        node("search_field", .SearchField, "Search", 200),
+        node("save", .Button, "Save", 100),
+    ])
+    let plan = match_fast_plan("click Search and type hello", search_only)
+    assert plan == .Some(protocol.ActionCommand.Batch {
+        actions: [
+            protocol.ActionCommand.Click {
+                target_ref: .Some("search_field"),
+                point: .Some(protocol.Point { x: 220, y: 25 }),
+            },
+            protocol.ActionCommand.TypeText {
+                text: "hello",
+                target_ref: .Some("search_field"),
+                submit: false,
+            },
+        ],
+    })
+
+    let secure_snap = search_only.clone()
+    secure_snap.nodes[0].secure = true
+    assert match_fast_plan("click Search and type secret", secure_snap) == Option.None
+
+    assert match_fast_plan("write the draft and send", search_only) == Option.None
+
+    let ko_click_type = match_fast_plan("검색 입력창 누르고 hello 입력해 줘", editor())
+    assert ko_click_type == .Some(protocol.ActionCommand.Batch {
+        actions: [
+            protocol.ActionCommand.Click {
+                target_ref: .Some("search_field"),
+                point: .Some(protocol.Point { x: 220, y: 25 }),
+            },
+            protocol.ActionCommand.TypeText {
+                text: "hello",
+                target_ref: .Some("search_field"),
+                submit: false,
+            },
+        ],
+    })
+
+    let semi = match_fast_plan("back; reload", editor())
+    assert semi == .Some(protocol.ActionCommand.Batch {
+        actions: [
+            protocol.ActionCommand.KeyCombo { keys: ["browser_back"] },
+            protocol.ActionCommand.KeyCombo { keys: ["cmd", "r"] },
+        ],
+    })
+
+    let ko_and = match_fast_plan("뒤로 그리고 새로고침", editor())
+    assert ko_and == semi
+
+    let ko_open = match_fast_plan("크롬 열어서 example.io 열어줘", editor())
+    assert ko_open == .Some(protocol.ActionCommand.Batch {
+        actions: [
+            protocol.ActionCommand.OpenApp { app_name: "Google Chrome" },
+            protocol.ActionCommand.OpenUrl { url: "https://example.io" },
+        ],
+    })
+
+    assert reflex("open localhost:3000") == .Some(protocol.ActionCommand.OpenUrl { url: "http://localhost:3000" })
+    assert reflex("localhost:8080 열어줘") == .Some(protocol.ActionCommand.OpenUrl { url: "http://localhost:8080" })
+    for host in ["example.org", "example.net", "example.io", "example.co", "linear.app"] {
+        assert reflex("open ${host}") == .Some(protocol.ActionCommand.OpenUrl { url: "https://${host}" })
+    }
+    assert app("디스코드 열어줘") == "Discord"
+    assert app("커서 실행해 줘") == "Cursor"
+}

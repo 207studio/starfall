@@ -778,7 +778,7 @@ test "checked_step_with_opts without reverify returns post_tree and preserves fo
     let stale = provide {
         execution.MockOsBackend(state3), execution.DenyAllSecretFiller(), execution.NoopBrowserExecutor(), execution.NoopShellExecutor(), execution.NoopPeerAgentBus(), std.sys.Clock.Test
     } {
-        checked_step_with_opts(1, type_cmd, .Some(stale_node.clone()), os.tree, .Drive, safety.KillSwitch.new(), mut receipts3, false)
+        checked_step_with_opts(1, type_cmd, .Some(stale_node), os.tree, .Drive, safety.KillSwitch.new(), mut receipts3, false)
     }
     assert !stale.outcome.ok && stale.receipt.outcome == .Uncertain && stale.outcome.detail == STALE_TARGET
     assert stale.post_tree.is_none() && state3.with_mutex { mut g => g.log.is_empty() }

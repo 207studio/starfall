@@ -1186,7 +1186,7 @@ test "stale actions, approval invalidation, frozen submit and missing permission
                 if fault == "tab" { replacement.window_title = "Other tab" }
                 if fault == "element" { replacement.nodes[0].bounds.x = 45 }
                 g.replace_at = g.observations + 2
-                g.replacement = .Some(replacement.clone())
+                g.replacement = .Some(replacement)
             }
             let stale = run_goal("drive")
             assert stale.state == .Failed
@@ -2120,7 +2120,7 @@ priv fn exercise_live_bridge(
     kill: std.sync.Shared<safety.KillSwitch>,
     events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>>,
     driver: std.sync.Shared<OverlayDriver>,
-) needs { std.sys.Fs, std.sys.Process } {
+) needs { std.sys.Process } {
     provide {
         execution.NativeOsBackendOn(bridge, .Macos),
         LiveBridge(bridge),

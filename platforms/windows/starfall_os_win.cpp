@@ -1241,6 +1241,43 @@ Reply open_app(const sfb::Request& r) {
     return outcome(r.op, ok, (ok ? "opened " : "application not found: ") + r.app_name);
 }
 
+struct FindWindowByPid {
+    DWORD pid = 0;
+    HWND found = nullptr;
+};
+
+BOOL CALLBACK enum_pid_window(HWND hwnd, LPARAM lparam) {
+    auto* state = reinterpret_cast<FindWindowByPid*>(lparam);
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == state->pid) {
+        state->found = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+Reply focus_app(const sfb::Request& r) {
+    HWND target = nullptr;
+    if (r.window_id != 0) {
+        HWND candidate = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(r.window_id));
+        if (IsWindow(candidate)) target = candidate;
+    }
+    if (!target && r.app_pid != 0) {
+        FindWindowByPid search{static_cast<DWORD>(r.app_pid), nullptr};
+        EnumWindows(enum_pid_window, reinterpret_cast<LPARAM>(&search));
+        target = search.found;
+    }
+    if (target) {
+        if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
+        const bool ok = SetForegroundWindow(target) != FALSE;
+        return outcome(r.op, ok, ok ? "focused window" : "failed to focus window");
+    }
+    if (!r.app_name.empty()) return open_app(r);
+    return outcome(r.op, false, "target window not found");
+}
+
 Reply open_url(const sfb::Request& r) {
     if (!sfb::safe_url(r.url)) return outcome(r.op, false, "blocked: only http and https URLs are allowed");
     const bool ok = shell_open(sfw::widen(r.url));
@@ -1572,6 +1609,7 @@ Reply run(const sfb::Request& r) {
     case sfb::Op::Paste: return paste(r);
     case sfb::Op::KeyCombo: return key_combo(r);
     case sfb::Op::OpenApp: return open_app(r);
+    case sfb::Op::FocusApp: return focus_app(r);
     case sfb::Op::OpenUrl: return open_url(r);
     case sfb::Op::KeyHold: return key_hold(r);
     case sfb::Op::ResetInput: return reset_input(r);
@@ -1610,6 +1648,9 @@ int self_test() {
     const auto jpeg = encode_jpeg(4, 4, sample.data(), 4, 4);
     check(jpeg.size() > 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 && jpeg[jpeg.size() - 2] == 0xFF && jpeg[jpeg.size() - 1] == 0xD9,
           "jpeg encoder");
+    check(sfb::parse_request(R"({"op":"focus_app","args":{"app_pid":42,"window_id":7,"app_name":"Notepad"}})", request, error) &&
+          request.op == sfb::Op::FocusApp && request.app_pid == 42 && request.window_id == 7, "focus_app parser");
+    check(!sfb::parse_request(R"({"op":"focus_app","args":{}})", request, error), "focus_app requires target");
     if (!failures) std::puts("self-test: ok");
     return failures ? 1 : 0;
 }

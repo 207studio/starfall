@@ -39,10 +39,15 @@ extension HudController: WKScriptMessageHandler {
         case "setRunning":
             agentRunning = body["running"] as? Bool ?? false
             if agentRunning {
-                motion = MotionTracker()
+                motion = MotionTracker(threshold: takeoverDeadzonePt)
                 InputGeneration.publish(stopped: false)
                 clearOverlays()
             } else if !agentBusy && panel.isVisible { displayOverlays(interactive: false) }
+        case "setTakeoverDeadzone":
+            if let num = body["pt"] as? NSNumber {
+                takeoverDeadzonePt = CGFloat(min(200, max(0, num.doubleValue)))
+                motion = MotionTracker(threshold: takeoverDeadzonePt)
+            }
         case "constellation": handleConstellation(body)
         case "captureUpload": handleCaptureUpload(body)
         case "cancelBridge":

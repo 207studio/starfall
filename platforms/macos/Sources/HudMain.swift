@@ -41,16 +41,18 @@ struct DoubleEscDetector {
 }
 
 struct MotionTracker {
+    var threshold: CGFloat = 64
     private var dx: CGFloat = 0
     private var dy: CGFloat = 0
     private var last: TimeInterval?
 
     mutating func moved(x: CGFloat, y: CGFloat, at time: TimeInterval) -> Bool {
-        if let last, time >= last + 0.3 { dx = 0; dy = 0 }
+        guard threshold > 0 else { return false }
+        if let last, time >= last + 0.25 { dx = 0; dy = 0 }
         last = time
         dx += x
         dy += y
-        return hypot(dx, dy) >= 40
+        return hypot(dx, dy) >= threshold
     }
 }
 
@@ -63,7 +65,8 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     var agentBusy = false
     var agentRunning = false
     private var generation: UInt64 = 0
-    var motion = MotionTracker()
+    var takeoverDeadzonePt: CGFloat = 64
+    var motion = MotionTracker(threshold: 64)
     let picker = HudPicker()
     let bridge = HudBridge()
     private var retry: Timer?
@@ -387,11 +390,13 @@ enum HudSelfTest {
         stack.remove(at: 0)
         check(stack.pop() == second && stack.pop() == nil, "individual removal then empty undo")
         var movement = MotionTracker()
-        check(!movement.moved(x: 39, y: 0, at: 0), "jitter")
-        check(!movement.moved(x: -39, y: 0, at: 0.1), "net displacement")
-        check(!movement.moved(x: 24, y: 0, at: 0.2), "small move")
-        check(movement.moved(x: 0, y: 32, at: 0.3), "40pt displacement")
+        check(!movement.moved(x: 45, y: 0, at: 0), "bump inside 64pt deadzone")
+        check(!movement.moved(x: -45, y: 0, at: 0.1), "net displacement resets jitter")
+        check(!movement.moved(x: 40, y: 0, at: 0.2), "sub-threshold move")
+        check(movement.moved(x: 0, y: 50, at: 0.3), "64pt displacement trips takeover")
         check(!movement.moved(x: 1, y: 0, at: 0.6), "idle reset")
+        var disabled = MotionTracker(threshold: 0)
+        check(!disabled.moved(x: 500, y: 500, at: 0), "zero deadzone disables motion pause")
         check(HudController.shouldPause(running: true, ownWindow: false, source: 0), "external intervention")
         check(!HudController.shouldPause(running: false, ownWindow: false, source: 0), "idle input")
         check(!HudController.shouldPause(running: true, ownWindow: true, source: 0), "HUD input")

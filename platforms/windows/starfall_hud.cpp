@@ -124,6 +124,7 @@ struct Motion {
     DWORD last = 0;
 };
 Motion g_motion;
+double g_deadzone_pt = 64.0;
 
 std::string take(LPWSTR text) {
     const std::string out = sfw::narrow(text);
@@ -286,11 +287,15 @@ LRESULT CALLBACK mouse(int code, WPARAM wparam, LPARAM lparam) {
             if (wparam != WM_MOUSEMOVE) {
                 intervene();
             } else if (GetCursorPos(&from)) {
-                if (info.time - g_motion.last >= 300) g_motion = Motion();
-                g_motion.last = info.time;
-                g_motion.dx += info.pt.x - from.x;
-                g_motion.dy += info.pt.y - from.y;
-                if (std::hypot(g_motion.dx, g_motion.dy) >= 40) intervene();
+                if (g_deadzone_pt > 0.0) {
+                    if (info.time - g_motion.last >= 250) g_motion = Motion();
+                    g_motion.last = info.time;
+                    g_motion.dx += info.pt.x - from.x;
+                    g_motion.dy += info.pt.y - from.y;
+                    const UINT dpi = g_window ? GetDpiForWindow(g_window) : 96;
+                    const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
+                    if (std::hypot(g_motion.dx, g_motion.dy) >= g_deadzone_pt * scale) intervene();
+                }
             }
         }
     }
@@ -793,6 +798,12 @@ bool handle_bridge(const Json& params) {
         g_picked_targets.clear();
     } else if (op == "setRunning") {
         set_running(flag("running"));
+    } else if (op == "setTakeoverDeadzone") {
+        double pt = 64.0;
+        if (sfo::read::integer(params.get("pt"), 0, 200, pt)) {
+            g_deadzone_pt = pt;
+            g_motion = Motion();
+        }
     } else if (op == "setBusy") {
         g_agent_busy = flag("busy");
         if (g_agent_busy) cancel_pick(true);

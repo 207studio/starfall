@@ -626,6 +626,7 @@ enum BridgeOps {
             guard let name = request.string("app_name") else { return invalid("app_name required") }
             let result = OsBridge.openApp(name)
             return respond(result, ok: result.ok)
+        case "focus_app": return focusApp(request)
         case "open_url": return openURL(request)
         case "ax_action", "ax_set_value": return accessibility(request)
         default: return failure("unknown_op", "unknown op: \(request.op)")
@@ -774,6 +775,19 @@ enum BridgeOps {
         }
         let ok = NSWorkspace.shared.open(url)
         return outcome(ok, "browser", ok ? "opened \(url.absoluteString)" : "no handler opened the URL")
+    }
+
+    static func focusApp(_ request: BridgeRequest) -> BridgeResponse {
+        let pid = request.number("app_pid").map { pid_t($0) } ?? 0
+        if pid > 0, let running = NSRunningApplication(processIdentifier: pid) {
+            let ok = running.activate(options: [])
+            return outcome(ok, "post_to_pid", ok ? "focused pid \(pid)" : "failed to focus pid \(pid)")
+        }
+        if let name = request.string("app_name"), !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let result = OsBridge.openApp(name)
+            return respond(result, ok: result.ok)
+        }
+        return invalid("app_pid or app_name required", rung: "post_to_pid")
     }
 
     static func observe() -> BridgeResponse {
@@ -1115,6 +1129,7 @@ enum SelfTest {
             #"{"op":"key_hold","args":{"key":"g","down":1}}"#,
             #"{"op":"key_hold","args":{"key":"mute","down":true}}"#,
             #"{"op":"key_hold","args":{"key":"new_tab","down":true}}"#,
+            #"{"op":"focus_app","args":{}}"#,
             #"{"op":"nope"}"#,
         ] {
             let response = send(invalid)

@@ -14,13 +14,13 @@ namespace sfb {
 enum class Op {
     Permissions, Observe, Capture, Click, MoveCursor, Drag, Scroll, TypeText, Paste, KeyCombo,
     OpenApp, OpenUrl, AxAction, AxSetValue, AudioCaps, CursorPos, ElementAt, Quit, FrameHash, KeyHold, ResetInput,
-    WaitFrameChange, SetCursorSpeed, AudioStart, AudioStop, AudioPoll
+    WaitFrameChange, SetCursorSpeed, AudioStart, AudioStop, AudioPoll, FocusApp
 };
 
 static const char* const kOps[] = {"permissions", "observe", "capture", "click", "move_cursor", "drag", "scroll", "type_text",
                                    "paste", "key_combo", "open_app", "open_url", "ax_action", "ax_set_value", "audio_caps",
                                    "cursor_pos", "element_at", "quit", "frame_hash", "key_hold", "reset_input",
-                                   "wait_frame_change", "set_cursor_speed", "audio_start", "audio_stop", "audio_poll"};
+                                   "wait_frame_change", "set_cursor_speed", "audio_start", "audio_stop", "audio_poll", "focus_app"};
 
 enum class Button { Left, Right, Middle };
 
@@ -66,6 +66,8 @@ struct Request {
     std::optional<CursorSpeed> speed;
     std::optional<std::string> since_hash;
     std::uint32_t timeout_ms = 400;
+    std::uint32_t app_pid = 0;
+    std::uint64_t window_id = 0;
 };
 
 constexpr std::size_t kMaxRequest = 1u << 20;
@@ -247,6 +249,20 @@ inline bool build_request(const std::string& op, const sfo::Json& args, Request&
     }
     case Op::OpenApp:
         return text("app_name", out.app_name);
+    case Op::FocusApp: {
+        double pid = 0;
+        if (present(args, "app_pid") && sfo::read::integer(args.get("app_pid"), 0, 4294967295.0, pid))
+            out.app_pid = static_cast<std::uint32_t>(pid);
+        double wid = 0;
+        if (present(args, "window_id") && sfo::read::integer(args.get("window_id"), 0, 9007199254740991.0, wid))
+            out.window_id = static_cast<std::uint64_t>(wid);
+        if (present(args, "app_name")) sfo::read::text(args.get("app_name"), out.app_name);
+        if (out.app_pid == 0 && out.window_id == 0 && out.app_name.empty()) {
+            error = "app_pid, window_id or app_name required";
+            return false;
+        }
+        return true;
+    }
     case Op::OpenUrl:
         return text("url", out.url);
     case Op::AxAction:

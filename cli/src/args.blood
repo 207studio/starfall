@@ -222,7 +222,7 @@ priv fn parse_run(args: Vec<str>) -> CliCommand {
             continue
         }
         if arg == "--mode" {
-            let .Some(value) = args.get_cloned(i + 1) else { return missing_value(arg) }
+            let .Some(value) = args.get_view(i + 1) else { return missing_value(arg) }
             let .Some(parsed) = parse_mode(value) else { return .Invalid { message: "unknown mode: ${value}" } }
             mode = parsed
             i = i + 2
@@ -349,5 +349,5 @@ pub fn parse_args(args: Vec<str>) -> CliCommand {
 }
 
 pub fn usage_text() -> str {
-    "starfall ${VERSION} (blood 0.0.22)\n\nUsage:\n  starfall version\n  starfall doctor [--json] [stack]\n  starfall observe [--json] [stack]\n  starfall run <goal> [--mode drive|background|guide|dry_run] [--no-reflex] [--vision] [--non-interactive] [stack]\n  starfall capture [--out PATH] [--json] [stack]\n  starfall test <spec.json> [--junit PATH] [--screenshot-dir DIR] [stack]\n  starfall serve [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall up [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall mcp [--overlay-bin PATH] [stack]\n  starfall overlay-test\n\nStack options:\n  [--mock] [--bridge-bin PATH] [--hud-bin PATH] [--endpoint URL] [--model NAME] [--cli-bin PATH]\n  [--api-key KEY] [--cdp URL] [--engine claude|codex|gemini|...] [--constellation-url URL] [--vault]\n  [--cursor-speed slow|normal|fast|instant]\n"
+    "starfall ${VERSION} (blood 0.0.30)\n\nUsage:\n  starfall version\n  starfall doctor [--json] [stack]\n  starfall observe [--json] [stack]\n  starfall run <goal> [--mode drive|background|guide|dry_run] [--no-reflex] [--vision] [--non-interactive] [stack]\n  starfall capture [--out PATH] [--json] [stack]\n  starfall test <spec.json> [--junit PATH] [--screenshot-dir DIR] [stack]\n  starfall serve [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall up [--host 127.0.0.1] [--port 4317] [--web-dir PATH] [--overlay-bin PATH] [stack]\n  starfall mcp [--overlay-bin PATH] [stack]\n  starfall overlay-test\n\nStack options:\n  [--mock] [--bridge-bin PATH] [--hud-bin PATH] [--endpoint URL] [--model NAME] [--cli-bin PATH]\n  [--api-key KEY] [--cdp URL] [--engine claude|codex|gemini|...] [--constellation-url URL] [--vault]\n  [--cursor-speed slow|normal|fast|instant]\n"
 }

@@ -788,7 +788,7 @@ priv fn run_live_on_bridge(
     planner: engine.LivePlannerConfig,
 ) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     let peer_endpoints = execution.default_antigravity_endpoints(std.sys.Env.var("HOME"), std.sys.Env.var("USERPROFILE"))
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         provide {
             execution.NativeOsBackendOn(bridge, bins.plat),
             execution.AllowAllSurfacePolicy(),
@@ -859,7 +859,7 @@ priv fn run_stack(cmd: CliCommand) -> u8 needs { std.sys.Clock, std.sys.Dns, std
 pub fn dispatch_command(cmd: CliCommand) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     match cmd {
         .Version => {
-            write_stdout("starfall ${VERSION} (blood 0.0.22)\n")
+            write_stdout("starfall ${VERSION} (blood 0.0.30)\n")
             0u8
         }
         .Help => {

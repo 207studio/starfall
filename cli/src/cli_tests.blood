@@ -202,7 +202,8 @@ priv fn env_of(pairs: [(str, str)]) -> std.sys.EnvMap {
 }
 
 priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(parent_dir(path))?
+    let dir = parent_dir(path)
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
     std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
 

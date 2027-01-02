@@ -46,6 +46,10 @@ struct MotionTracker {
     private var dy: CGFloat = 0
     private var last: TimeInterval?
 
+    init(threshold: CGFloat = 64) {
+        self.threshold = threshold
+    }
+
     mutating func moved(x: CGFloat, y: CGFloat, at time: TimeInterval) -> Bool {
         guard threshold > 0 else { return false }
         if let last, time >= last + 0.25 { dx = 0; dy = 0 }

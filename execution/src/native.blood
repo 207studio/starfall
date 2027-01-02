@@ -357,14 +357,16 @@ priv fn receive_line(mut child: std.sys.IoChild, mut link: BridgeLink, timeout_n
             }
             if link.read_start > 0 {
                 let unread = total - link.read_start
-                if unread > 0 {
+                if unread == 0 {
+                    link.read_buf.clear()
+                    link.read_start = 0
+                    scanned = 0
+                } else if link.read_start >= unread {
                     link.read_buf.copy_within(0, link.read_start, unread)
                     link.read_buf.truncate(unread)
-                } else {
-                    link.read_buf.clear()
+                    link.read_start = 0
+                    scanned = unread
                 }
-                link.read_start = 0
-                scanned = unread
             }
             let now = std.perf.now_ns()
             let elapsed = if now >= started { now - started } else { 0 }

@@ -650,7 +650,7 @@ test "unchanged submit cannot advance, replay or retry despite fresh timestamps"
     later.timestamp_ms = 4096
     later.seq = 18
     setup.os.replace_at = 4
-    setup.os.replacement = .Some(later.clone())
+    setup.os.replacement = .Some(later)
     let submit = protocol.ActionCommand.TypeText { target_ref: .Some("n2"), text: "hello", submit: true }
     setup.steps = [submit.clone(), submit.clone()]
     let cache = SkillCache.new(4)
@@ -687,7 +687,7 @@ test "delayed tree change settles and a later failure retains verified evidence"
     let changed = setup.os.tree.clone()
     changed.nodes[0].title = "Saved"
     setup.os.replace_at = 5
-    setup.os.replacement = .Some(changed.clone())
+    setup.os.replacement = .Some(changed)
     setup.steps = [click_save(), protocol.ActionCommand.Click { target_ref: .Some("n1"), point: .Some(protocol.Point { x: 100, y: 100 }) }]
     let cache = SkillCache.new(4)
     let trace = run_scene(setup, request("file the weekly report now", .Drive), mut cache)

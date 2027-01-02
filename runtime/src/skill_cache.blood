@@ -18,10 +18,15 @@ struct SkillFile {
 pub struct SkillCache {
     entries: Vec<SkillEntry>,
     max_entries: u64,
+    last_promoted: Option<SkillEntry> = Option.None,
 }
 
 pub fn SkillCache.new(max_entries: u64) -> SkillCache {
-    SkillCache { entries: [], max_entries: max_entries }
+    SkillCache { entries: [], max_entries: max_entries, last_promoted: Option.None }
+}
+
+pub fn SkillCache.take_promoted(mut cache: SkillCache) -> Option<SkillEntry> {
+    std.mem.replace(mut cache.last_promoted, Option.None)
 }
 
 priv fn skill_key(app_name: str, goal: str) -> str {
@@ -41,7 +46,17 @@ pub fn SkillCache.lookup(cache: SkillCache, app_name: str, goal: str) -> Option<
 priv fn keep_newest(mut cache: SkillCache) {
     let count = cache.entries.len()
     if count > cache.max_entries {
-        cache.entries = cache.entries.slice(count - cache.max_entries, count)
+        cache.entries.drop_front(count - cache.max_entries)
+    }
+}
+
+priv fn record_skill_hit(mut cache: SkillCache, app_name: str, goal: str) {
+    let key = skill_key(app_name, goal)
+    for entry in mut cache.entries {
+        if entry.key == key {
+            entry.hits = entry.hits + 1
+            return
+        }
     }
 }
 
@@ -57,29 +72,33 @@ pub fn SkillCache.promote(mut cache: SkillCache, app_name: str, goal: str, actio
 pub fn SkillCache.promote_signed(mut cache: SkillCache, app_name: str, goal: str, actions: Vec<protocol.ActionCommand>, signatures: Vec<str>) {
     let key = skill_key(app_name, goal)
     let hits: u64 = 1
-    let kept: Vec<SkillEntry> = []
-    for entry in cache.entries {
-        if entry.key == key {
-            hits = entry.hits + 1
-        } else {
-            kept.push(entry.clone())
+    let existing: Option<u64> = Option.None
+    for i in 0u64..cache.entries.len() {
+        if cache.entries[i].key == key {
+            hits = cache.entries[i].hits + 1
+            existing = Option.Some(i)
+            break
         }
     }
-    kept.push(SkillEntry {
-        key: key,
+    if existing is .Some(idx) {
+        let _ = cache.entries.try_remove(idx)
+    }
+    let entry = SkillEntry {
+        key: move key,
         app_name: app_name.clone(),
         goal: goal.clone(),
         actions: actions.clone(),
         hits: hits,
         signatures: signatures.clone(),
-    })
-    cache.entries = kept
+    }
+    cache.last_promoted = Option.Some(entry.clone())
+    cache.entries.push(move entry)
     keep_newest(mut cache)
 }
 
 pub fn SkillCache.save_atomic(cache: SkillCache, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.json.encode(SkillFile { entries: cache.entries.clone() })
-    let staged = "${path}.tmp"
+    let staged = "${path}.${std.sync.next_unique_id()}.tmp"
     std.sys.Fs.write(staged, std.bytes.of_str(text))?
     std.sys.Fs.rename(staged, path)?
 }
@@ -89,7 +108,7 @@ pub fn SkillCache.load(path: str, max_entries: u64) -> SkillCache needs { std.sy
     try {
         let text = std.sys.Fs.read_text(path)?
         let file = std.json.decode<SkillFile>(text)?
-        cache.entries = file.entries.clone()
+        cache.entries = move file.entries
     } catch {
         std.sys.IoError { .. } => {
             cache.entries = []

@@ -337,7 +337,7 @@ test "batch stops if the next field becomes secure or the kill switch trips" {
     let changed = setup.os.tree.clone()
     changed.nodes[1].secure = true
     setup.os.replacement = .Some(changed)
-    setup.os.replace_at = 3
+    setup.os.replace_at = 2
     setup.steps = [.Batch { actions: [.Wait { ms: 0 }, .TypeText { target_ref: .Some("n2"), text: "report" }, click_save()] }]
     let trace = run_fresh(setup, request("file the report now", .Drive))
     assert trace.status.state == .Failed && trace.log.is_empty()
@@ -649,7 +649,7 @@ test "unchanged submit cannot advance, replay or retry despite fresh timestamps"
     let later = setup.os.tree.clone()
     later.timestamp_ms = 4096
     later.seq = 18
-    setup.os.replace_at = 5
+    setup.os.replace_at = 4
     setup.os.replacement = .Some(later.clone())
     let submit = protocol.ActionCommand.TypeText { target_ref: .Some("n2"), text: "hello", submit: true }
     setup.steps = [submit.clone(), submit.clone()]
@@ -664,7 +664,7 @@ test "unchanged submit cannot advance, replay or retry despite fresh timestamps"
 }
 
 test "focus or window changes between click, typing and enter stop further inputs" {
-    for between in [4u64, 5u64] {
+    for between in [3u64, 4u64] {
         let setup = scene()
         let switched = setup.os.tree.clone()
         switched.window_id = 897
@@ -676,7 +676,7 @@ test "focus or window changes between click, typing and enter stop further input
         let trace = run_scene(setup, request("write the draft and send", .Drive), mut cache)
         assert trace.status.receipts[0].outcome == .Uncertain
         assert trace.status.summary == verify.STALE_TARGET
-        if between == 4 { assert trace.log == ["click:300,116:1"] }
+        if between == 3 { assert trace.log == ["click:300,116:1"] }
         else { assert trace.log == ["click:300,116:1", "type:hello"] }
     }
 }
@@ -686,7 +686,7 @@ test "delayed tree change settles and a later failure retains verified evidence"
     setup.os.frozen = true
     let changed = setup.os.tree.clone()
     changed.nodes[0].title = "Saved"
-    setup.os.replace_at = 6
+    setup.os.replace_at = 5
     setup.os.replacement = .Some(changed.clone())
     setup.steps = [click_save(), protocol.ActionCommand.Click { target_ref: .Some("n1"), point: .Some(protocol.Point { x: 100, y: 100 }) }]
     let cache = SkillCache.new(4)
@@ -940,26 +940,26 @@ test "target app focus is polled until it settles, times out or is killed" {
     instant.trip_on_sleep = true
     assert run_fresh(instant, req).status.state == .Completed
     let slow = scene()
-    slow.os.replace_at = 3
+    slow.os.replace_at = 2
     slow.os.replacement = .Some(slow.os.tree.clone())
     let stuck = run_fresh(slow, req)
     assert stuck.status.state == .Failed
     assert stuck.status.summary == "target app Notes is not in front"
-    assert stuck.observations == 43
+    assert stuck.observations == 42
     let settles = scene()
-    settles.os.replace_at = 3
+    settles.os.replace_at = 2
     settles.os.replacement = .Some(settles.os.tree.clone())
     settles.front_on_sleep = .Some("Notes")
     let landed = run_fresh(settles, req)
     assert landed.status.state == .Completed
     assert landed.log == ["open_app:Notes"]
     let killed_run = scene()
-    killed_run.os.replace_at = 3
+    killed_run.os.replace_at = 2
     killed_run.os.replacement = .Some(killed_run.os.tree.clone())
     killed_run.trip_on_sleep = true
     let stopped = run_fresh(killed_run, req)
     assert stopped.status.stop_reason == .Some(.KillSwitch)
-    assert stopped.observations == 4
+    assert stopped.observations == 3
 }
 
 test "dry run of a confirmable action leaves nothing pending" {
@@ -1122,7 +1122,7 @@ test "screenshots are never saved while a secure field is visible" {
     let later = appearing.os.tree.clone()
     later.nodes[1].secure = true
     appearing.os.replacement = .Some(later)
-    appearing.os.replace_at = 4
+    appearing.os.replace_at = 3
     let raced = run_fresh(appearing, failing_check("/qa/shots"))
     assert raced.status.receipts[0].screenshot_path.is_none()
     assert !raced.shot_dir_made
@@ -1198,4 +1198,230 @@ test "restore focus reactivates original app after switching target_app" {
     let trace = run_fresh(setup, req)
     assert trace.status.state == .Completed
     assert trace.log.contains("focus_app:42:0:Finder")
+}
+
+priv layer TrackingPlanner(
+    steps: Vec<protocol.ActionCommand>,
+    escalations: std.sync.Shared<std.sync.Mutex<Vec<bool>>>,
+    status_calls: std.sync.Shared<std.sync.Mutex<u64>>,
+): engine.Planner {
+    let cursor: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn status() -> Vec<protocol.EngineStatus> {
+        status_calls.with_mutex { mut g => g = g + 1 }
+        [protocol.EngineStatus { id: "probe", name: "Probe", transport: .OpenAiCompat, available: true }]
+    }
+
+    fn plan_step(_goal: str, _packet: protocol.PerceptionPacket, _history: Vec<str>) -> protocol.ActionCommand fails { engine.EngineError } {
+        let index = cursor.with { mut next =>
+            let current: u64 = next
+            next = current + 1
+            current
+        }
+        steps.get_cloned(index) ?? protocol.ActionCommand.Done { summary: "done" }
+    }
+
+    fn next_streamed_action() -> Option<protocol.ActionCommand> { Option.None }
+    fn cancel_streamed_turn() {}
+    fn set_escalated(escalate: bool) {
+        escalations.with_mutex { mut g => g.push(escalate) }
+    }
+}
+
+priv layer CountCaptures(captures: std.sync.Shared<std.sync.Mutex<u64>>): execution.OsBackend needs { execution.OsBackend } {
+    fn platform() -> protocol.Platform { execution.OsBackend.platform() }
+    fn permissions() -> protocol.PermissionState { execution.OsBackend.permissions() }
+    fn observe_tree() -> protocol.UiTreeSnapshot fails { execution.OsError } { execution.OsBackend.observe_tree()? }
+    fn frame_hash() -> str fails { execution.OsError } { execution.OsBackend.frame_hash()? }
+    fn wait_frame_change(since_hash: str, timeout_ms: u64) -> execution.FrameChange fails { execution.OsError } { execution.OsBackend.wait_frame_change(since_hash, timeout_ms)? }
+    fn capture_frame() -> execution.RawFrame fails { execution.OsError } {
+        captures.with_mutex { mut g => g = g + 1 }
+        execution.OsBackend.capture_frame()?
+    }
+    fn set_cursor_speed(speed: protocol.CursorSpeed) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.set_cursor_speed(speed)? }
+    fn audio_start(source: protocol.AudioSourceKind) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.audio_start(source)? }
+    fn audio_stop(source: protocol.AudioSourceKind) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.audio_stop(source)? }
+    fn audio_poll(source: protocol.AudioSourceKind) -> execution.AudioPollReply fails { execution.OsError } { execution.OsBackend.audio_poll(source)? }
+    fn click(point: protocol.Point, button: protocol.MouseButton, clicks: u32, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.click(point, button, clicks, modifiers)? }
+    fn move_cursor(point: protocol.Point) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.move_cursor(point)? }
+    fn drag(from: protocol.Point, to: protocol.Point, button: protocol.MouseButton, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.drag(from, to, button, modifiers)? }
+    fn scroll(dx: i32, dy: i32, point: Option<protocol.Point>, modifiers: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.scroll(dx, dy, point, modifiers)? }
+    fn type_text(text: str, submit: bool) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.type_text(text, submit)? }
+    fn paste(text: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.paste(text)? }
+    fn key_combo(keys: Vec<str>) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.key_combo(keys)? }
+    fn key_hold(key: str, down: bool) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.key_hold(key, down)? }
+    fn reset_input() -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.reset_input()? }
+    fn open_app(app_name: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.open_app(app_name)? }
+    fn focus_app(app_pid: u32, window_id: u64, app_name: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.focus_app(app_pid, window_id, app_name)? }
+    fn open_url(url: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.open_url(url)? }
+    fn ax_action(node_id: str, action: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.ax_action(node_id, action)? }
+    fn ax_set_value(node_id: str, value: str) -> execution.ExecOutcome fails { execution.OsError } { execution.OsBackend.ax_set_value(node_id, value)? }
+}
+
+priv fn run_tracked_steps(steps: Vec<protocol.ActionCommand>, engine_id: Option<str>) -> (protocol.TaskRunStatus, Vec<bool>, u64) {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let escalations: std.sync.Shared<std.sync.Mutex<Vec<bool>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move escalations) }
+    let status_calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new(std.sync.Mutex.new(0u64))
+    defer { std.sync.Shared.release_mutex(move status_calls) }
+    let locks = execution.DisplayLockTable.new()
+    defer { execution.DisplayLockTable.close(move locks) }
+    let kill = safety.KillSwitch.new()
+    let cache = SkillCache.new(4)
+    let req = request("navigate the page carefully", .Drive)
+    req.max_steps = 6
+    req.engine_id = engine_id.clone()
+    let status = provide {
+        execution.MockOsBackend(state),
+        SceneSurfaces(false),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        SceneBrowser(.Some("clicked")),
+        execution.NoopShellExecutor(),
+        execution.NoopPeerAgentBus(),
+        TrackingPlanner(steps.clone(), escalations, status_calls),
+        MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+    } {
+        run_task(req, "run-track", locks, kill, DispatchShield.new(), mut cache)
+    }
+    let esc = escalations.with_mutex { mut g => g.clone() }
+    let calls = status_calls.with_mutex { mut g => g }
+    (status, esc, calls)
+}
+
+test "consecutive scroll, distinct browser clicks and key combos never falsely escalate" {
+    let scrolls = run_tracked_steps([
+        protocol.ActionCommand.Scroll { dy: -200 },
+        protocol.ActionCommand.Scroll { dy: -200 },
+        protocol.ActionCommand.Scroll { dy: -200 },
+        protocol.ActionCommand.Done { summary: "scrolled" },
+    ], Option.None)
+    assert scrolls.0.state == .Completed
+    assert !scrolls.1.contains(true)
+
+    let clicks = run_tracked_steps([
+        protocol.ActionCommand.BrowserClick { selector: "#a" },
+        protocol.ActionCommand.BrowserClick { selector: "#b" },
+        protocol.ActionCommand.Done { summary: "clicked" },
+    ], Option.None)
+    assert clicks.0.state == .Completed
+    assert !clicks.1.contains(true)
+
+    let combos = run_tracked_steps([
+        protocol.ActionCommand.KeyCombo { keys: ["cmd", "f"] },
+        protocol.ActionCommand.KeyCombo { keys: ["cmd", "t"] },
+        protocol.ActionCommand.Done { summary: "keyed" },
+    ], Option.None)
+    assert combos.0.state == .Completed
+    assert !combos.1.contains(true)
+
+    let repeated = run_tracked_steps([
+        protocol.ActionCommand.BrowserClick { selector: "#same" },
+        protocol.ActionCommand.BrowserClick { selector: "#same" },
+        protocol.ActionCommand.BrowserClick { selector: "#same" },
+        protocol.ActionCommand.Done { summary: "done" },
+    ], .Some("probe"))
+    assert repeated.0.state == .Completed
+    assert repeated.1 == [true, false]
+    assert repeated.2 == 1
+}
+
+test "resuming a suspended run preserves original initial_app for restore_focus" {
+    let setup = scene()
+    setup.steps = [protocol.ActionCommand.AskUser { prompt: "continue?" }]
+    let req = request("do work in safari", .Drive)
+    req.target_app = .Some("Safari")
+    req.restore_focus = true
+    let paused = run_fresh(setup, req)
+    assert paused.status.state == .WaitingHumanInput
+    assert paused.log == ["open_app:Safari"]
+    let .Some(cont) = paused.suspended else {
+        assert false
+        return
+    }
+    assert cont.initial_app == "Finder" && cont.initial_pid == 42 && cont.initial_window_id == 0
+
+    let resumed = scene()
+    resumed.os.tree.app_name = "Safari"
+    resumed.os.tree.app_pid = 99
+    resumed.os.tree.window_id = 777
+    resumed.steps = [protocol.ActionCommand.Done { summary: "done in safari" }]
+    resumed.resume = .Some(cont)
+    let trace = run_fresh(resumed, req)
+    assert trace.status.state == .Completed
+    assert trace.log.contains("focus_app:42:0:Finder")
+    assert trace.observations == 1
+}
+
+test "unchanged skill cache replay hit leaves take_promoted empty" {
+    let cache = SkillCache.new(4)
+    let goal = "save the document please now"
+    let first = scene()
+    first.steps = [click_save(), protocol.ActionCommand.Done { summary: "saved" }]
+    let _ = run_scene(first, request(goal, .Drive), mut cache)
+    assert cache.take_promoted().is_some()
+    assert cache.take_promoted().is_none()
+
+    let trace = run_scene(scene(), request(goal, .Drive), mut cache)
+    assert trace.status.state == .Completed
+    assert via_of(trace) == ["skill_cache"]
+    assert cache.take_promoted().is_none()
+    let .Some(entry) = cache.lookup("Finder", goal) else {
+        assert false
+        return
+    }
+    assert entry.hits == 2
+}
+
+priv fn run_shot(deny: bool, secure: bool) -> (Option<str>, u64) {
+    let os = execution.MockOsState.for_platform(.Macos)
+    os.frame.bytes_b64 = "/9j/QUJD"
+    if secure { os.tree.nodes[1].secure = true }
+    let state = std.sync.Shared.new(std.sync.Mutex.new(move os))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let captures: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new(std.sync.Mutex.new(0u64))
+    defer { std.sync.Shared.release_mutex(move captures) }
+    let saved = provide { execution.MockOsBackend(state), SceneSurfaces(deny), std.sys.MemFs } {
+        provide { CountCaptures(captures) } {
+            save_failure_screenshot("/qa/shots", "run-1", 0)
+        }
+    }
+    let count = captures.with_mutex { mut g => g }
+    (saved, count)
+}
+
+test "save_failure_screenshot skips capture_frame on denied or secure screens" {
+    let denied = run_shot(true, false)
+    assert denied.0.is_none() && denied.1 == 0
+    let masked = run_shot(false, true)
+    assert masked.0.is_none() && masked.1 == 0
+    let clean = run_shot(false, false)
+    assert clean.0 == .Some("/qa/shots/run-1-step-0.jpg") && clean.1 == 1
+}
+
+test "action journal amortizes trims at double cap and pops cleanly" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let journal = ActionJournal.new()
+    defer { ActionJournal.close(move journal) }
+    let tree = state.with_mutex { mut g => g.tree.clone() }
+    for _ in 0u64..127u64 {
+        journal.record(protocol.ActionCommand.Scroll { dx: 0, dy: -100 }, .None, tree, .Macos, true)
+    }
+    assert journal.len() == 127
+    journal.record(protocol.ActionCommand.Scroll { dx: 0, dy: -100 }, .None, tree, .Macos, true)
+    assert journal.len() == 64
+    provide { execution.MockOsBackend(state), MemoryEventSink(events) } {
+        let out = undo_last(journal)
+        assert out.ok && out.undone && out.remaining == 63
+    }
+    assert journal.len() == 63
 }

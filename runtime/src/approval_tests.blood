@@ -359,3 +359,65 @@ test "the same approval never executes twice" {
     assert flow.log == ["shell:ls"]
     assert flow.holder.is_none()
 }
+
+test "execute_approved_with_journal records onto the live journal" {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(execution.MockOsState.for_platform(.Macos)))
+    defer { std.sync.Shared.release_mutex(move state) }
+    let events: std.sync.Shared<std.sync.Mutex<Vec<protocol.SessionEvent>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    defer { std.sync.Shared.release_mutex(move events) }
+    let locks = execution.DisplayLockTable.new()
+    defer { execution.DisplayLockTable.close(move locks) }
+    let approvals = ApprovalQueue.new()
+    defer { ApprovalQueue.close(move approvals) }
+    let broker = HumanInputBroker.new()
+    defer { HumanInputBroker.close(move broker) }
+    let journal = ActionJournal.new()
+    defer { ActionJournal.close(move journal) }
+    let kill = safety.KillSwitch.new()
+    let cache = SkillCache.new(4)
+    let batch = protocol.ActionCommand.Batch {
+        actions: [
+            protocol.ActionCommand.RunShell { command: "ls" },
+            protocol.ActionCommand.Scroll { dx: 0, dy: -200, point: .Some(protocol.Point { x: 100, y: 100 }) },
+        ],
+    }
+    let approved_status: Option<protocol.TaskRunStatus> = .None
+    let journal_before_undo: u64 = 0
+    let can_undo = false
+    let undone_ok = false
+    let undone_remaining: u32 = 99
+    provide {
+        execution.MockOsBackend(state),
+        execution.AllowAllSurfacePolicy(),
+        execution.MemoryLatchStore(),
+        execution.MemoryReceiptSink(),
+        execution.DenyAllSecretFiller(),
+        execution.NoopBrowserExecutor(),
+        RecordingShell(state),
+        RecordingPeers(state),
+        engine.ScriptedPlanner([batch]),
+        MemoryEventSink(events),
+        std.sys.Clock.Fixed,
+        std.sys.MemFs,
+    } {
+        let paused = run_task_with_approvals(drive_request("list files and scroll"), "run-j", locks, kill, DispatchShield.new(), mut cache, approvals, broker)
+        assert paused.state == .WaitingConfirmation
+        if approvals.take("run-j") is .Some(pending) {
+            let done = execute_approved_with_journal(pending, .Drive, locks, kill, DispatchShield.new(), journal)
+            approved_status = .Some(move done)
+            journal_before_undo = journal.len()
+            can_undo = journal.status().can_undo
+            let undone = undo_last(journal)
+            undone_ok = undone.ok && undone.undone
+            undone_remaining = undone.remaining
+        }
+    }
+    let .Some(done) = approved_status else {
+        assert false
+        return
+    }
+    assert done.state == .Completed
+    assert journal_before_undo == 2 && can_undo
+    assert undone_ok && undone_remaining == 1 && journal.len() == 1
+    assert state.with_mutex { mut g => g.log.contains("shell:ls") && g.log.contains("scroll:0,-200") && g.log.contains("scroll:0,200") }
+}

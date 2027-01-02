@@ -36,10 +36,9 @@ pub fn ActionJournal.status(journal: ActionJournal) -> protocol.UndoStatus {
     journal.entries.with { mut g =>
         let count = g.len()
         if count == 0 { return protocol.UndoStatus {} }
-        let top = g[count - 1].clone()
         protocol.UndoStatus {
-            can_undo: top.reversible && top.inverse.is_some(),
-            label: top.label.clone(),
+            can_undo: g[count - 1].reversible && g[count - 1].inverse.is_some(),
+            label: g[count - 1].label.clone(),
             remaining: count.to_u32(),
         }
     }
@@ -198,11 +197,14 @@ pub fn ActionJournal.record(
     platform: protocol.Platform,
     verified: bool,
 ) {
-    let .Some(entry) = build_undo_entry(action, node, tree, platform, verified) else { return }
+    let slot = build_undo_entry(action, node, tree, platform, verified)
+    if slot.is_none() { return }
     journal.entries.with { mut g =>
-        g.push(entry.clone())
-        if g.len() > UNDO_JOURNAL_CAP {
-            g = g.slice(g.len() - UNDO_JOURNAL_CAP, g.len())
+        if std.mem.replace(mut slot, Option.None) is .Some(item) {
+            g.push(move item)
+        }
+        if g.len() >= UNDO_JOURNAL_CAP * 2 {
+            g.drop_front(g.len() - UNDO_JOURNAL_CAP)
         }
     }
 }
@@ -214,9 +216,17 @@ pub fn ActionJournal.peek(journal: ActionJournal) -> Option<UndoEntry> {
     }
 }
 
+priv fn peek_with_len(journal: ActionJournal) -> (Option<UndoEntry>, u32) {
+    journal.entries.with { mut g =>
+        let count = g.len()
+        if count == 0 { return (Option.None, 0u32) }
+        (Option.Some(g[count - 1].clone()), count.to_u32())
+    }
+}
+
 priv fn pop_top(journal: ActionJournal) -> u32 {
     journal.entries.with { mut g =>
-        if !g.is_empty() { g = g.slice(0, g.len() - 1) }
+        let _ = g.try_pop()
         g.len().to_u32()
     }
 }
@@ -232,7 +242,8 @@ priv fn mark_top_irreversible(journal: ActionJournal) {
 }
 
 pub fn undo_last(journal: ActionJournal) -> protocol.UndoOutcome needs { execution.OsBackend, EventSink } {
-    let .Some(top) = journal.peek() else {
+    let (top_opt, remaining) = peek_with_len(journal)
+    let .Some(top) = top_opt else {
         return protocol.UndoOutcome {
             ok: false,
             undone: false,
@@ -240,7 +251,6 @@ pub fn undo_last(journal: ActionJournal) -> protocol.UndoOutcome needs { executi
             remaining: 0,
         }
     }
-    let remaining = journal.len().to_u32()
     if !top.reversible {
         return protocol.UndoOutcome {
             ok: false,

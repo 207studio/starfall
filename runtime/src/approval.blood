@@ -40,6 +40,16 @@ pub fn ApprovalQueue.put(queue: ApprovalQueue, approval: PendingApproval) {
     }
 }
 
+priv fn put_approval_owned(queue: ApprovalQueue, move approval: PendingApproval) {
+    let key = approval.run_id.clone()
+    let slot: Option<PendingApproval> = Option.Some(move approval)
+    queue.pending.with { mut g =>
+        if std.mem.replace(mut slot, Option.None) is .Some(item) {
+            g.insert(std.mem.replace(mut key, ""), move item)
+        }
+    }
+}
+
 pub fn ApprovalQueue.get(queue: ApprovalQueue, run_id: str) -> Option<PendingApproval> {
     queue.pending.with { mut g => g.get_cloned(run_id) }
 }
@@ -51,8 +61,8 @@ pub fn ApprovalQueue.take(queue: ApprovalQueue, run_id: str) -> Option<PendingAp
 pub fn ApprovalQueue.list(queue: ApprovalQueue) -> Vec<PendingApproval> {
     queue.pending.with { mut g =>
         let out: Vec<PendingApproval> = []
-        for run_id in g.keys_view() {
-            if g.get_cloned(run_id) is .Some(approval) { out.push(approval.clone()) }
+        for approval in g.values_view() {
+            out.push(approval.clone())
         }
         out
     }
@@ -78,11 +88,11 @@ fn approval_prompt(action: protocol.ActionCommand, verdict: protocol.SafetyVerdi
     "${verdict.reason}: ${approval_detail(action)}"
 }
 
-priv fn finish(approval: PendingApproval, mode: protocol.InputMode, result: Ending, started_ns: u64) -> protocol.TaskRunStatus needs { EventSink, std.sys.Clock } {
+priv fn finish(approval: PendingApproval, move receipts: Vec<protocol.StepReceipt>, mode: protocol.InputMode, result: Ending, started_ns: u64) -> protocol.TaskRunStatus needs { EventSink, std.sys.Clock } {
     let status = protocol.TaskRunStatus {
         run_id: approval.run_id.clone(),
         state: result.state,
-        receipts: approval.receipts.clone(),
+        receipts: move receipts,
         mode: mode,
         steps_taken: result.steps,
         stop_reason: .Some(result.reason),
@@ -103,8 +113,8 @@ priv fn refuse(approval: PendingApproval, summary: str, rule: str) -> Ending nee
     block(approval, ending(.Failed, .SafetyDenied, summary, approval.step_index), rule)
 }
 
-priv fn invalidate(mut approval: PendingApproval, post_hash: str) -> Ending needs { execution.ReceiptSink, std.sys.Clock } {
-    approval.receipts.push(protocol.StepReceipt {
+priv fn invalidate(approval: PendingApproval, mut receipts: Vec<protocol.StepReceipt>, post_hash: str) -> Ending needs { execution.ReceiptSink, std.sys.Clock } {
+    receipts.push(protocol.StepReceipt {
         step_index: approval.step_index,
         action: verify.action_name(approval.action),
         target_app: approval.app_name.clone(),
@@ -118,10 +128,13 @@ priv fn invalidate(mut approval: PendingApproval, post_hash: str) -> Ending need
 }
 
 priv fn run_approved(
-    mut approval: PendingApproval,
+    approval: PendingApproval,
+    mut receipts: Vec<protocol.StepReceipt>,
     mode: protocol.InputMode,
     kill_switch: safety.KillSwitch,
     shield: DispatchShield,
+    journal: ActionJournal,
+    mut initial_tree: Option<protocol.UiTreeSnapshot>,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
     let step = approval.step_index
     if kill_switch.is_tripped() { return block(approval, move killed(step), "kill_switch") }
@@ -133,31 +146,30 @@ priv fn run_approved(
     if mode == protocol.InputMode.Guide {
         return refuse(approval, "guide mode never acts", "guide_mode")
     }
-    let observed: Result<protocol.UiTreeSnapshot, str> = try {
-        Result.Ok(execution.OsBackend.observe_tree()?)
-    } catch {
-        e => Result.Err("observe failed: $e"),
-    }
-    let tree = match observed {
-        .Ok(snapshot) => snapshot.clone(),
-        .Err(_) => return invalidate(mut approval, ""),
+    let taken = std.mem.replace(mut initial_tree, Option.None)
+    let tree = match move taken {
+        .Some(snapshot) => move snapshot,
+        .None => try {
+            execution.OsBackend.observe_tree()?
+        } catch {
+            _ => return invalidate(approval, mut receipts, ""),
+        },
     }
     if tree.app_name != approval.app_name || tree.app_pid != approval.app_pid || tree.window_title != approval.window_title ||
         (approval.window_id != 0 && approval.window_id != tree.window_id) || tree.window_bounds != approval.window_bounds {
-        return invalidate(mut approval, engine.tree_digest(tree))
+        return invalidate(approval, mut receipts, engine.tree_digest(tree))
     }
     if execution.SurfacePolicy.check_surface(tree.app_name, tree.window_title) == execution.SurfaceVerdict.Deny {
         return refuse(approval, "surface denied by policy", "surface_denied")
     }
-    let redacted = safety.redact_snapshot(tree)
-    let marked = perception.assign_som_marks(redacted.0)
-    let action = approval.action.clone()
-    let name = verify.action_name(action)
-    let node = verify.target_node(action, marked.0)
-    if !engine.same_element(approval.target, node) || approval_detail(action) != approval.action_summary || approval.reversible == safety.high_impact(action, node) {
-        return invalidate(mut approval, engine.tree_digest(tree))
+    let _ = safety.redact_snapshot_in_place(mut tree)
+    let _ = perception.assign_som_marks_in_place(mut tree)
+    let name = verify.action_name(approval.action)
+    let node = verify.target_node(approval.action, tree)
+    if !engine.same_element(approval.target, node) || approval_detail(approval.action) != approval.action_summary || approval.reversible == safety.high_impact(approval.action, node) {
+        return invalidate(approval, mut receipts, engine.tree_digest(tree))
     }
-    let fresh = evaluate_action(action, node, marked.0, kill_switch.is_tripped())
+    let fresh = evaluate_action(approval.action, node, tree, kill_switch.is_tripped())
     let changed = match fresh.action {
         .Deny => true,
         .Confirm => fresh.rule_id != approval.verdict.rule_id,
@@ -167,7 +179,7 @@ priv fn run_approved(
         EventSink.emit(protocol.SessionEvent.SafetyDecision { run_id: approval.run_id.clone(), verdict: fresh.clone() })
         return refuse(approval, "approval no longer matches the screen: ${fresh.reason}", fresh.rule_id)
     }
-    for point in dispatch_points(action, node, marked.0, mode) {
+    for point in dispatch_points(approval.action, node, tree, mode) {
         if shield.is_shielded(point) {
             return refuse(approval, "target is under a shielded HUD region", "dispatch_shield")
         }
@@ -182,16 +194,15 @@ priv fn run_approved(
         return refuse(approval, DUPLICATE_ACTION, "duplicate_action")
     }
 
-    let driving = mode == protocol.InputMode.Drive && performs_input(action)
+    let driving = mode == protocol.InputMode.Drive && performs_input(approval.action)
     if driving { EventSink.emit(protocol.SessionEvent.DriveStateChanged { run_id: approval.run_id.clone(), driving: true }) }
     let exec_ns = std.sys.Clock.now()
     let steering = SteeringQueue.new()
     defer { SteeringQueue.close(move steering) }
-    let journal = ActionJournal.new()
-    defer { ActionJournal.close(move journal) }
     let interrupted = false
     let batch_done: Option<str> = .None
-    let outcome = dispatch_checked(step, action, node, tree, marked.0, mode, kill_switch, shield, steering, journal, mut interrupted, mut batch_done, mut approval.receipts)
+    let post_tree: Option<protocol.UiTreeSnapshot> = Option.None
+    let outcome = dispatch_checked(step, approval.action, node, tree, mode, kill_switch, shield, steering, journal, false, mut interrupted, mut batch_done, mut receipts, mut post_tree)
     let exec_us = micros_since(exec_ns)
     if driving { EventSink.emit(protocol.SessionEvent.DriveStateChanged { run_id: approval.run_id.clone(), driving: false }) }
     if kill_switch.is_tripped() { return killed(step + 1) }
@@ -216,21 +227,47 @@ priv fn run_approved(
 }
 
 priv fn run_approved_leased(
-    mut approval: PendingApproval,
+    approval: PendingApproval,
+    mut receipts: Vec<protocol.StepReceipt>,
     locks: execution.DisplayLockTable,
     kill_switch: safety.KillSwitch,
     shield: DispatchShield,
+    journal: ActionJournal,
 ) -> Ending needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
     let step = approval.step_index
     if kill_switch.is_tripped() { return block(approval, move killed(step), "kill_switch") }
-    let observed: Option<u32> = try { .Some(execution.OsBackend.observe_tree()?.display.id) } catch { _ => .None }
-    let .Some(display_id) = observed else { return invalidate(mut approval, "") }
+    let initial = try {
+        execution.OsBackend.observe_tree()?
+    } catch {
+        _ => return invalidate(approval, mut receipts, ""),
+    }
+    let display_id = initial.display.id
     if lease_conflict(locks, display_id, approval.run_id) is .Some(message) {
         return block(approval, failed(message, step), "display_lease")
     }
-    let result = run_approved(mut approval, .Drive, kill_switch, shield)
+    let pre_observed: Option<protocol.UiTreeSnapshot> = Option.Some(move initial)
+    let result = run_approved(approval, mut receipts, .Drive, kill_switch, shield, journal, mut pre_observed)
     let _ = locks.release(display_id, approval.run_id)
     result
+}
+
+pub fn execute_approved_with_journal(
+    approval: PendingApproval,
+    mode: protocol.InputMode,
+    locks: execution.DisplayLockTable,
+    kill_switch: safety.KillSwitch,
+    shield: DispatchShield,
+    journal: ActionJournal,
+) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    let receipts = approval.receipts.clone()
+    let result = if execution.DisplayLockTable.requires_lease(mode) {
+        run_approved_leased(approval, mut receipts, locks, kill_switch, shield, journal)
+    } else {
+        let no_tree: Option<protocol.UiTreeSnapshot> = Option.None
+        run_approved(approval, mut receipts, mode, kill_switch, shield, journal, mut no_tree)
+    }
+    finish(approval, move receipts, mode, result, started_ns)
 }
 
 pub fn execute_approved(
@@ -240,18 +277,13 @@ pub fn execute_approved(
     kill_switch: safety.KillSwitch,
     shield: DispatchShield,
 ) -> protocol.TaskRunStatus needs { execution.OsBackend, execution.SurfacePolicy, execution.LatchStore, execution.ReceiptSink, execution.SecretFiller, execution.BrowserExecutor, execution.ShellExecutor, execution.PeerAgentBus, EventSink, std.sys.Clock } {
-    let started_ns = std.sys.Clock.now()
-    let pending = approval.clone()
-    let result = if execution.DisplayLockTable.requires_lease(mode) {
-        run_approved_leased(mut pending, locks, kill_switch, shield)
-    } else {
-        run_approved(mut pending, mode, kill_switch, shield)
-    }
-    finish(pending, mode, result, started_ns)
+    let journal = ActionJournal.new()
+    defer { ActionJournal.close(move journal) }
+    execute_approved_with_journal(approval, mode, locks, kill_switch, shield, journal)
 }
 
 pub fn reject_approval(approval: PendingApproval) -> protocol.TaskRunStatus needs { execution.ReceiptSink, EventSink, std.sys.Clock } {
     let started_ns = std.sys.Clock.now()
     let result = block(approval, ending(.Cancelled, .UserCancelled, "approval rejected", approval.step_index), "rejected")
-    finish(approval, .Drive, result, started_ns)
+    finish(approval, approval.receipts.clone(), .Drive, result, started_ns)
 }

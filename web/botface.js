@@ -3052,7 +3052,7 @@ void main(){
 		if (gl) return true;
 		if (failed) return false;
 		surface = document.createElement("canvas");
-		surface.width = surface.height = 1024;
+		surface.width = surface.height = 1;
 		gl = surface.getContext("webgl2", {
 			antialias: true,
 			alpha: true,
@@ -3278,10 +3278,10 @@ void main(){
 	];
 	function drawShots(shots) {
 		if (!shots.length || !start()) return;
-		const began = performance.now(), MAX = 2048;
+		const began = performance.now(), MAX = Math.min(4096, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || 2048);
 		let batch = [], x = 0, y = 0, row = 0;
 		for (const s of [...shots].sort((a, b) => b.px - a.px)) {
-			const w = Math.min(MAX, Math.round(s.px * (s.px < 420 ? 2 : 1)));
+			const w = Math.min(MAX, Math.max(1, Math.ceil(s.px)));
 			if (x + w > MAX) {
 				x = 0;
 				y += row + 2;
@@ -3307,8 +3307,13 @@ void main(){
 	}
 	function flush(batch) {
 		if (!batch.length || !start()) return;
-		const g = gl, need = Math.max(...batch.map((b) => Math.max(b.x, b.y) + b.w));
-		if (surface.width < need) surface.width = surface.height = need > 1024 ? 2048 : 1024;
+		const g = gl;
+		const needW = Math.max(1, ...batch.map((b) => b.x + b.w));
+		const needH = Math.max(1, ...batch.map((b) => b.y + b.w));
+		if (surface.width !== needW || surface.height !== needH) {
+			surface.width = needW;
+			surface.height = needH;
+		}
 		const H = surface.height;
 		g.useProgram(prog);
 		g.enable(g.DEPTH_TEST);
@@ -3389,10 +3394,10 @@ void main(){
 			});
 		}
 		for (const { s, x, y, w } of batch) {
-			const c = s.target, d = c.canvas.width;
-			c.clearRect(0, 0, d, d);
+			const c = s.target, dw = c.canvas.width, dh = c.canvas.height;
+			c.clearRect(0, 0, dw, dh);
 			c.imageSmoothingQuality = "high";
-			c.drawImage(surface, x, y, w, w, 0, 0, d, d);
+			c.drawImage(surface, x, y, w, w, 0, 0, dw, dh);
 		}
 	}
 	let eyeTilt = 0;
@@ -3411,6 +3416,8 @@ void main(){
 		idle: "own",
 		thinking: "own",
 		done: "own",
+		happy: "own",
+		listening: "ask",
 		working: "pencil",
 		testing: "pencil",
 		waiting: "ask",
@@ -3747,7 +3754,7 @@ void main(){
 		lost = true;
 		return false;
 	}
-	const ratio = () => Math.min(2, devicePixelRatio || 1);
+	const ratio = () => window.devicePixelRatio || 1;
 	const n2 = (n) => Math.round(n * 100) / 100;
 	const circle = (x, y, rx, ry = rx) => `M${n2(x - rx)} ${n2(y)}a${n2(rx)} ${n2(ry)} 0 1 0 ${n2(2 * rx)} 0a${n2(rx)} ${n2(ry)} 0 1 0 ${n2(-2 * rx)} 0Z`;
 	function flatPieces(form, pal) {
@@ -3860,8 +3867,14 @@ void main(){
 	const byHost = new Map();
 	let raf = 0;
 	let watch = null;
-	let tree = null;
+	let resizer = null;
+	let hostVisible = true;
 	let releasing = 0;
+	const isPageVisible = () => !document.hidden && hostVisible;
+	function setVisible(v) {
+		hostVisible = Boolean(v);
+		visibility();
+	}
 	function releaseSoon() {
 		releasing ||= setTimeout(() => {
 			releasing = 0;
@@ -3921,21 +3934,10 @@ void main(){
 		systemDark[m]("change", redrawAll);
 	}
 	function visibility() {
-		if (!document.hidden) return wake();
+		if (isPageVisible()) return wake();
 		cancelAnimationFrame(raf);
 		raf = 0;
 		faces.forEach((f) => f.rest());
-	}
-	function mutated() {
-		for (const f of [...faces]) {
-			if (f.host.isConnected) f.attached = true;
-			else if (f.attached) {
-				f.destroy();
-				continue;
-			}
-			f.reveal(f.seen);
-		}
-		wake();
 	}
 	var Face = class {
 		host;
@@ -3950,6 +3952,8 @@ void main(){
 		stamp = 0;
 		last = 0;
 		dpr = 0;
+		rect = null;
+		tree = null;
 		from = null;
 		began = 0;
 		turning = 0;
@@ -3972,17 +3976,54 @@ void main(){
 					for (const e of es) byHost.get(e.target)?.reveal(e.isIntersecting);
 					wake();
 				}, { rootMargin: "80px" });
-				tree = new MutationObserver(mutated);
-				tree.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["inert", "hidden"] });
+				if (typeof ResizeObserver === "function") {
+					resizer = new ResizeObserver((es) => {
+						for (const e of es) byHost.get(e.target)?.resize(e.contentRect);
+						wake();
+					});
+				}
 			}
 			faces.add(this);
 			byHost.set(host, this);
 			watch.observe(host);
+			resizer?.observe(host);
 			this.seen = this.attached = host.isConnected;
 			this.blocked = !!host.closest("[inert],[hidden]");
+			this.observeAncestors();
 			this.track();
 			this.lay();
 			wake();
+		}
+		observeAncestors() {
+			this.tree?.disconnect();
+			if (typeof MutationObserver !== "function") return;
+			const mo = new MutationObserver(() => this.checkTree());
+			mo.observe(this.host, { attributes: true, attributeFilter: ["inert", "hidden"] });
+			let anc = this.host.parentElement;
+			while (anc) {
+				mo.observe(anc, { childList: true, attributes: true, attributeFilter: ["inert", "hidden"] });
+				anc = anc.parentElement;
+			}
+			this.tree = mo;
+		}
+		checkTree() {
+			if (this.host.isConnected) {
+				if (!this.attached) {
+					this.attached = true;
+					this.observeAncestors();
+				}
+			} else if (this.attached) {
+				this.destroy();
+				return;
+			}
+			this.reveal(this.seen);
+			wake();
+		}
+		resize(rect) {
+			if (!rect || !(rect.width > 0 || rect.height > 0)) return;
+			this.rect = { width: rect.width, height: rect.height };
+			this.lay();
+			this.dirty = true;
 		}
 		get busy() {
 			return this.from !== null || this.turning > 0;
@@ -4043,9 +4084,20 @@ void main(){
 				this.host.replaceChildren(this.canvas);
 			}
 			this.dpr = ratio();
-			const c = this.canvas, px = Math.round(size * REACH * this.dpr);
-			if (c.width !== px) c.width = c.height = px;
-			c.style.cssText = `position:absolute;pointer-events:none;width:${size * REACH}px;height:${size * REACH}px;left:${-size * (REACH - 1) / 2}px;top:${-size * (REACH - 1) / 2}px`;
+			const measured = this.rect || this.host.getBoundingClientRect();
+			const cssW = measured && measured.width > 0 ? measured.width : size;
+			const cssH = measured && measured.height > 0 ? measured.height : cssW;
+			const drawW = cssW * REACH;
+			const drawH = cssH * REACH;
+			const pxW = Math.max(1, Math.ceil(drawW * this.dpr));
+			const pxH = Math.max(1, Math.ceil(drawH * this.dpr));
+			const c = this.canvas;
+			if (c.width !== pxW || c.height !== pxH) {
+				c.width = pxW;
+				c.height = pxH;
+				this.dirty = true;
+			}
+			c.style.cssText = `position:absolute;pointer-events:none;width:${drawW}px;height:${drawH}px;left:${-(drawW - cssW) / 2}px;top:${-(drawH - cssH) / 2}px`;
 		}
 		update(n) {
 			if (this.dead) return;
@@ -4138,7 +4190,7 @@ void main(){
 				pose: p,
 				palette: pal,
 				lit: false,
-				px: this.canvas.width,
+				px: Math.max(this.canvas.width, this.canvas.height),
 				coarse: this.coarse(),
 				target: this.ctx
 			};
@@ -4185,9 +4237,12 @@ void main(){
 			if (this.dead) return;
 			this.dead = true;
 			if (this.following) follow(false);
+			this.tree?.disconnect();
+			this.tree = null;
 			faces.delete(this);
 			byHost.delete(this.host);
 			watch.unobserve(this.host);
+			resizer?.unobserve(this.host);
 			if (this.canvas) this.canvas.width = this.canvas.height = 0;
 			this.canvas = this.ctx = null;
 			this.host.replaceChildren();
@@ -4196,8 +4251,8 @@ void main(){
 			if (!faces.size) {
 				watch.disconnect();
 				watch = null;
-				tree.disconnect();
-				tree = null;
+				resizer?.disconnect();
+				resizer = null;
 				releaseSoon();
 				listen(false);
 				cancelAnimationFrame(raf);
@@ -4206,7 +4261,7 @@ void main(){
 		}
 	};
 	function wake() {
-		if (!raf && !document.hidden && [...faces].some((f) => f.visible)) raf = requestAnimationFrame(tick);
+		if (!raf && isPageVisible() && [...faces].some((f) => f.visible)) raf = requestAnimationFrame(tick);
 	}
 	function tick(now) {
 		raf = 0;
@@ -4337,11 +4392,12 @@ void main(){
 			return c;
 		},
 		stateForPhase: (phase) => Object.hasOwn(PHASE_STATE, phase) ? PHASE_STATE[phase] : "own",
+		setVisible,
 		cursorHtml,
 		redrawAll,
 		stats: () => ({
 			faces: faces.size,
-			running: [...faces].filter((f) => !document.hidden && f.running).length,
+			running: [...faces].filter((f) => isPageVisible() && f.running).length,
 			raf: raf ? 1 : 0
 		})
 	};

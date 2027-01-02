@@ -9,7 +9,13 @@
 <body>
   <main class="composer-tray" id="composer-tray">
     <section class="wf-banner" id="whisper" aria-live="polite">
-      <div class="wf-text" id="whisper-text"></div>
+      <div class="wf-row">
+        <div class="wf-text" id="whisper-text"></div>
+        <button class="undo-pill" id="btn-undo" type="button" title="방금 동작 되돌리기" aria-label="방금 동작 되돌리기" hidden>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+          <span>되돌리기</span>
+        </button>
+      </div>
       <div class="ask-actions" id="ask-actions" hidden>
         <button class="btn-yes" id="confirm-yes" type="button">네, 진행할게요</button>
         <button class="btn-no" id="confirm-no" type="button">아니요</button>
@@ -20,6 +26,53 @@
       </div>
     </section>
 
+    <div class="hud-pop hud-tools-pop" id="hud-tools-pop" role="menu" aria-label="화면 지정 및 음성" hidden>
+      <button class="pop-item" id="btn-region" type="button" title="화면 영역 드래그 지정" aria-label="화면 영역 드래그 지정" aria-pressed="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="4 3"/></svg>
+        <span>화면 영역 지정</span>
+      </button>
+      <button class="pop-item" id="btn-pick" type="button" title="화면에서 대상 지정" aria-label="화면에서 대상 지정" aria-pressed="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/></svg>
+        <span>화면 대상 지정</span>
+      </button>
+      <button class="pop-item wave-btn" id="btn-wave" type="button" title="음성 대화" aria-label="음성 대화" aria-pressed="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="9" width="2.2" height="6" rx="1.1"/><rect x="8.3" y="5" width="2.2" height="14" rx="1.1"/><rect x="12.6" y="7" width="2.2" height="10" rx="1.1"/><rect x="16.9" y="9" width="2.2" height="6" rx="1.1"/></svg>
+        <span>음성 대화</span>
+      </button>
+    </div>
+
+    <div class="hud-pop hud-prefs-pop" id="hud-prefs-pop" role="region" aria-label="화면 제어 설정" hidden>
+      <div class="prefs-head"><strong>화면 제어</strong></div>
+      <div class="prefs-row">
+        <span>커서 속도</span>
+        <div class="prefs-seg" id="prefs-speed-seg" role="group" aria-label="커서 속도">
+          <button type="button" data-speed-opt="normal" aria-pressed="true">보통</button>
+          <button type="button" data-speed-opt="fast" aria-pressed="false">빠르게</button>
+          <button type="button" data-speed-opt="instant" aria-pressed="false">즉시</button>
+        </div>
+        <button class="speed-btn" id="btn-speed" type="button" title="커서 속도: 보통" aria-label="커서 속도: 보통" data-speed="normal" hidden>1×</button>
+      </div>
+      <div class="prefs-dz">
+        <div class="dz-stage" aria-hidden="true">
+          <span class="dz-ring" id="hud-dz-ring"></span>
+          <svg class="dz-cursor" viewBox="0 0 24 24" fill="currentColor"><path d="M5 3l13 9.2-5.6 1.1-2.5 5.4z"/></svg>
+        </div>
+        <div class="dz-ctl">
+          <div class="dz-top"><strong>마우스 멈춤 거리</strong><span class="dz-val" id="hud-dz-val">64pt</span></div>
+          <div class="dz-slider">
+            <input type="range" class="dz-range" id="hud-dz-range" min="0" max="200" step="4" value="64" aria-label="마우스 멈춤 거리" />
+            <span class="dz-tick" aria-hidden="true"></span>
+            <span class="dz-tick-lbl" aria-hidden="true">기본</span>
+          </div>
+          <div class="dz-hint" id="hud-dz-hint">원 밖으로 움직이면 멈춰요.</div>
+        </div>
+      </div>
+      <div class="prefs-row">
+        <span>끝나면 원래 창으로 돌아오기</span>
+        <button type="button" class="hud-switch" id="hud-restore-focus" role="switch" aria-checked="true" aria-label="끝나면 원래 창으로 돌아오기"></button>
+      </div>
+    </div>
+
     <div class="attach-pills" id="ctx-chips" aria-label="선택 대상"></div>
 
     <form class="bar hud-bar" id="pill-form">
@@ -27,21 +80,17 @@
         <svg viewBox="0 0 24 24" width="24" height="24"><path d="M12 1 L14.5 9.5 L23 12 L14.5 14.5 L12 23 L9.5 14.5 L1 12 L9.5 9.5 Z" fill="currentColor"/></svg>
       </div>
       <input class="field-input" id="pill-input" type="text" placeholder="별채에게 메시지 보내기" aria-label="별채에게 메시지 보내기" autocomplete="off" spellcheck="false" />
-      <button class="lens-btn undo-btn" id="btn-undo" type="button" title="방금 동작 되돌리기" aria-label="방금 동작 되돌리기" hidden>
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+      <button class="bar-btn" id="btn-tools" type="button" title="영역·대상 지정 및 음성 대화" aria-label="영역·대상 지정 및 음성 대화" aria-expanded="false">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
       </button>
-      <button class="lens-btn speed-btn" id="btn-speed" type="button" title="커서 속도: 보통" aria-label="커서 속도: 보통" data-speed="normal">1×</button>
-      <button class="lens-btn" id="btn-region" type="button" title="화면 영역 드래그 지정" aria-label="화면 영역 드래그 지정" aria-pressed="false">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="4 3"/></svg>
+      <button class="bar-btn" id="btn-mic" type="button" title="마이크 (길게 눌러 음성 대화)" aria-label="마이크" aria-pressed="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
       </button>
-      <button class="lens-btn" id="btn-pick" type="button" title="화면에서 대상 지정" aria-label="화면에서 대상 지정" aria-pressed="false">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/></svg>
+      <button class="bar-btn" id="btn-prefs" type="button" title="화면 제어 설정" aria-label="화면 제어 설정" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 8h8.5M17.5 8H20M4 16h2.5M11.5 16H20"/><circle cx="15" cy="8" r="2.5"/><circle cx="9" cy="16" r="2.5"/></svg>
       </button>
-      <button class="lens-btn" id="btn-mic" type="button" title="마이크" aria-label="마이크" aria-pressed="false">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
-      </button>
-      <button class="wave-btn" id="btn-wave" type="button" title="음성 대화" aria-label="음성 대화" aria-pressed="false">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="9" width="2.2" height="6" rx="1.1"/><rect x="8.3" y="5" width="2.2" height="14" rx="1.1"/><rect x="12.6" y="7" width="2.2" height="10" rx="1.1"/><rect x="16.9" y="9" width="2.2" height="6" rx="1.1"/></svg>
+      <button class="send-btn" id="btn-send" type="submit" title="보내기" aria-label="보내기">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
       </button>
     </form>
   </main>

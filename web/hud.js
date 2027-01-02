@@ -25,7 +25,24 @@
   const speedBtn = $("btn-speed");
   const micBtn = $("btn-mic");
   const waveBtn = $("btn-wave");
+  const toolsBtn = $("btn-tools");
+  const toolsPop = $("hud-tools-pop");
+  const prefsBtn = $("btn-prefs");
+  const prefsPop = $("hud-prefs-pop");
+  const speedSeg = $("prefs-speed-seg");
+  const dzRange = $("hud-dz-range");
+  const dzRing = $("hud-dz-ring");
+  const dzVal = $("hud-dz-val");
+  const dzHint = $("hud-dz-hint");
+  const restoreFocusBtn = $("hud-restore-focus");
+  const sendBtn = $("btn-send");
   const tray = $("composer-tray");
+  let deadzonePt = 64;
+  let restoreFocus = true;
+  let toolsOpen = false;
+  let prefsOpen = false;
+  let micHoldTimer = 0;
+  let micHeld = false;
   let placeholder = input.placeholder || "별채에게 메시지 보내기";
   const speeds = [
     ["slow", "느리게", "0.5×"],
@@ -36,8 +53,9 @@
   let cursorSpeed = "normal";
   let speedChanged = false;
 
+  const faceState = (phase) => (window.BotFace?.stateForPhase ? window.BotFace.stateForPhase(phase) : phase);
   const face = window.BotFace
-    ? window.BotFace.mount($("bar-face"), { shape: "starfall", color: "#c49234", size: 36, state: "idle" })
+    ? window.BotFace.mount($("bar-face"), { shape: "starfall", color: "#c49234", size: 36, state: faceState("idle") })
     : null;
   let turn = 0;
   let generation = 0;
@@ -69,6 +87,11 @@
   let activePickMode = null;
   let pickTimer = 0;
   let hovering = false;
+  let starfallVisible = !document.hidden;
+  let windowFocused = true;
+  let contextTimer = 0;
+  let contextPoll = null;
+  let started = false;
   let cstlConnected = false;
   let bridgeSeq = 0;
   const bridgePending = new Map();
@@ -313,6 +336,37 @@
     speedBtn.title = `커서 속도: ${option[1]}`;
     speedBtn.setAttribute("aria-label", speedBtn.title);
     speedBtn.setAttribute("data-speed", speed);
+    speedSeg?.querySelectorAll?.("button[data-speed-opt]")?.forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.speedOpt === speed));
+    });
+  }
+
+  function paintDeadzone(pt) {
+    const clamped = Math.max(0, Math.min(200, Math.round(Number(pt) / 4) * 4));
+    if (!Number.isFinite(clamped)) return;
+    deadzonePt = clamped;
+    const pct = Math.round((clamped / 200) * 100);
+    const px = clamped <= 0 ? 10 : Math.round(12 + (clamped / 200) * 52);
+    if (dzRange) {
+      dzRange.value = String(clamped);
+      dzRange.style?.setProperty?.("--pct", `${pct}%`);
+    }
+    if (dzRing && dzRing.style) {
+      dzRing.style.width = `${px}px`;
+      dzRing.style.height = `${px}px`;
+      dzRing.style.opacity = clamped <= 0 ? "0.28" : "1";
+    }
+    if (dzVal) dzVal.textContent = clamped <= 0 ? "끄기 (0pt)" : `${clamped}pt`;
+    if (dzHint) dzHint.textContent = clamped <= 0 ? "클릭·Esc 두 번으로만 멈춰요." : "원 밖으로 움직이면 멈춰요.";
+  }
+
+  function closePops() {
+    toolsOpen = false;
+    prefsOpen = false;
+    if (toolsPop) toolsPop.hidden = true;
+    if (prefsPop) prefsPop.hidden = true;
+    toolsBtn?.setAttribute("aria-expanded", "false");
+    prefsBtn?.setAttribute("aria-expanded", "false");
   }
 
   async function loadSpeed() {
@@ -321,7 +375,13 @@
     if (!speedChanged) showSpeed(data?.cursor_speed ?? data?.cursorSpeed);
     const dz = data?.takeover_deadzone_pt ?? data?.takeoverDeadzonePt;
     if (typeof dz === "number" && Number.isFinite(dz)) {
+      paintDeadzone(dz);
       bridge?.postMessage({ op: "setTakeoverDeadzone", pt: dz });
+    }
+    const rf = data?.restore_focus ?? data?.restoreFocus;
+    if (typeof rf === "boolean") {
+      restoreFocus = rf;
+      restoreFocusBtn?.setAttribute("aria-checked", String(rf));
     }
   }
 
@@ -364,7 +424,7 @@
 
   function setFace(state, settleMs) {
     clearTimeout(faceTimer);
-    if (face) face.update({ state });
+    if (face) face.update({ state: faceState(state) });
     if (settleMs) faceTimer = setTimeout(() => setFace(voiceMode ? "listening" : "idle"), settleMs);
   }
 
@@ -475,19 +535,69 @@
   const finishedRuns = (events, runId) => events.filter((ev) => ev.event === "run_finished" && ev.status?.run_id === runId);
   const questionsFor = (events, runId) => events.filter((ev) => ev.event === "needs_human_input" && ev.run_id === runId);
 
+  const eventKey = (ev) => JSON.stringify(ev);
+
+  function makeEventCursor(events, keys = null) {
+    const len = events.length;
+    const last = len ? events[len - 1] : null;
+    const lastSeq = Number.isFinite(last?.seq) ? last.seq : null;
+    return {
+      list: events,
+      len,
+      first: len ? (keys ? keys[0] : eventKey(events[0])) : null,
+      last: len ? (keys ? keys[len - 1] : eventKey(last)) : null,
+      lastSeq,
+      keys,
+    };
+  }
+
+  function overlapLength(seen, next) {
+    const m = next.length;
+    const n = seen.length;
+    if (!m || !n) return 0;
+    const pi = new Int32Array(m);
+    for (let i = 1, k = 0; i < m; i += 1) {
+      while (k > 0 && next[k] !== next[i]) k = pi[k - 1];
+      if (next[k] === next[i]) k += 1;
+      pi[i] = k;
+    }
+    let q = 0;
+    for (let i = Math.max(0, n - m); i < n; i += 1) {
+      while (q > 0 && next[q] !== seen[i]) q = pi[q - 1];
+      if (next[q] === seen[i]) q += 1;
+    }
+    return q;
+  }
+
   function unseenEvents(events) {
     if (!seenEvents) return [];
-    const seen = seenEvents.map((ev) => JSON.stringify(ev));
-    const next = events.map((ev) => JSON.stringify(ev));
-    let shared = Math.min(seen.length, next.length);
-    while (shared && !seen.slice(-shared).every((ev, i) => ev === next[i])) shared -= 1;
+    const len = events.length;
+    if (!len) return [];
+    const tailSeq = events[len - 1]?.seq;
+    if (Number.isFinite(tailSeq) && seenEvents.lastSeq !== null) {
+      if (tailSeq <= seenEvents.lastSeq) return [];
+      let idx = len;
+      while (idx > 0 && Number.isFinite(events[idx - 1]?.seq) && events[idx - 1].seq > seenEvents.lastSeq) idx -= 1;
+      return events.slice(idx);
+    }
+    if (!seenEvents.len) return events;
+    const firstKey = eventKey(events[0]);
+    const lastKey = eventKey(events[len - 1]);
+    if (len === seenEvents.len && firstKey === seenEvents.first && lastKey === seenEvents.last) return [];
+    if (len > seenEvents.len && firstKey === seenEvents.first && eventKey(events[seenEvents.len - 1]) === seenEvents.last) {
+      return events.slice(seenEvents.len);
+    }
+    const seenKeys = seenEvents.keys || (seenEvents.keys = seenEvents.list.map(eventKey));
+    const nextKeys = events.map(eventKey);
+    const shared = overlapLength(seenKeys, nextKeys);
+    seenEvents = makeEventCursor(events, nextKeys);
     return events.slice(shared);
   }
 
   async function refreshEvents() {
     if (busy) return;
     const events = await api("events").catch(() => null);
-    if (!busy && Array.isArray(events)) seenEvents = events;
+    if (!busy && Array.isArray(events)) seenEvents = makeEventCursor(events);
   }
 
   async function watchDriving(send) {
@@ -500,7 +610,7 @@
       if (!live || current !== turn) return;
       if (Array.isArray(events)) {
         const change = unseenEvents(events).filter((ev) => ev.event === "drive_state_changed").pop();
-        seenEvents = events;
+        seenEvents = makeEventCursor(events, seenEvents?.list === events ? seenEvents.keys : null);
         if (change) setDriving(Boolean(change.driving));
       }
       timer = setTimeout(poll, 250);
@@ -568,8 +678,11 @@
     pickBtn.disabled = regionBtn.disabled = running;
     if (undoBtn) undoBtn.disabled = running || undoBtn.hidden;
     bridge?.postMessage({ op: "setBusy", busy: running });
-    if (!running) {
+    if (running) {
+      stopContextPoll();
+    } else {
       setDriving(false);
+      scheduleContextPoll(600);
       setTimeout(() => {
         refreshEvents();
         refreshUndo();
@@ -889,6 +1002,7 @@
     else selectedTargets.splice(index, 1);
     bridge?.postMessage({ op: "removeTarget", index });
     renderChips();
+    if (!selectedTargets.length) scheduleContextPoll(600);
   }
 
   function clearTargets() {
@@ -896,6 +1010,7 @@
     selectedTargets = [];
     bridge?.postMessage({ op: "clearTargets" });
     renderChips();
+    scheduleContextPoll(600);
   }
 
   window.__starfallTargets = (targets, preview) => {
@@ -908,6 +1023,8 @@
     regionBtn.setAttribute("aria-pressed", String(preview && regionMode));
     if (!preview) activePickMode = null;
     renderChips();
+    if (preview || selectedTargets.length) stopContextPoll();
+    else scheduleContextPoll(600);
   };
 
   function startPick(op) {
@@ -937,27 +1054,70 @@
     }, 3000);
   }
 
+  const isVisible = () => starfallVisible && !document.hidden;
+  const canPollContext = () => isVisible() && windowFocused && !busy && !picking && !selectedTargets.length && !hovering;
+
+  function stopContextPoll() {
+    clearTimeout(contextTimer);
+    contextTimer = 0;
+    contextPoll?.abort();
+    contextPoll = null;
+  }
+
+  function scheduleContextPoll(delay = 600) {
+    clearTimeout(contextTimer);
+    contextTimer = 0;
+    if (!canPollContext() || contextPoll) return;
+    contextTimer = setTimeout(pollContext, delay);
+  }
+
+  function syncVisibility() {
+    const visible = isVisible();
+    window.BotFace?.setVisible?.(visible);
+    if (!visible) {
+      stopContextPoll();
+    } else if (started && canPollContext() && !contextTimer && !contextPoll) {
+      pollContext();
+    }
+  }
+
+  window.__starfallVisible = (visible) => {
+    const next = Boolean(visible);
+    if (next) windowFocused = true;
+    if (starfallVisible === next) {
+      if (next && started && canPollContext() && !contextTimer && !contextPoll) pollContext();
+      return;
+    }
+    starfallVisible = next;
+    syncVisibility();
+  };
+
   async function pollContext() {
+    contextTimer = 0;
+    if (!seenEvents) refreshEvents();
+    if (!canPollContext() || contextPoll) return;
     const current = turn;
     let delay = 600;
-    if (!seenEvents) refreshEvents();
-    const available = () => !document.hidden && !busy && !picking && !selectedTargets.length && !hovering;
-    if (available()) {
-      let context = null;
-      try {
-        const data = await api("cursor-context");
-        const found = data.context || data;
-        if (!found.secure && !/^starfall/i.test(found.app_name || "") && targetLabel(found) !== dismissedContext) context = found;
-      } catch (err) {
-        if (err.permission || err.status === 404) delay = 5000;
-      }
-      if (available() && current === turn) {
-        const changed = (context && targetLabel(context)) !== (lastCursorContext && targetLabel(lastCursorContext));
-        lastCursorContext = context;
-        if (changed) renderChips();
-      }
+    const poll = new AbortController();
+    contextPoll = poll;
+    let context = null;
+    try {
+      const data = await api("cursor-context", undefined, poll.signal);
+      if (poll.signal.aborted) return;
+      const found = data.context || data;
+      if (!found.secure && !/^starfall/i.test(found.app_name || "") && targetLabel(found) !== dismissedContext) context = found;
+    } catch (err) {
+      if (poll.signal.aborted) return;
+      if (err.permission || err.status === 404) delay = 5000;
+    } finally {
+      if (contextPoll === poll) contextPoll = null;
     }
-    setTimeout(pollContext, delay);
+    if (canPollContext() && current === turn) {
+      const changed = (context && targetLabel(context)) !== (lastCursorContext && targetLabel(lastCursorContext));
+      lastCursorContext = context;
+      if (changed) renderChips();
+    }
+    if (canPollContext()) scheduleContextPoll(delay);
   }
 
   form.addEventListener("mousedown", (ev) => {
@@ -999,6 +1159,10 @@
       pickBtn.setAttribute("aria-pressed", "false");
       if (!busy) turn += 1;
     }
+    if (toolsOpen || prefsOpen) {
+      closePops();
+      return;
+    }
     if (picking) {
       bridge?.postMessage({ op: "restoreFocus" });
     } else if (busy || confirmId || replyId || voiceMode) {
@@ -1018,29 +1182,102 @@
   noBtn.addEventListener("click", () => approve(false));
   undoBtn?.addEventListener("click", undoLast);
   speedBtn.addEventListener("click", cycleSpeed);
-  micBtn.addEventListener("click", () => toggleVoice("mic"));
-  waveBtn.addEventListener("click", () => toggleVoice("wave"));
+  toolsBtn?.addEventListener("click", () => {
+    const open = !toolsOpen;
+    closePops();
+    toolsOpen = open;
+    if (toolsPop) toolsPop.hidden = !open;
+    toolsBtn.setAttribute("aria-expanded", String(open));
+  });
+  prefsBtn?.addEventListener("click", () => {
+    const open = !prefsOpen;
+    closePops();
+    prefsOpen = open;
+    if (prefsPop) prefsPop.hidden = !open;
+    prefsBtn.setAttribute("aria-expanded", String(open));
+    if (open) loadSpeed();
+  });
+  speedSeg?.addEventListener("click", (ev) => {
+    const btn = ev.target?.closest?.("button[data-speed-opt]");
+    if (!btn) return;
+    speedChanged = true;
+    showSpeed(btn.dataset.speedOpt);
+    api("settings", { cursor_speed: cursorSpeed }).catch(() => {});
+  });
+  dzRange?.addEventListener("input", () => paintDeadzone(dzRange.value));
+  dzRange?.addEventListener("change", () => {
+    paintDeadzone(dzRange.value);
+    bridge?.postMessage({ op: "setTakeoverDeadzone", pt: deadzonePt });
+    api("settings", { takeover_deadzone_pt: deadzonePt }).catch(() => {});
+  });
+  restoreFocusBtn?.addEventListener("click", () => {
+    restoreFocus = !restoreFocus;
+    restoreFocusBtn.setAttribute("aria-checked", String(restoreFocus));
+    api("settings", { restore_focus: restoreFocus }).catch(() => {});
+  });
+  micBtn.addEventListener("pointerdown", () => {
+    micHeld = false;
+    clearTimeout(micHoldTimer);
+    micHoldTimer = setTimeout(() => { micHeld = true; toggleVoice("wave"); }, 420);
+  });
+  const clearMicHold = () => clearTimeout(micHoldTimer);
+  micBtn.addEventListener("pointerup", clearMicHold);
+  micBtn.addEventListener("pointercancel", clearMicHold);
+  micBtn.addEventListener("click", () => {
+    if (micHeld) { micHeld = false; return; }
+    toggleVoice("mic");
+  });
+  waveBtn.addEventListener("click", () => { closePops(); toggleVoice("wave"); });
   cancelBtn.addEventListener("click", () => {
     clearAnnotations();
     stop();
   });
   resumeBtn.addEventListener("click", () => submit(true));
-  regionBtn.addEventListener("click", () => startPick("pickRegion"));
-  pickBtn.addEventListener("click", () => startPick("pickTarget"));
-  tray.addEventListener("mouseenter", () => (hovering = true));
-  tray.addEventListener("mouseleave", () => (hovering = false));
+  regionBtn.addEventListener("click", () => { closePops(); startPick("pickRegion"); });
+  pickBtn.addEventListener("click", () => { closePops(); startPick("pickTarget"); });
+  const syncSendBtn = () => {
+    if (sendBtn) sendBtn.disabled = !busy && !String(input.value || "").trim();
+  };
+  input.addEventListener("input", syncSendBtn);
+  syncSendBtn();
+  tray.addEventListener("mouseenter", () => {
+    hovering = true;
+    stopContextPoll();
+  });
+  tray.addEventListener("mouseleave", () => {
+    hovering = false;
+    scheduleContextPoll(600);
+  });
+  document.addEventListener("visibilitychange", syncVisibility);
+  window.addEventListener("focus", () => {
+    windowFocused = true;
+    if (started && canPollContext() && !contextTimer && !contextPoll) pollContext();
+  });
+  window.addEventListener("blur", () => {
+    windowFocused = false;
+    stopContextPoll();
+  });
+  window.addEventListener("mousemove", () => {
+    if (started && isVisible() && !windowFocused) windowFocused = true;
+    if (started && canPollContext() && !contextTimer && !contextPoll) pollContext();
+  });
   window.addEventListener("unload", () => {
     voiceSeq += 1;
     showVoice(null);
+    stopContextPoll();
   });
 
   window.__starfallFocus = () => {
     tray.hidden = false;
+    windowFocused = true;
     if (!picking) input.focus();
+    if (started && canPollContext() && !contextTimer && !contextPoll) pollContext();
   };
+  closePops();
   window.__starfallFocus();
   loadSpeed();
   loadAudio();
   syncConstellationLook();
+  started = true;
   pollContext();
 })();

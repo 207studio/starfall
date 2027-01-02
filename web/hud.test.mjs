@@ -21,11 +21,12 @@ function node() {
   };
 }
 
-async function hud({ chat = false, ask, observe, approve, routes = {}, secret } = {}) {
+async function hud({ chat = false, ask, observe, approve, routes = {}, secret, botFace } = {}) {
   const nodes = Object.fromEntries(Array.from(html.matchAll(/id="([\w-]+)"/g), ([, id]) => [id, node()]));
   const window = node();
   const document = { ...node(), getElementById: id => nodes[id], createElement: node };
   window.STARFALL_SECRET = secret;
+  if (botFace) window.BotFace = botFace;
   const calls = [], messages = [], timers = new Map();
   const fetch = async (url, options) => {
     const path = url.split("/").pop();
@@ -46,7 +47,7 @@ async function hud({ chat = false, ask, observe, approve, routes = {}, secret } 
   });
   await flush();
   return {
-    window, nodes, calls, messages,
+    window, document, nodes, calls, messages,
     fire(delay) {
       for (const [fn, ms] of [...timers]) if (ms === delay) { timers.delete(fn); fn(); }
     },
@@ -781,4 +782,238 @@ test("deadzone setting syncs to native bridge and undo button reverses last acti
   await flush();
   assert.equal(h.nodes["whisper-text"].textContent, "스크롤 되돌렸어요.");
   assert.equal(h.nodes["btn-undo"].hidden, true);
+});
+
+test("visibility and focus pause cursor context polling and forward visibility to BotFace", async () => {
+  const vis = [];
+  const botFace = {
+    mount: () => ({ update() {} }),
+    stateForPhase: (p) => p,
+    setVisible: (v) => vis.push(v),
+  };
+  const h = await hud({ botFace, routes: { "cursor-context": () => element } });
+  assert.equal(count(h, "cursor-context"), 1);
+  h.window.__starfallVisible(false);
+  assert.deepEqual(vis, [false]);
+  await tick(h, 600);
+  assert.equal(count(h, "cursor-context"), 1);
+  h.window.__starfallVisible(true);
+  await flush();
+  assert.deepEqual(vis, [false, true]);
+  assert.equal(count(h, "cursor-context"), 2);
+  h.window.blur();
+  await tick(h, 600);
+  assert.equal(count(h, "cursor-context"), 2);
+  h.window.mousemove();
+  await flush();
+  assert.equal(count(h, "cursor-context"), 3);
+  h.document.hidden = true;
+  h.document.visibilitychange();
+  await tick(h, 600);
+  assert.equal(count(h, "cursor-context"), 3);
+  h.document.hidden = false;
+  h.document.visibilitychange();
+  await flush();
+  assert.equal(count(h, "cursor-context"), 4);
+});
+
+test("monotonic seq events detect drive transitions cleanly across sliding windows", async () => {
+  const reply = deferred();
+  let events = [{ seq: 10, event: "drive_state_changed", driving: true }];
+  const h = await hud({ ask: () => reply.promise, routes: { events: () => events } });
+  await h.submit();
+  await tick(h, 250);
+  assert.deepEqual(running(h), []);
+  events = [{ seq: 11, event: "drive_state_changed", driving: true }];
+  await tick(h, 250);
+  assert.deepEqual(running(h), [true]);
+  events = [{ seq: 11, event: "drive_state_changed", driving: true }, { seq: 12, event: "drive_state_changed", driving: false }];
+  await tick(h, 250);
+  assert.deepEqual(running(h), [true, false]);
+  reply.resolve({ answer: "끝" });
+  await flush();
+});
+
+test("hud maps phase names through BotFace.stateForPhase", async () => {
+  const updates = [];
+  const map = { idle: "own", thinking: "own", working: "pencil", waiting: "ask", listening: "ask" };
+  const botFace = {
+    stateForPhase: (p) => map[p] ?? "own",
+    mount: (_host, opts) => {
+      updates.push(opts.state);
+      return { update(next) { if (next.state) updates.push(next.state); } };
+    },
+  };
+  const h = await hud({
+    botFace,
+    ask: () => ({ state: "running", run_id: "r" }),
+    routes: { audio: () => ({ mic_enabled: true }) },
+  });
+  await h.submit();
+  h.escape();
+  h.nodes["btn-mic"].click();
+  await flush();
+  assert.equal(updates[0], "own");
+  assert.ok(updates.includes("pencil"));
+  assert.ok(updates.includes("ask"));
+});
+
+test("botface dynamically sizes canvas via ResizeObserver, pauses RAF when hidden, and avoids subtree MutationObserver", () => {
+  const botfaceSource = readFileSync(new URL("botface.js", import.meta.url), "utf8");
+  const observedMutations = [];
+  const resizeCallbacks = [];
+  const canvases = [];
+  let rafId = 0;
+  const activeRafs = new Map();
+  const makeGl = () => ({
+    VERTEX_SHADER: 1,
+    FRAGMENT_SHADER: 2,
+    COMPILE_STATUS: 3,
+    LINK_STATUS: 4,
+    MAX_RENDERBUFFER_SIZE: 5,
+    createShader: () => ({}),
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter: () => true,
+    createProgram: () => ({}),
+    attachShader() {},
+    bindAttribLocation() {},
+    linkProgram() {},
+    getProgramParameter: () => true,
+    getUniformLocation: () => ({}),
+    getParameter: () => 2048,
+    getExtension: () => ({ loseContext() {} }),
+  });
+  const makeEl = (tag, parent = null) => ({
+    tagName: tag,
+    parentElement: parent,
+    isConnected: true,
+    style: {},
+    children: [],
+    width: 0,
+    height: 0,
+    classList: { add() {}, remove() {} },
+    setAttribute() {},
+    addEventListener() {},
+    prepend() {},
+    append(...xs) { this.children.push(...xs); },
+    replaceChildren(...xs) { this.children = xs; },
+    closest: () => null,
+    getBoundingClientRect: () => ({ width: 36, height: 36 }),
+    getContext(kind) {
+      if (kind === "2d") return { canvas: this, clearRect() {}, drawImage() {} };
+      if (kind === "webgl2") return makeGl();
+      return null;
+    },
+  });
+  const docEl = makeEl("HTML", null);
+  const body = makeEl("BODY", docEl);
+  const tray = makeEl("MAIN", body);
+  const host = makeEl("DIV", tray);
+  const matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  const windowObj = {
+    devicePixelRatio: 2,
+    matchMedia,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const documentObj = {
+    hidden: false,
+    documentElement: docEl,
+    head: makeEl("HEAD", docEl),
+    createElement(tag) {
+      const el = makeEl(tag);
+      if (tag === "canvas") canvases.push(el);
+      return el;
+    },
+    createElementNS: (_ns, tag) => makeEl(tag),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  class FakeMutationObserver {
+    observe(target, opts) { observedMutations.push({ target, opts }); }
+    disconnect() {}
+  }
+  class FakeIntersectionObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  class FakeResizeObserver {
+    constructor(cb) { resizeCallbacks.push(cb); }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  runInNewContext(botfaceSource, {
+    window: windowObj,
+    document: documentObj,
+    matchMedia,
+    devicePixelRatio: 2,
+    performance: { now: () => 0 },
+    MutationObserver: FakeMutationObserver,
+    IntersectionObserver: FakeIntersectionObserver,
+    ResizeObserver: FakeResizeObserver,
+    requestAnimationFrame(fn) { const id = ++rafId; activeRafs.set(id, fn); return id; },
+    cancelAnimationFrame(id) { activeRafs.delete(id); },
+    setTimeout,
+    clearTimeout,
+  });
+  assert.equal(windowObj.BotFace.stateForPhase("working"), "pencil");
+  assert.equal(windowObj.BotFace.stateForPhase("waiting"), "ask");
+  assert.equal(windowObj.BotFace.stateForPhase("listening"), "ask");
+  assert.equal(windowObj.BotFace.stateForPhase("idle"), "own");
+  const mounted = windowObj.BotFace.mount(host, { shape: "starfall", color: "#c49234", size: 36, state: "pencil" });
+  assert.ok(observedMutations.length > 0);
+  assert.ok(observedMutations.every((m) => !m.opts.subtree));
+  assert.ok(canvases.length >= 2);
+  assert.ok(canvases.every((c) => c.width !== 1024 && c.height !== 1024));
+  const faceCanvas = host.children[0];
+  assert.equal(faceCanvas.width, Math.ceil(36 * 1.44 * 2));
+  assert.equal(faceCanvas.height, Math.ceil(36 * 1.44 * 2));
+  assert.equal(resizeCallbacks.length, 1);
+  resizeCallbacks[0]([{ target: host, contentRect: { width: 50, height: 40 } }]);
+  assert.equal(faceCanvas.width, Math.ceil(50 * 1.44 * 2));
+  assert.equal(faceCanvas.height, Math.ceil(40 * 1.44 * 2));
+  assert.equal(activeRafs.size, 1);
+  windowObj.BotFace.setVisible(false);
+  assert.equal(activeRafs.size, 0);
+  windowObj.BotFace.setVisible(true);
+  assert.equal(activeRafs.size, 1);
+  mounted.destroy();
+});
+
+test("unified HUD tools and prefs popovers toggle, sync settings, and close on Escape", async () => {
+  const saved = [];
+  const h = await hud({
+    routes: {
+      settings: () => {
+        const last = h.calls.at(-1);
+        if (last?.method === "POST") saved.push(JSON.parse(last.body));
+        return { cursor_speed: "normal", takeover_deadzone_pt: 64, restore_focus: true };
+      },
+    },
+  });
+  assert.equal(h.nodes["hud-tools-pop"].hidden, true);
+  assert.equal(h.nodes["hud-prefs-pop"].hidden, true);
+  h.nodes["btn-tools"].click();
+  assert.equal(h.nodes["hud-tools-pop"].hidden, false);
+  assert.equal(h.nodes["btn-tools"]["aria-expanded"], "true");
+  h.escape();
+  assert.equal(h.nodes["hud-tools-pop"].hidden, true);
+  h.nodes["btn-prefs"].click();
+  await flush();
+  assert.equal(h.nodes["hud-prefs-pop"].hidden, false);
+  h.nodes["hud-dz-range"].value = "120";
+  h.nodes["hud-dz-range"].change();
+  await flush();
+  assert.equal(h.nodes["hud-dz-val"].textContent, "120pt");
+  assert.deepEqual(saved.at(-1), { takeover_deadzone_pt: 120 });
+  h.nodes["hud-restore-focus"].click();
+  await flush();
+  assert.equal(h.nodes["hud-restore-focus"]["aria-checked"], "false");
+  assert.deepEqual(saved.at(-1), { restore_focus: false });
+  h.escape();
+  assert.equal(h.nodes["hud-prefs-pop"].hidden, true);
 });

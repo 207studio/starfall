@@ -58,6 +58,7 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let url: URL
     var panel: HudPanel!
     var web: WKWebView!
+    var lastMouseDown: NSEvent?
     private var previousApp: NSRunningApplication?
     var agentBusy = false
     var agentRunning = false
@@ -196,6 +197,9 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             self?.intervene(event)
         }
         let localInput = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            if event.type == .leftMouseDown, event.window === self?.panel {
+                self?.lastMouseDown = event
+            }
             self?.intervene(event)
             return event
         }

@@ -14,6 +14,10 @@ extension HudController: WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any], let op = body["op"] as? String else { return }
         switch op {
+        case "drag":
+            if let event = lastMouseDown, NSEvent.pressedMouseButtons & 1 == 1 {
+                panel.performDrag(with: event)
+            }
         case "pickRegion", "pickTarget": beginPick()
         case "restoreFocus":
             if picker.savedSelection != nil { escapePicker() } else { restoreFocus() }

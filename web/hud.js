@@ -36,7 +36,7 @@
   let speedChanged = false;
 
   const face = window.BotFace
-    ? window.BotFace.mount($("bar-face"), { shape: "star", color: "#c49234", size: 36, state: "idle" })
+    ? window.BotFace.mount($("bar-face"), { shape: "starfall", color: "#c49234", size: 36, state: "idle" })
     : null;
   let turn = 0;
   let generation = 0;
@@ -110,7 +110,7 @@
       cstlConnected = true;
       const look = state && state.settings && state.settings.botLook;
       if (look && face) {
-        face.update({ shape: look.shape || "star", color: look.color || "#c49234" });
+        face.update({ shape: look.shape || "starfall", color: look.color || "#c49234" });
       }
       const botName = (look && look.name && look.name.trim()) || "조율자";
       const title = (look && look.title) ? `${botName} · ${look.title}에게 메시지 보내기` : `${botName}에게 메시지 보내기`;
@@ -921,6 +921,11 @@
     setTimeout(pollContext, delay);
   }
 
+  form.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0 || ev.target?.closest?.("input, button, a, textarea, select")) return;
+    ev.preventDefault();
+    bridge?.postMessage({ op: "drag" });
+  });
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     submit();

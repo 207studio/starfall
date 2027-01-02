@@ -414,3 +414,30 @@ test "steered session event roundtrips" {
     assert wire == r#"{"event":"steered","run_id":"r1","text":"save first"}"#
     assert std.json.decode<SessionEvent>(wire)? == event
 }
+
+test "all action command variants encode directly and roundtrip" {
+    let cases: Vec<(ActionCommand, str)> = [
+        (ActionCommand.Move { point: Point { x: 10, y: 20 } }, r#"{"action":"move","point":{"x":10,"y":20}}"#),
+        (ActionCommand.Paste { text: "hi", target_ref: .None }, r#"{"action":"paste","text":"hi"}"#),
+        (ActionCommand.Paste { text: "hi", target_ref: .Some("@m1") }, r#"{"action":"paste","text":"hi","target_ref":"@m1"}"#),
+        (ActionCommand.OpenApp { app_name: "Safari" }, r#"{"action":"open_app","app_name":"Safari"}"#),
+        (ActionCommand.OpenUrl { url: "https://example.com" }, r#"{"action":"open_url","url":"https://example.com"}"#),
+        (ActionCommand.Wait { ms: 250, until_text: .None }, r#"{"action":"wait","ms":250}"#),
+        (ActionCommand.Wait { ms: 500, until_text: .Some("Done") }, r#"{"action":"wait","ms":500,"until_text":"Done"}"#),
+        (ActionCommand.RunShell { command: "ls", cwd: .None }, r#"{"action":"run_shell","command":"ls"}"#),
+        (ActionCommand.RunShell { command: "ls", cwd: .Some("/tmp") }, r#"{"action":"run_shell","command":"ls","cwd":"/tmp"}"#),
+        (ActionCommand.FillSecret { request: FillRequest { slot: .Otp, domain: "a.test", target_ref: "n1", label: "2FA" } }, r#"{"action":"fill_secret","request":{"slot":"otp","domain":"a.test","target_ref":"n1","label":"2FA"}}"#),
+        (ActionCommand.AskUser { prompt: "Confirm?", reason: "risky" }, r#"{"action":"ask_user","prompt":"Confirm?","reason":"risky"}"#),
+        (ActionCommand.AgentStatus { app: .None }, r#"{"action":"agent_status"}"#),
+        (ActionCommand.AgentStatus { app: .Some("Claude") }, r#"{"action":"agent_status","app":"Claude"}"#),
+        (ActionCommand.AgentMessage { app: "Claude", session_id: .None, text: "ping", wait_reply: false }, r#"{"action":"agent_message","app":"Claude","text":"ping","wait_reply":false}"#),
+        (ActionCommand.AgentMessage { app: "Claude", session_id: .Some("s1"), text: "ping", wait_reply: true }, r#"{"action":"agent_message","app":"Claude","session_id":"s1","text":"ping","wait_reply":true}"#),
+        (ActionCommand.Done { summary: "ok" }, r#"{"action":"done","summary":"ok"}"#),
+        (ActionCommand.Abort { reason: "stop" }, r#"{"action":"abort","reason":"stop"}"#),
+    ]
+    for pair in cases {
+        let wire = std.json.encode(pair.0)
+        assert wire == pair.1
+        assert std.json.decode<ActionCommand>(wire)? == pair.0
+    }
+}

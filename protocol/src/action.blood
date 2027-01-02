@@ -272,35 +272,6 @@ priv enum ActionWire {
     },
 }
 
-priv fn action_wire(move cmd: ActionCommand) -> ActionWire {
-    match move cmd {
-        .Click { target_ref, point, button, clicks, modifiers } => .Click { target_ref, point, button, clicks, modifiers },
-        .Move { point } => .Move { point },
-        .Drag { from, to, button, modifiers } => .Drag { from, to, button, modifiers },
-        .Scroll { dx, dy, point, modifiers } => .Scroll { dx, dy, point, modifiers },
-        .TypeText { text, target_ref, submit, clear } => .TypeText { text, target_ref, submit, clear },
-        .Paste { text, target_ref } => .Paste { text, target_ref },
-        .KeyCombo { keys } => .KeyCombo { keys },
-        .KeyHold { key, down } => .KeyHold { key, down },
-        .Assert { target_ref, contains_text, expected_value, exists } => .Assert { target_ref, contains_text, expected_value, exists },
-        .OpenApp { app_name } => .OpenApp { app_name },
-        .OpenUrl { url } => .OpenUrl { url },
-        .BrowserClick { selector } => .BrowserClick { selector },
-        .BrowserType { selector, text } => .BrowserType { selector, text },
-        .BrowserRead { selector } => .BrowserRead { selector },
-        .Wait { ms, until_text } => .Wait { ms, until_text },
-        .RunShell { command, cwd } => .RunShell { command, cwd },
-        .FillSecret { request } => .FillSecret { request },
-        .AskUser { prompt, reason } => .AskUser { prompt, reason },
-        .AgentStatus { app } => .AgentStatus { app },
-        .AgentMessage { app, session_id, text, wait_reply } => .AgentMessage { app, session_id, text, wait_reply },
-        .Done { summary } => .Done { summary },
-        .Abort { reason } => .Abort { reason },
-        .Annotate { items, ttl_ms } => .Annotate { items, ttl_ms },
-        .Batch { actions } => .Batch { actions },
-    }
-}
-
 priv fn action_command(move wire: ActionWire) -> ActionCommand {
     match move wire {
         .Click { target_ref, point, button, clicks, modifiers } => .Click { target_ref, point, button, clicks, modifiers },
@@ -330,15 +301,187 @@ priv fn action_command(move wire: ActionWire) -> ActionCommand {
     }
 }
 
+priv fn put_opt_str(prefix: str, opt: Option<str>, mut out: [u8], mut at: u64) {
+    if opt is .Some(v) {
+        std.json.put(mut out, mut at, prefix)
+        std.Json.to_json(v, mut out, mut at)
+    }
+}
+
+priv fn put_opt_point(prefix: str, opt: Option<Point>, mut out: [u8], mut at: u64) {
+    if opt is .Some(v) {
+        std.json.put(mut out, mut at, prefix)
+        std.Json.to_json(v, mut out, mut at)
+    }
+}
+
 impl std.Json for ActionCommand {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        if x is .Batch { actions } {
-            std.json.put(mut out, mut at, r#"{"action":"batch","actions":"#)
-            std.Json.to_json(actions, mut out, mut at)
-            std.json.put(mut out, mut at, "}")
-            return
+        match x {
+            .Click { target_ref, point, button, clicks, modifiers } => {
+                std.json.put(mut out, mut at, r#"{"action":"click""#)
+                put_opt_str(r#","target_ref":"#, target_ref, mut out, mut at)
+                put_opt_point(r#","point":"#, point, mut out, mut at)
+                std.json.put(mut out, mut at, r#","button":"#)
+                std.Json.to_json(button, mut out, mut at)
+                std.json.put(mut out, mut at, r#","clicks":"#)
+                std.Json.to_json(clicks, mut out, mut at)
+                std.json.put(mut out, mut at, r#","modifiers":"#)
+                std.Json.to_json(modifiers, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Move { point } => {
+                std.json.put(mut out, mut at, r#"{"action":"move","point":"#)
+                std.Json.to_json(point, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Drag { from, to, button, modifiers } => {
+                std.json.put(mut out, mut at, r#"{"action":"drag","from":"#)
+                std.Json.to_json(from, mut out, mut at)
+                std.json.put(mut out, mut at, r#","to":"#)
+                std.Json.to_json(to, mut out, mut at)
+                std.json.put(mut out, mut at, r#","button":"#)
+                std.Json.to_json(button, mut out, mut at)
+                std.json.put(mut out, mut at, r#","modifiers":"#)
+                std.Json.to_json(modifiers, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Scroll { dx, dy, point, modifiers } => {
+                std.json.put(mut out, mut at, r#"{"action":"scroll","dx":"#)
+                std.Json.to_json(dx, mut out, mut at)
+                std.json.put(mut out, mut at, r#","dy":"#)
+                std.Json.to_json(dy, mut out, mut at)
+                put_opt_point(r#","point":"#, point, mut out, mut at)
+                std.json.put(mut out, mut at, r#","modifiers":"#)
+                std.Json.to_json(modifiers, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .TypeText { text, target_ref, submit, clear } => {
+                std.json.put(mut out, mut at, r#"{"action":"type_text","text":"#)
+                std.Json.to_json(text, mut out, mut at)
+                put_opt_str(r#","target_ref":"#, target_ref, mut out, mut at)
+                std.json.put(mut out, mut at, r#","submit":"#)
+                std.Json.to_json(submit, mut out, mut at)
+                std.json.put(mut out, mut at, r#","clear":"#)
+                std.Json.to_json(clear, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Paste { text, target_ref } => {
+                std.json.put(mut out, mut at, r#"{"action":"paste","text":"#)
+                std.Json.to_json(text, mut out, mut at)
+                put_opt_str(r#","target_ref":"#, target_ref, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .KeyCombo { keys } => {
+                std.json.put(mut out, mut at, r#"{"action":"key_combo","keys":"#)
+                std.Json.to_json(keys, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .KeyHold { key, down } => {
+                std.json.put(mut out, mut at, r#"{"action":"key_hold","key":"#)
+                std.Json.to_json(key, mut out, mut at)
+                std.json.put(mut out, mut at, r#","down":"#)
+                std.Json.to_json(down, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Assert { target_ref, contains_text, expected_value, exists } => {
+                std.json.put(mut out, mut at, r#"{"action":"assert""#)
+                put_opt_str(r#","target_ref":"#, target_ref, mut out, mut at)
+                put_opt_str(r#","contains_text":"#, contains_text, mut out, mut at)
+                put_opt_str(r#","expected_value":"#, expected_value, mut out, mut at)
+                std.json.put(mut out, mut at, r#","exists":"#)
+                std.Json.to_json(exists, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .OpenApp { app_name } => {
+                std.json.put(mut out, mut at, r#"{"action":"open_app","app_name":"#)
+                std.Json.to_json(app_name, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .OpenUrl { url } => {
+                std.json.put(mut out, mut at, r#"{"action":"open_url","url":"#)
+                std.Json.to_json(url, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .BrowserClick { selector } => {
+                std.json.put(mut out, mut at, r#"{"action":"browser_click","selector":"#)
+                std.Json.to_json(selector, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .BrowserType { selector, text } => {
+                std.json.put(mut out, mut at, r#"{"action":"browser_type","selector":"#)
+                std.Json.to_json(selector, mut out, mut at)
+                std.json.put(mut out, mut at, r#","text":"#)
+                std.Json.to_json(text, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .BrowserRead { selector } => {
+                std.json.put(mut out, mut at, r#"{"action":"browser_read","selector":"#)
+                std.Json.to_json(selector, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Wait { ms, until_text } => {
+                std.json.put(mut out, mut at, r#"{"action":"wait","ms":"#)
+                std.Json.to_json(ms, mut out, mut at)
+                put_opt_str(r#","until_text":"#, until_text, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .RunShell { command, cwd } => {
+                std.json.put(mut out, mut at, r#"{"action":"run_shell","command":"#)
+                std.Json.to_json(command, mut out, mut at)
+                put_opt_str(r#","cwd":"#, cwd, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .FillSecret { request } => {
+                std.json.put(mut out, mut at, r#"{"action":"fill_secret","request":"#)
+                std.Json.to_json(request, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .AskUser { prompt, reason } => {
+                std.json.put(mut out, mut at, r#"{"action":"ask_user","prompt":"#)
+                std.Json.to_json(prompt, mut out, mut at)
+                std.json.put(mut out, mut at, r#","reason":"#)
+                std.Json.to_json(reason, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .AgentStatus { app } => {
+                std.json.put(mut out, mut at, r#"{"action":"agent_status""#)
+                put_opt_str(r#","app":"#, app, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .AgentMessage { app, session_id, text, wait_reply } => {
+                std.json.put(mut out, mut at, r#"{"action":"agent_message","app":"#)
+                std.Json.to_json(app, mut out, mut at)
+                put_opt_str(r#","session_id":"#, session_id, mut out, mut at)
+                std.json.put(mut out, mut at, r#","text":"#)
+                std.Json.to_json(text, mut out, mut at)
+                std.json.put(mut out, mut at, r#","wait_reply":"#)
+                std.Json.to_json(wait_reply, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Done { summary } => {
+                std.json.put(mut out, mut at, r#"{"action":"done","summary":"#)
+                std.Json.to_json(summary, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Abort { reason } => {
+                std.json.put(mut out, mut at, r#"{"action":"abort","reason":"#)
+                std.Json.to_json(reason, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Annotate { items, ttl_ms } => {
+                std.json.put(mut out, mut at, r#"{"action":"annotate","items":"#)
+                std.Json.to_json(items, mut out, mut at)
+                std.json.put(mut out, mut at, r#","ttl_ms":"#)
+                std.Json.to_json(ttl_ms, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
+            .Batch { actions } => {
+                std.json.put(mut out, mut at, r#"{"action":"batch","actions":"#)
+                std.Json.to_json(actions, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+            },
         }
-        std.Json.to_json(action_wire(x.clone()), mut out, mut at)
     }
 
     fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {

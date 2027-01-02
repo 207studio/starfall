@@ -105,32 +105,33 @@ pub fn evaluate_batch(actions: Vec<protocol.ActionCommand>, nodes: Vec<Option<pr
 }
 
 pub fn evaluate(cmd: protocol.ActionCommand, target: Option<protocol.UiNode>, kill_tripped: bool) -> protocol.SafetyVerdict {
-    let effect = if cmd is .Batch { .. } { protocol.EffectClass.ReadOnly } else { classify_effect(cmd, target) }
     if kill_tripped {
-        return deny(effect, "kill_switch", "Kill switch is tripped")
+        return deny(.ReadOnly, "kill_switch", "Kill switch is tripped")
     }
     match cmd {
-        .Annotate { .. } => allow(effect, "read_only", "Screen annotation"),
+        .Annotate { .. } => allow(.ReadOnly, "read_only", "Screen annotation"),
         .Batch { actions } => {
             let nodes: Vec<Option<protocol.UiNode>> = []
             if !actions.is_empty() {
                 nodes.push(target.clone())
             }
-            evaluate_batch(actions, nodes, kill_tripped)
+            evaluate_batch(actions, nodes, false)
         },
         .RunShell { command, .. } => {
             if is_destructive_shell(command) {
-                deny(effect, "destructive_shell", "Destructive shell command")
+                deny(.Irreversible, "destructive_shell", "Destructive shell command")
             } else {
-                confirm(effect, "shell_command", "Confirm shell command")
+                confirm(.ExternalSideEffect, "shell_command", "Confirm shell command")
             }
         },
-        .TypeText { text, target_ref, .. } => evaluate_input(effect, text, target_ref, target),
-        .Paste { text, target_ref } => evaluate_input(effect, text, target_ref, target),
+        .TypeText { text, target_ref, submit, .. } => evaluate_input(text, target_ref, target, submit),
+        .Paste { text, target_ref } => evaluate_input(text, target_ref, target, false),
         .Click { target_ref, point, .. } => {
+            let irrev = targets_irreversible(target)
+            let effect = if irrev { protocol.EffectClass.Irreversible } else { protocol.EffectClass.ReversibleUi }
             if is_stale(target_ref, target) {
                 deny(effect, "stale_target", "Target does not match the resolved node")
-            } else if targets_irreversible(target) {
+            } else if irrev {
                 irreversible()
             } else if !covers(target, point) {
                 confirm(effect, "unresolved_target", "Confirm click on an unresolved target")
@@ -142,85 +143,103 @@ pub fn evaluate(cmd: protocol.ActionCommand, target: Option<protocol.UiNode>, ki
             if targets_irreversible(target) {
                 irreversible()
             } else if !covers(target, .Some(from)) {
-                confirm(effect, "unresolved_target", "Confirm drag from an unresolved target")
+                confirm(.ReversibleUi, "unresolved_target", "Confirm drag from an unresolved target")
             } else {
-                allow(effect, "ui_action", "Drag from a resolved target")
+                allow(.ReversibleUi, "ui_action", "Drag from a resolved target")
             }
         },
-        .KeyCombo { keys } => evaluate_combo(effect, keys, target),
+        .KeyCombo { keys } => evaluate_combo(keys, target),
         .KeyHold { key, down } => {
             if !down {
-                allow(effect, "key_release", "Key release")
+                allow(.ReversibleUi, "key_release", "Key release")
             } else if is_secure(target) {
-                deny(effect, "secure_field_input", "Key hold aimed at a secure field is blocked")
+                deny(.CredentialAccess, "secure_field_input", "Key hold aimed at a secure field is blocked")
             } else if targets_irreversible(target) {
                 irreversible()
             } else if is_privileged_hold_key(key) {
-                confirm(effect, "key_hold_privileged", "Confirm holding a privileged or submit key")
+                confirm(.StateMutating, "key_hold_privileged", "Confirm holding a privileged or submit key")
             } else {
-                allow(effect, "key_hold", "Key hold")
+                allow(.ReversibleUi, "key_hold", "Key hold")
             }
         },
-        .Assert { .. } => allow(effect, "read_only", "Assert screen state"),
-        .OpenUrl { url } => evaluate_url(effect, url),
+        .Assert { .. } => allow(.ReadOnly, "read_only", "Assert screen state"),
+        .OpenUrl { url } => evaluate_url(.ExternalSideEffect, url),
         .BrowserRead { selector } => {
             if selector.trim().is_empty() {
-                deny(effect, "invalid_selector", "Browser selector is required")
+                deny(.ReadOnly, "invalid_selector", "Browser selector is required")
             } else if is_secure_selector(selector) {
-                deny(effect, "secure_field_input", "Reading a secure browser field is blocked")
+                deny(.CredentialAccess, "secure_field_input", "Reading a secure browser field is blocked")
             } else {
-                allow(effect, "read_only", "Read browser element")
+                allow(.ReadOnly, "read_only", "Read browser element")
             }
         },
         .BrowserClick { selector } => {
             if selector.trim().is_empty() {
-                deny(effect, "invalid_selector", "Browser selector is required")
+                deny(.ReversibleUi, "invalid_selector", "Browser selector is required")
             } else if is_irreversible_selector(selector) {
                 irreversible()
             } else {
-                allow(effect, "browser_action", "Browser click")
+                allow(.ReversibleUi, "browser_action", "Browser click")
             }
         },
         .BrowserType { selector, text } => {
             if selector.trim().is_empty() {
+                let effect = if is_destructive_shell(text) { protocol.EffectClass.Irreversible } else { protocol.EffectClass.ReversibleUi }
                 deny(effect, "invalid_selector", "Browser selector is required")
             } else if is_secure_selector(selector) {
-                deny(effect, "secure_field_input", "Typing into a secure browser field is blocked")
+                deny(.CredentialAccess, "secure_field_input", "Typing into a secure browser field is blocked")
             } else if is_destructive_shell(text) {
-                confirm(effect, "destructive_text", "Confirm text that contains a destructive command")
+                confirm(.Irreversible, "destructive_text", "Confirm text that contains a destructive command")
             } else {
-                allow(effect, "browser_input", "Browser text input")
+                allow(.ReversibleUi, "browser_input", "Browser text input")
             }
         },
         .FillSecret { request } => {
             if request.domain.trim().is_empty() || request.target_ref.trim().is_empty() {
-                deny(effect, "fill_secret_invalid", "Secret fill needs a domain and a target")
+                deny(.CredentialAccess, "fill_secret_invalid", "Secret fill needs a domain and a target")
             } else {
-                confirm(effect, "fill_secret", "Confirm credential fill")
+                confirm(.CredentialAccess, "fill_secret", "Confirm credential fill")
             }
         },
-        .AgentMessage { .. } => confirm(effect, "agent_message", "Confirm message to another agent"),
-        .OpenApp { .. } => allow(effect, "open_app", "Open application"),
-        .Move { .. } => allow(effect, "navigation", "Pointer movement"),
-        .Scroll { .. } => allow(effect, "navigation", "Scroll"),
-        .Wait { .. } => allow(effect, "read_only", "Wait"),
-        .AskUser { .. } => allow(effect, "read_only", "Ask the user"),
-        .AgentStatus { .. } => allow(effect, "read_only", "Agent status"),
-        .Done { .. } => allow(effect, "read_only", "Done"),
-        .Abort { .. } => allow(effect, "read_only", "Abort"),
+        .AgentMessage { .. } => confirm(.ExternalSideEffect, "agent_message", "Confirm message to another agent"),
+        .OpenApp { .. } => allow(.ReversibleUi, "open_app", "Open application"),
+        .Move { .. } => allow(.ReversibleUi, "navigation", "Pointer movement"),
+        .Scroll { .. } => allow(.ReversibleUi, "navigation", "Scroll"),
+        .Wait { .. } => allow(.ReadOnly, "read_only", "Wait"),
+        .AskUser { .. } => allow(.ReadOnly, "read_only", "Ask the user"),
+        .AgentStatus { .. } => allow(.ReadOnly, "read_only", "Agent status"),
+        .Done { .. } => allow(.ReadOnly, "read_only", "Done"),
+        .Abort { .. } => allow(.ReadOnly, "read_only", "Abort"),
     }
 }
 
-pub fn redact_snapshot(snap: protocol.UiTreeSnapshot) -> (protocol.UiTreeSnapshot, Vec<protocol.Rect>) {
-    let out = snap.clone()
+pub fn has_secure_nodes(snap: protocol.UiTreeSnapshot) -> bool {
+    for node in snap.nodes {
+        if node.secure {
+            return true
+        }
+    }
+    false
+}
+
+pub fn redact_snapshot_in_place(mut snap: protocol.UiTreeSnapshot) -> Vec<protocol.Rect> {
     let rects: Vec<protocol.Rect> = []
-    for node in mut out.nodes {
+    for node in mut snap.nodes {
         if node.secure {
             node.value = .None
             node.title = "[redacted]"
             rects.push(node.bounds)
         }
     }
+    rects
+}
+
+pub fn redact_snapshot(snap: protocol.UiTreeSnapshot) -> (protocol.UiTreeSnapshot, Vec<protocol.Rect>) {
+    if !has_secure_nodes(snap) {
+        return (snap.clone(), [])
+    }
+    let out = snap.clone()
+    let rects = redact_snapshot_in_place(mut out)
     (out, rects)
 }
 
@@ -303,24 +322,38 @@ fn input_effect(text: str, target: Option<protocol.UiNode>, submit: bool) -> pro
     }
 }
 
-fn evaluate_input(effect: protocol.EffectClass, text: str, target_ref: Option<str>, target: Option<protocol.UiNode>) -> protocol.SafetyVerdict {
+fn evaluate_input(text: str, target_ref: Option<str>, target: Option<protocol.UiNode>, submit: bool) -> protocol.SafetyVerdict {
     if is_secure(target) {
-        return deny(effect, "secure_field_input", "Typing into a secure field is blocked")
+        return deny(.CredentialAccess, "secure_field_input", "Typing into a secure field is blocked")
     }
-    if is_stale(target_ref, target) {
-        return deny(effect, "stale_target", "Target does not match the resolved node")
-    }
-    if is_destructive_shell(text) {
-        if target.is_none() || is_terminal(target) {
-            return deny(effect, "destructive_shell", "Destructive text aimed at a terminal or unknown target")
+    let destructive = is_destructive_shell(text)
+    let stale = is_stale(target_ref, target)
+    if destructive {
+        if stale {
+            return deny(.Irreversible, "stale_target", "Target does not match the resolved node")
         }
-        return confirm(effect, "destructive_text", "Confirm text that contains a destructive command")
+        if target.is_none() || is_terminal(target) {
+            return deny(.Irreversible, "destructive_shell", "Destructive text aimed at a terminal or unknown target")
+        }
+        return confirm(.Irreversible, "destructive_text", "Confirm text that contains a destructive command")
     }
     if targets_irreversible(target) {
-        irreversible()
+        if stale {
+            return deny(.Irreversible, "stale_target", "Target does not match the resolved node")
+        }
+        return irreversible()
+    }
+    let terminal = is_terminal(target)
+    let effect = if submit || terminal {
+        protocol.EffectClass.StateMutating
+    } else {
+        protocol.EffectClass.ReversibleUi
+    }
+    if stale {
+        deny(effect, "stale_target", "Target does not match the resolved node")
     } else if target.is_none() {
         confirm(effect, "unresolved_target", "Confirm input into an unresolved target")
-    } else if is_terminal(target) {
+    } else if terminal {
         confirm(effect, "terminal_input", "Confirm terminal input")
     } else {
         allow(effect, "ui_input", "Text input")
@@ -396,26 +429,29 @@ fn combo_effect(keys: Vec<str>, target: Option<protocol.UiNode>) -> protocol.Eff
     }
 }
 
-fn evaluate_combo(effect: protocol.EffectClass, keys: Vec<str>, target: Option<protocol.UiNode>) -> protocol.SafetyVerdict {
+fn evaluate_combo(keys: Vec<str>, target: Option<protocol.UiNode>) -> protocol.SafetyVerdict {
     let kind = combo_kind(keys)
     if is_secure(target) && !(kind is .Navigation) {
-        return deny(effect, "secure_field_input", "Keys aimed at a secure field are blocked")
+        return deny(.CredentialAccess, "secure_field_input", "Keys aimed at a secure field are blocked")
     }
     match kind {
-        .Navigation => allow(effect, "navigation", "Navigation key"),
-        .Benign => allow(effect, "ui_shortcut", "Benign shortcut"),
-        .Paste => confirm(effect, "clipboard_paste", "Confirm clipboard paste"),
+        .Navigation => allow(.ReversibleUi, "navigation", "Navigation key"),
+        .Benign => allow(.ReversibleUi, "ui_shortcut", "Benign shortcut"),
+        .Paste => {
+            let effect = if targets_irreversible(target) { protocol.EffectClass.Irreversible } else { protocol.EffectClass.StateMutating }
+            confirm(effect, "clipboard_paste", "Confirm clipboard paste")
+        },
         .Activate => {
             if targets_irreversible(target) {
                 irreversible()
             } else if target.is_none() {
-                confirm(effect, "unresolved_target", "Confirm activation of an unresolved target")
+                confirm(.StateMutating, "unresolved_target", "Confirm activation of an unresolved target")
             } else {
-                allow(effect, "ui_action", "Activate a resolved target")
+                allow(.StateMutating, "ui_action", "Activate a resolved target")
             }
         },
-        .System => confirm(effect, "system_shortcut", "Confirm system shortcut"),
-        .Other => confirm(effect, "unknown_shortcut", "Confirm unrecognized shortcut"),
+        .System => confirm(.Irreversible, "system_shortcut", "Confirm system shortcut"),
+        .Other => confirm(.StateMutating, "unknown_shortcut", "Confirm unrecognized shortcut"),
     }
 }
 
@@ -431,25 +467,40 @@ fn evaluate_url(effect: protocol.EffectClass, url: str) -> protocol.SafetyVerdic
 }
 
 pub fn high_impact(action: protocol.ActionCommand, node: Option<protocol.UiNode>) -> bool {
-    if action is .Annotate { .. } { return false }
-    if action is .Batch { actions } {
-        for i in 0..actions.len() {
-            let sub_node: Option<protocol.UiNode> = if i == 0 { node.clone() } else { .None }
-            if high_impact(actions[i], sub_node) { return true }
-        }
-        return false
-    }
-    if action is .TypeText { submit, .. } { if submit { return true } }
-    if action is .KeyCombo { keys } {
-        for key in keys {
+    match action {
+        .Annotate { .. } => false,
+        .Batch { actions } => {
+            for i in 0..actions.len() {
+                let sub_node: Option<protocol.UiNode> = if i == 0 { node.clone() } else { .None }
+                if high_impact(actions[i], sub_node) { return true }
+            }
+            false
+        },
+        .RunShell { .. } | .OpenUrl { .. } | .AgentMessage { .. } => true,
+        .TypeText { text, submit, .. } => {
+            if submit { return true }
+            if targets_irreversible(node) { return true }
+            !is_secure(node) && is_destructive_shell(text)
+        },
+        .Paste { text, .. } => {
+            if targets_irreversible(node) { return true }
+            !is_secure(node) && is_destructive_shell(text)
+        },
+        .KeyCombo { keys } => {
+            for key in keys {
+                let label = lower(key)
+                if label == "enter" || label == "return" || is_irreversible_label(label) { return true }
+            }
+            if targets_irreversible(node) { return true }
+            !is_secure(node) && (combo_kind(keys) is .System)
+        },
+        .KeyHold { key, .. } => {
             let label = lower(key)
             if label == "enter" || label == "return" || is_irreversible_label(label) { return true }
-        }
+            targets_irreversible(node)
+        },
+        .BrowserClick { selector } => targets_irreversible(node) || is_irreversible_selector(selector),
+        .BrowserType { selector, text } => targets_irreversible(node) || (!is_secure_selector(selector) && is_destructive_shell(text)),
+        .Click { .. } | .Drag { .. } | .FillSecret { .. } | .Assert { .. } | .BrowserRead { .. } | .OpenApp { .. } | .Move { .. } | .Scroll { .. } | .Wait { .. } | .AskUser { .. } | .AgentStatus { .. } | .Done { .. } | .Abort { .. } => targets_irreversible(node),
     }
-    if action is .KeyHold { key, .. } {
-        let label = lower(key)
-        if label == "enter" || label == "return" || is_irreversible_label(label) { return true }
-    }
-    let effect = classify_effect(action, node)
-    targets_irreversible(node) || effect == .Irreversible || effect == .ExternalSideEffect
 }

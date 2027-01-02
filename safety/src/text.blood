@@ -1,7 +1,7 @@
 namespace safety
 
 fn lower(text: str) -> str {
-    let out = ""
+    let out = std.text.with_capacity(text.len())
     for c in text.chars() {
         if c == 0x200Bu32 || c == 0xFEFFu32 {
             continue
@@ -18,17 +18,28 @@ fn lower(text: str) -> str {
 }
 
 fn words(text: str) -> Vec<str> {
-    let spaced = ""
-    for c in lower(text).chars() {
-        let digit = c >= 48u32 && c <= 57u32
-        let letter = c >= 97u32 && c <= 122u32
-        if digit || letter || c >= 128u32 {
-            std.text.push_char(mut spaced, c)
-        } else {
-            spaced.push(" ")
+    let out: Vec<str> = []
+    let cur = ""
+    for c in text.chars() {
+        if c == 0x200Bu32 || c == 0xFEFFu32 {
+            continue
+        }
+        if c == 9u32 || c == 0xA0u32 || c == 0x3000u32 {
+            if !cur.is_empty() {
+                out.push(std.mem.replace(mut cur, ""))
+            }
+        } else if c >= 65u32 && c <= 90u32 {
+            std.text.push_char(mut cur, std.text.Char(c + 32u32))
+        } else if (c >= 48u32 && c <= 57u32) || (c >= 97u32 && c <= 122u32) || c >= 128u32 {
+            std.text.push_char(mut cur, c)
+        } else if !cur.is_empty() {
+            out.push(std.mem.replace(mut cur, ""))
         }
     }
-    fields(spaced)
+    if !cur.is_empty() {
+        out.push(move cur)
+    }
+    out
 }
 
 fn fields(text: str) -> Vec<str> {
@@ -41,15 +52,90 @@ fn fields(text: str) -> Vec<str> {
     out
 }
 
+fn has_non_ascii(text: str) -> bool {
+    for i in 0u64..text.len() {
+        if text.byte(i) >= 128u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn is_irreversible_root(root: str) -> bool {
+    match root {
+        "send" | "submit" | "confirm" | "delete" | "purge" | "transfer" | "wire" | "pay"
+        | "purchase" | "checkout" | "order" | "unsubscribe" | "revoke" | "publish"
+        | "deploy" | "deactivate" | "withdraw" | "approve" => true,
+        _ => false,
+    }
+}
+
+fn is_irreversible_word(w: str) -> bool {
+    if is_irreversible_root(w) {
+        return true
+    }
+    let n = w.len()
+    if n > 5u64 && w.ends_with("ments") && is_irreversible_root(w[0u64..n - 5u64]) {
+        return true
+    }
+    if n > 4u64 && w.ends_with("ment") && is_irreversible_root(w[0u64..n - 4u64]) {
+        return true
+    }
+    if n > 3u64 && w.ends_with("ing") && is_irreversible_root(w[0u64..n - 3u64]) {
+        return true
+    }
+    if n > 2u64 && w.ends_with("ed") && is_irreversible_root(w[0u64..n - 2u64]) {
+        return true
+    }
+    if n > 1u64 && (w.ends_with("s") || w.ends_with("d")) && is_irreversible_root(w[0u64..n - 1u64]) {
+        return true
+    }
+    false
+}
+
+fn matches_word_with_suffix(w: str, root: str) -> bool {
+    if w == root {
+        return true
+    }
+    let rlen = root.len()
+    let wlen = w.len()
+    if wlen <= rlen || !w.starts_with(root) {
+        return false
+    }
+    match w[rlen..wlen] {
+        "s" | "d" | "ed" | "ing" | "ment" | "ments" => true,
+        _ => false,
+    }
+}
+
+fn is_irreversible_pair(first: str, next: str) -> bool {
+    match first {
+        "remove" | "close" => matches_word_with_suffix(next, "account"),
+        "buy" => matches_word_with_suffix(next, "now"),
+        "format" => matches_word_with_suffix(next, "disk"),
+        "factory" => matches_word_with_suffix(next, "reset"),
+        "cancel" => matches_word_with_suffix(next, "subscription"),
+        _ => false,
+    }
+}
+
 pub fn is_irreversible_label(text: str) -> bool {
     let tokens = words(text)
-    let spaced = " ${std.text.join(tokens, " ")} "
-    for term in ["send", "submit", "confirm", "delete", "permanently delete", "remove account", "purge", "transfer", "wire", "pay", "purchase", "checkout", "buy now", "place order", "send money", "format disk", "factory reset", "order", "unsubscribe", "cancel subscription", "revoke", "publish", "deploy", "close account", "deactivate", "withdraw", "pay now", "approve"] {
-        for suffix in ["", "s", "d", "ed", "ing", "ment", "ments"] {
-            if spaced.contains(" ${term}${suffix} ") {
-                return true
-            }
+    let count = tokens.len()
+    let non_ascii = false
+    for i in 0u64..count {
+        if is_irreversible_word(tokens[i]) {
+            return true
         }
+        if !non_ascii && has_non_ascii(tokens[i]) {
+            non_ascii = true
+        }
+        if i + 1u64 < count && is_irreversible_pair(tokens[i], tokens[i + 1u64]) {
+            return true
+        }
+    }
+    if !non_ascii {
+        return false
     }
     let joined = std.text.join(tokens, "")
     for term in ["전송", "제출", "삭제", "영구삭제", "계정삭제", "송금", "결제", "구매", "주문확정", "초기화", "포맷", "주문", "이체", "출금", "보내기", "구독", "탈퇴", "해지", "예매", "예약", "발송", "승인", "차단", "신고", "배포", "발행"] {
@@ -61,17 +147,29 @@ pub fn is_irreversible_label(text: str) -> bool {
 }
 
 pub fn normalize_selector_text(selector: str) -> str {
-    let split = ""
+    let out = std.text.with_capacity(selector.len())
     let prev_lower = false
     for c in selector.chars() {
         let upper = c >= 65u32 && c <= 90u32
-        if upper && prev_lower { split.push(" ") }
-        std.text.push_char(mut split, c)
+        if upper && prev_lower {
+            out.push(" ")
+        }
         prev_lower = c >= 97u32 && c <= 122u32
-    }
-    let out = lower(split)
-    for symbol in ["#", ".", "-", "_", "[", "]", "=", "\"", "'", ":", "(", ")", ",", ">", "+", "~", "/"] {
-        out = out.replace(symbol, " ")
+        if c == 0x200Bu32 || c == 0xFEFFu32 {
+            continue
+        }
+        if upper {
+            std.text.push_char(mut out, std.text.Char(c + 32u32))
+        } else if c == 9u32 || c == 0xA0u32 || c == 0x3000u32
+            || c == 35u32 || c == 46u32 || c == 45u32 || c == 95u32
+            || c == 91u32 || c == 93u32 || c == 61u32 || c == 34u32
+            || c == 39u32 || c == 58u32 || c == 40u32 || c == 41u32
+            || c == 44u32 || c == 62u32 || c == 43u32 || c == 126u32
+            || c == 47u32 {
+            out.push(" ")
+        } else {
+            std.text.push_char(mut out, c)
+        }
     }
     out
 }
@@ -82,21 +180,29 @@ pub fn is_irreversible_selector(selector: str) -> bool {
 
 pub fn is_secure_selector(selector: str) -> bool {
     let normalized = normalize_selector_text(selector)
-    for term in ["password", "passwd", "passcode"] {
-        if normalized.contains(term) {
-            return true
-        }
+    if normalized.contains("password") || normalized.contains("passwd") || normalized.contains("passcode") {
+        return true
     }
     let tokens = words(normalized)
+    let non_ascii = false
+    for w in tokens {
+        let hit = match w {
+            "pin" | "card" | "credit" | "token" | "otp" | "pwd" | "cvv" | "cvc" | "ssn" | "secret" => true,
+            _ => false,
+        }
+        if hit {
+            return true
+        }
+        if !non_ascii && has_non_ascii(w) {
+            non_ascii = true
+        }
+    }
+    if !non_ascii {
+        return false
+    }
     let joined = std.text.join(tokens, "")
     for term in ["비밀번호", "암호", "카드번호", "보안코드"] {
         if joined.contains(term) {
-            return true
-        }
-    }
-    let spaced = " ${std.text.join(tokens, " ")} "
-    for term in ["pin", "card", "credit", "token", "otp", "pwd", "cvv", "cvc", "ssn", "secret"] {
-        if spaced.contains(" ${term} ") {
             return true
         }
     }

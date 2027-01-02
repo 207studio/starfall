@@ -458,3 +458,31 @@ test "tripped kill switch denies browser actions" {
         assert verdict.rule_id == "kill_switch"
     }
 }
+
+test "has_secure_nodes and redact_snapshot_in_place handle clean and secure snapshots" {
+    let clean = protocol.UiTreeSnapshot { nodes: [node("Save", false), node("Cancel", false)] }
+    assert !has_secure_nodes(clean)
+    let (copied, empty_rects) = redact_snapshot(clean)
+    assert empty_rects.is_empty()
+    assert copied == clean
+    let in_place_clean = redact_snapshot_in_place(mut clean)
+    assert in_place_clean.is_empty()
+    assert clean.nodes[0].title == "Save"
+
+    let mixed = protocol.UiTreeSnapshot { nodes: [node("My password", true), node("Save", false)] }
+    assert has_secure_nodes(mixed)
+    let rects = redact_snapshot_in_place(mut mixed)
+    assert rects.len() == 1u64
+    assert rects[0] == protocol.Rect.new(10, 20, 100, 30)
+    assert mixed.nodes[0].title == "[redacted]"
+    assert mixed.nodes[0].value.is_none()
+    assert mixed.nodes[1].title == "Save"
+}
+
+test "large benign text passes is_destructive_shell linearly while trailing destructive commands are caught" {
+    let chunk = "alpha beta gamma delta epsilon zeta eta theta iota kappa "
+    let large = std.text.repeat(chunk, 200)
+    assert !is_destructive_shell(large)
+    assert is_destructive_shell("${large} && rm -rf /")
+    assert is_destructive_shell("${large} ; DROP   TABLE users")
+}

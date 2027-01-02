@@ -6,27 +6,109 @@ enum Dialect {
     Cmd,
 }
 
-pub fn is_destructive_shell(command: str) -> bool {
-    let text = lower(command)
-    let compact = text.replace(" ", "")
-    if compact.contains(":(){") {
-        return true
+fn has_fork_bomb(text: str) -> bool {
+    let state: u8 = 0u8
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == 32u8 {
+            continue
+        }
+        if state == 0u8 {
+            if b == 58u8 { state = 1u8 }
+        } else if state == 1u8 {
+            if b == 40u8 { state = 2u8 } else if b == 58u8 { state = 1u8 } else { state = 0u8 }
+        } else if state == 2u8 {
+            if b == 41u8 { state = 3u8 } else if b == 58u8 { state = 1u8 } else { state = 0u8 }
+        } else if b == 123u8 {
+            return true
+        } else if b == 58u8 {
+            state = 1u8
+        } else {
+            state = 0u8
+        }
+    }
+    false
+}
+
+fn has_sql_ddl(text: str) -> bool {
+    if !text.contains("drop") && !text.contains("truncate") {
+        return false
     }
     let flat = std.text.join(fields(text.replace("\n", " ")), " ")
-    for phrase in ["drop table", "drop database", "truncate table"] {
-        if flat.contains(phrase) {
-            return true
-        }
+    flat.contains("drop table") || flat.contains("drop database") || flat.contains("truncate table")
+}
+
+pub fn is_destructive_shell(command: str) -> bool {
+    let text = lower(command)
+    if has_fork_bomb(text) {
+        return true
+    }
+    if has_sql_ddl(text) {
+        return true
     }
     dialect_denies(text, .Posix) || dialect_denies(text, .Cmd)
 }
 
-fn dialect_denies(text: str, dialect: Dialect) -> bool {
-    let normalized = match dialect {
-        .Posix => text.replace("\\\n", "").replace("\\", "").replace("\"", "").replace("'", ""),
-        .Cmd => text.replace("^\r\n", "").replace("^", "").replace("\"", "").replace("/", " /"),
+fn normalize_dialect_lines(text: str, dialect: Dialect) -> str {
+    let n = text.len()
+    let out = std.text.with_capacity(n)
+    let copied: u64 = 0u64
+    let i: u64 = 0u64
+    let prev_redir = false
+    let is_posix = dialect is .Posix
+    while i < n {
+        let b = text.byte(i)
+        if is_posix && b == 92u8 {
+            if copied < i { out.push(text[copied..i]) }
+            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            copied = i
+        } else if !is_posix && b == 94u8 {
+            if copied < i { out.push(text[copied..i]) }
+            if i + 2u64 < n && text.byte(i + 1u64) == 13u8 && text.byte(i + 2u64) == 10u8 {
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+            copied = i
+        } else if b == 34u8 || (is_posix && b == 39u8) {
+            if copied < i { out.push(text[copied..i]) }
+            i += 1u64
+            copied = i
+        } else if !is_posix && b == 47u8 {
+            if copied < i { out.push(text[copied..i]) }
+            out.push(" /")
+            prev_redir = false
+            i += 1u64
+            copied = i
+        } else if b == 38u8 {
+            if copied < i { out.push(text[copied..i]) }
+            if !prev_redir {
+                out.push("\n")
+            }
+            prev_redir = false
+            i += 1u64
+            copied = i
+        } else if b == 59u8 || b == 13u8 || b == 40u8 || b == 41u8 || b == 96u8 {
+            if copied < i { out.push(text[copied..i]) }
+            out.push("\n")
+            prev_redir = false
+            i += 1u64
+            copied = i
+        } else {
+            prev_redir = b == 62u8 || b == 124u8
+            i += 1u64
+        }
     }
-    let lines = normalized.replace(">&", ">").replace("|&", "|").replace(";", "\n").replace("&", "\n").replace("\r", "\n").replace("(", "\n").replace(")", "\n").replace("`", "\n")
+    if copied < n { out.push(text[copied..n]) }
+    out
+}
+
+fn dialect_denies(text: str, dialect: Dialect) -> bool {
+    let lines = normalize_dialect_lines(text, dialect)
     for line in lines.split("\n") {
         if line_denies(line, dialect) {
             return true
@@ -62,107 +144,155 @@ fn line_denies(line: str, dialect: Dialect) -> bool {
 }
 
 fn program_name(raw: str, dialect: Dialect) -> str {
-    let path = match dialect {
-        .Posix => raw.clone(),
-        .Cmd => raw.replace("\\", "/"),
-    }
-    let base = ""
-    for part in path.split("/") {
-        base = part.clone()
-    }
-    if raw.starts_with("/") && dialect is .Cmd {
+    let is_cmd = dialect is .Cmd
+    if is_cmd && raw.starts_with("/") {
         return raw.clone()
     }
-    let stem = base.replace("@", "").replace(".exe", "").replace(".com", "")
+    let n = raw.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b == 47u8 || (is_cmd && b == 92u8) {
+            start = i + 1u64
+        }
+    }
+    let stem = raw[start..n].clone()
+    if stem.contains("@") {
+        stem = stem.replace("@", "")
+    }
+    if stem.contains(".exe") {
+        stem = stem.replace(".exe", "")
+    }
+    if stem.contains(".com") {
+        stem = stem.replace(".com", "")
+    }
     if stem.starts_with("mkfs.") { "mkfs" } else { stem }
 }
 
 fn is_command_only(program: str) -> bool {
-    program == "sudo" || program == "shutdown" || program == "reboot" || program == "halt" || program == "poweroff"
+    match program {
+        "sudo" | "shutdown" | "reboot" | "halt" | "poweroff" => true,
+        _ => false,
+    }
 }
 
 fn is_interpreter(program: str) -> bool {
-    for name in ["sh", "bash", "zsh", "dash", "ksh", "fish", "powershell", "pwsh", "iex", "python", "python3", "perl", "ruby", "node"] {
-        if program == name {
-            return true
-        }
+    match program {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "powershell" | "pwsh"
+        | "iex" | "python" | "python3" | "perl" | "ruby" | "node" => true,
+        _ => false,
     }
-    false
 }
 
 fn keeps_command_position(program: str, raw: str) -> bool {
-    for name in ["doas", "eval", "env", "nohup", "exec", "time", "nice", "timeout", "xargs", "systemctl", "busybox", "command", "then", "do", "else", "if", "while", "!", "{", "start", "call", "cmd", "sh", "bash", "zsh", "powershell", "pwsh"] {
-        if program == name {
-            return true
-        }
+    let wrapper = match program {
+        "doas" | "eval" | "env" | "nohup" | "exec" | "time" | "nice" | "timeout"
+        | "xargs" | "systemctl" | "busybox" | "command" | "then" | "do" | "else"
+        | "if" | "while" | "!" | "{" | "start" | "call" | "cmd" | "sh" | "bash"
+        | "zsh" | "powershell" | "pwsh" => true,
+        _ => false,
+    }
+    if wrapper {
+        return true
     }
     if raw.starts_with("-") || raw.starts_with("/") && raw.len() == 2u64 || raw.contains("=") {
         return true
     }
-    for digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
-        if raw.starts_with(digit) {
-            return true
-        }
-    }
-    false
+    !raw.is_empty() && raw.byte(0u64) >= 48u8 && raw.byte(0u64) <= 57u8
 }
 
 fn denies_anywhere(program: str, args: Vec<str>, start: u64) -> bool {
-    if program == "mkfs" {
-        return true
+    match program {
+        "mkfs" => true,
+        "rm" => {
+            for at in start..args.len() {
+                let arg: view str = args[at]
+                if arg == "--" {
+                    return false
+                }
+                let short = arg.starts_with("-") && !arg.starts_with("--") && arg.contains("r")
+                if short || arg == "--recursive" {
+                    return true
+                }
+            }
+            false
+        },
+        "git" => {
+            let pushes = false
+            let resets = false
+            for at in start..args.len() {
+                let arg: view str = args[at]
+                let short = arg.starts_with("-") && !arg.starts_with("--") && arg.contains("f")
+                if pushes && (short || arg.starts_with("--force") || arg.starts_with("+")) {
+                    return true
+                }
+                if resets && arg == "--hard" {
+                    return true
+                }
+                pushes = pushes || arg == "push"
+                resets = resets || arg == "reset"
+            }
+            false
+        },
+        "dd" => {
+            for at in start..args.len() {
+                let arg: view str = args[at]
+                if arg.starts_with("if=") || arg.starts_with("of=") {
+                    return true
+                }
+            }
+            false
+        },
+        "chmod" => {
+            for at in start..args.len() {
+                let arg: view str = args[at]
+                if arg == "777" || arg == "0777" {
+                    return true
+                }
+            }
+            false
+        },
+        "rd" | "rmdir" | "del" | "erase" => {
+            for at in start..args.len() {
+                if args[at] == "/s" {
+                    return true
+                }
+            }
+            false
+        },
+        "format" => {
+            for at in start..args.len() {
+                let arg: view str = args[at]
+                if arg.len() == 2u64 && arg.ends_with(":") {
+                    return true
+                }
+            }
+            false
+        },
+        "diskutil" => {
+            for at in start..args.len() {
+                if args[at].starts_with("erase") {
+                    return true
+                }
+            }
+            false
+        },
+        "csrutil" => {
+            for at in start..args.len() {
+                if args[at] == "disable" {
+                    return true
+                }
+            }
+            false
+        },
+        "reg" => {
+            for at in start..args.len() {
+                if args[at] == "delete" {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
     }
-    let options_ended = false
-    let pushes = false
-    let resets = false
-    for at in start..args.len() {
-        let arg: view str = args[at]
-        if program == "rm" {
-            if arg == "--" {
-                options_ended = true
-            }
-            let short = arg.starts_with("-") && !arg.starts_with("--") && arg.contains("r")
-            if !options_ended && (short || arg == "--recursive") {
-                return true
-            }
-        } else if program == "git" {
-            let short = arg.starts_with("-") && !arg.starts_with("--") && arg.contains("f")
-            if pushes && (short || arg.starts_with("--force") || arg.starts_with("+")) {
-                return true
-            }
-            if resets && arg == "--hard" {
-                return true
-            }
-            pushes = pushes || arg == "push"
-            resets = resets || arg == "reset"
-        } else if program == "dd" {
-            if arg.starts_with("if=") || arg.starts_with("of=") {
-                return true
-            }
-        } else if program == "chmod" {
-            if arg == "777" || arg == "0777" {
-                return true
-            }
-        } else if program == "rd" || program == "rmdir" || program == "del" || program == "erase" {
-            if arg == "/s" {
-                return true
-            }
-        } else if program == "format" {
-            if arg.len() == 2u64 && arg.ends_with(":") {
-                return true
-            }
-        } else if program == "diskutil" {
-            if arg.starts_with("erase") {
-                return true
-            }
-        } else if program == "csrutil" {
-            if arg == "disable" {
-                return true
-            }
-        } else if program == "reg" {
-            if arg == "delete" {
-                return true
-            }
-        }
-    }
-    false
 }

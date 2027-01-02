@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import JavaScriptCore
+import notify
 import WebKit
 
 final class HudPanel: NSPanel {
@@ -67,7 +68,11 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     var lastMouseDown: NSEvent?
     private var previousApp: NSRunningApplication?
     var agentBusy = false
-    var agentRunning = false
+    var agentRunning = false {
+        didSet {
+            if agentRunning != oldValue { syncRunningMonitors() }
+        }
+    }
     private var generation: UInt64 = 0
     var takeoverDeadzonePt: CGFloat = 64
     var motion = MotionTracker(threshold: 64)
@@ -77,9 +82,14 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     private var chord = ShiftChord()
     private var doubleEsc = DoubleEscDetector()
     private var monitors: [Any] = []
+    private var runningMonitors: [Any] = []
 
     init(url: URL) {
         self.url = url
+    }
+
+    deinit {
+        for monitor in monitors + runningMonitors { NSEvent.removeMonitor(monitor) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -98,13 +108,14 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         web.setValue(false, forKey: "drawsBackground")
         panel.contentView = web
         installSpaceObserver()
-        installSummonPoller()
+        installSummonObserver()
         load()
         show()
         installHotkey()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        notifyVisibility(panel.isVisible)
         sendTargets(preview: picker.savedSelection != nil)
     }
 
@@ -118,9 +129,18 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
     }
 
+    func notifyVisibility(_ visible: Bool) {
+        web?.evaluateJavaScript("window.__starfallVisible?.(\(visible ? "true" : "false"))", completionHandler: nil)
+    }
+
+    func hidePanel() {
+        panel.orderOut(nil)
+        notifyVisibility(false)
+    }
+
     func restoreFocus() {
         clearOverlays()
-        panel.orderOut(nil)
+        hidePanel()
         previousApp?.activate(options: [])
     }
 
@@ -184,6 +204,7 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(web)
+        notifyVisibility(true)
         web.evaluateJavaScript("window.__starfallFocus?.()", completionHandler: nil)
     }
 
@@ -191,27 +212,49 @@ final class HudController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         if !AXIsProcessTrusted() {
             FileHandle.standardError.write(Data("starfall-hud: grant Accessibility and relaunch to use Shift+Shift from other apps\n".utf8))
         }
-        let global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+        let globalFlags = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             self?.flagsChanged(event)
         }
-        let local = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+        let localFlags = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             self?.flagsChanged(event)
             return event
         }
-        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .flagsChanged,
-                                          .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        let intervention = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+        let globalKey = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             self?.intervene(event)
         }
-        let localInput = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+        let localInput = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
             if event.type == .leftMouseDown, event.window === self?.panel {
                 self?.lastMouseDown = event
             }
             self?.intervene(event)
             return event
         }
-        monitors = [global, local, intervention, localInput].compactMap { $0 }
+        monitors = [globalFlags, localFlags, globalKey, localInput].compactMap { $0 }
+        syncRunningMonitors()
     }
+
+    func syncRunningMonitors() {
+        if !agentRunning {
+            for monitor in runningMonitors { NSEvent.removeMonitor(monitor) }
+            runningMonitors.removeAll()
+            return
+        }
+        guard runningMonitors.isEmpty else { return }
+        let globalMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .flagsChanged,
+                                                 .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        let localMask: NSEvent.EventTypeMask = [.rightMouseDown, .otherMouseDown, .flagsChanged,
+                                                .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        let globalMotion = NSEvent.addGlobalMonitorForEvents(matching: globalMask) { [weak self] event in
+            self?.intervene(event)
+        }
+        let localMotion = NSEvent.addLocalMonitorForEvents(matching: localMask) { [weak self] event in
+            self?.intervene(event)
+            return event
+        }
+        runningMonitors = [globalMotion, localMotion].compactMap { $0 }
+    }
+
+    var activeRunningMonitorCount: Int { runningMonitors.count }
 
     private func intervene(_ event: NSEvent) {
         let source = event.cgEvent?.getIntegerValueField(.eventSourceUserData)
@@ -413,6 +456,22 @@ enum HudSelfTest {
         let context = JSContext()
         context?.evaluateScript("var window = {};" + (script?.source ?? ""))
         check(context?.evaluateScript("window.STARFALL_SECRET")?.toString() == secret, "secret survives encoding")
+        let ctrl = HudController(url: URL(string: "http://127.0.0.1:4317/")!)
+        check(ctrl.activeRunningMonitorCount == 0, "no motion monitors when idle")
+        ctrl.agentRunning = true
+        check(ctrl.activeRunningMonitorCount > 0, "motion monitors attach while running")
+        ctrl.agentRunning = false
+        check(ctrl.activeRunningMonitorCount == 0, "motion monitors detach when stopped")
+        var notifyToken: Int32 = NOTIFY_TOKEN_INVALID
+        let notifyQueue = DispatchQueue(label: "starfall.selftest.notify")
+        let notified = DispatchSemaphore(value: 0)
+        if notify_register_dispatch(HudBridge.summonNotification, &notifyToken, notifyQueue, { _ in notified.signal() }) == NOTIFY_STATUS_OK {
+            notify_post(HudBridge.summonNotification)
+            check(notified.wait(timeout: .now() + 2) == .success, "darwin summon notification delivers")
+            notify_cancel(notifyToken)
+        } else {
+            check(false, "darwin summon notification registration")
+        }
         if failures.isEmpty {
             print("hud self-test: ok")
             return 0

@@ -143,6 +143,8 @@ static void test_scripts() {
     const std::string secret = sfl::secret_script("a'b\\", sfl::kDefaultUrl);
     CHECK(secret.find("{value:'a\\'b\\\\'}") != std::string::npos);
     CHECK(secret.find("location.origin===new URL('http://127.0.0.1:4317/').origin") != std::string::npos);
+    CHECK(std::string(sfl::visibility_script(true)) == "window.__starfallVisible && window.__starfallVisible(true);");
+    CHECK(std::string(sfl::visibility_script(false)) == "window.__starfallVisible && window.__starfallVisible(false);");
 }
 
 static std::vector<std::string> opened;
@@ -249,6 +251,15 @@ static void test_os_bridge() {
     }
     CHECK(json_of(sfl::os::handle(R"({"op":"teleport","args":{}})", x11).json, json));
     CHECK(field(json, "error") == "unknown_op");
+
+    CHECK(sfl::os::handle(R"({"op":"stop_stream","args":{}})", x11).json == R"({"ok":true})");
+    const sfl::os::Host chained = fake_host(
+        {{"DISPLAY", ":0"}},
+        {{"xdotool getdisplaygeometry", "1920 1080\n"},
+         {"xdotool getactivewindow getwindowgeometry --shell getwindowpid getwindowname",
+          "77\nWINDOW=77\nX=10\nY=20\nWIDTH=300\nHEIGHT=200\nSCREEN=0\n42\nChained Title\n"}});
+    CHECK(json_of(sfl::os::handle(R"({"op":"observe","args":{}})", chained).json, json));
+    CHECK(field(json, "app_name") == "editor" && field(json, "window_id") == "77" && field(json, "window_title") == "Chained Title");
 
     std::istringstream in("\n{\"op\":\"cursor_pos\"}\r\n" + std::string(sfl::os::kMaxRequest + 10, 'x') +
                           "\n{\"op\":\"cursor_pos\"}\n{\"op\":\"quit\"}\n{\"op\":\"cursor_pos\"}\n");
@@ -436,6 +447,16 @@ static void test_capture() {
     const sfl::Json hash = d.ask("frame_hash", "{}");
     CHECK(field(hash, "bytes_b64").empty() && field(hash, "content_hash") == field(frame, "content_hash"));
     CHECK(field(hash, "content_hash") == sfl::os::content_hash(d.image));
+    const sfl::os::Host import_host = fake_host(
+        {{"DISPLAY", ":0"}},
+        {{"xdotool getdisplaygeometry", "1920 1080\n"},
+         {"import -silent -window root -resize 48x30! -depth 8 gray:-", std::string(1440, 'g')}});
+    sfl::os::Host piped = import_host;
+    piped.has_tool = [](const std::string& t) { return t == "import"; };
+    sfl::Json piped_hash;
+    CHECK(json_of(sfl::os::handle(R"({"op":"frame_hash"})", piped).json, piped_hash));
+    CHECK(field(piped_hash, "width") == "48" && field(piped_hash, "height") == "30" &&
+          field(piped_hash, "content_hash") == sfl::os::content_hash(std::string(1440, 'g')));
     CHECK(sfl::os::content_hash("a") == "af63dc4c8601ec8c");
     CHECK(sfl::os::base64("") == "" && sfl::os::base64("a") == "YQ==" && sfl::os::base64("ab") == "YWI=" &&
           sfl::os::base64("abc") == "YWJj");

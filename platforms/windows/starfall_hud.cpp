@@ -255,16 +255,23 @@ bool inspect(POINT point, std::string& out) {
 }
 
 bool g_was_visible = false;
+bool g_yielding_focus = false;
 
 void yield_focus() {
     g_was_visible = IsWindowVisible(g_window) != FALSE;
     if (GetForegroundWindow() != g_window) return;
+    g_yielding_focus = true;
     ShowWindow(g_window, SW_HIDE);
+    g_yielding_focus = false;
     Sleep(120);
 }
 
 void restore() {
-    if (g_was_visible && !IsWindowVisible(g_window)) ShowWindow(g_window, SW_SHOWNOACTIVATE);
+    if (g_was_visible && !IsWindowVisible(g_window)) {
+        g_yielding_focus = true;
+        ShowWindow(g_window, SW_SHOWNOACTIVATE);
+        g_yielding_focus = false;
+    }
 }
 
 void intervene(bool emergency = false) {
@@ -341,6 +348,10 @@ JobRef g_pick_job;
 
 void run_script(const std::string& script) {
     if (g_view) g_view->ExecuteScript(sfw::widen(script).c_str(), nullptr);
+}
+
+void notify_visible(bool visible) {
+    run_script(sfo::visible_script(visible));
 }
 
 void post_task(std::function<void()> task) {
@@ -600,18 +611,25 @@ void constellation(long long id, const Json& params) {
     start_job(id, [call = std::move(call)](BridgeJob& job) { return perform(job, call); });
 }
 
-class GdiplusSession {
+bool g_gdiplus_ready = false;
+
+class GdiplusGuard {
 public:
-    GdiplusSession() {
+    GdiplusGuard() {
         const Gdiplus::GdiplusStartupInput startup;
         started = Gdiplus::GdiplusStartup(&token, &startup, nullptr) == Gdiplus::Ok;
+        g_gdiplus_ready = started;
     }
-    GdiplusSession(const GdiplusSession&) = delete;
-    GdiplusSession& operator=(const GdiplusSession&) = delete;
-    ~GdiplusSession() {
-        if (started) Gdiplus::GdiplusShutdown(token);
+    GdiplusGuard(const GdiplusGuard&) = delete;
+    GdiplusGuard& operator=(const GdiplusGuard&) = delete;
+    void shutdown() {
+        g_gdiplus_ready = false;
+        if (started) {
+            Gdiplus::GdiplusShutdown(token);
+            started = false;
+        }
     }
-    explicit operator bool() const { return started; }
+    ~GdiplusGuard() { shutdown(); }
 
 private:
     ULONG_PTR token = 0;
@@ -633,15 +651,20 @@ bool find_encoder(const wchar_t* mime, CLSID& out) {
     return false;
 }
 
+const CLSID& png_encoder() {
+    static CLSID png = {0x557CF406, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E}};
+    static std::once_flag once;
+    std::call_once(once, [] { find_encoder(L"image/png", png); });
+    return png;
+}
+
 std::string encode_png(int width, int height, void* pixels) {
-    CLSID png = {0x557CF406, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E}};
     static std::mutex gdiplus_mutex;
     const std::lock_guard<std::mutex> lock(gdiplus_mutex);
     std::string out;
-    const GdiplusSession session;
     IStream* stream = nullptr;
-    if (!session || FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return out;
-    find_encoder(L"image/png", png);
+    if (!g_gdiplus_ready || FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return out;
+    const CLSID& png = png_encoder();
     {
         Gdiplus::Bitmap image(width, height, width * 4, PixelFormat32bppRGB, static_cast<BYTE*>(pixels));
         STATSTG stat{};
@@ -947,7 +970,9 @@ void attach(ICoreWebView2Controller* controller) {
                 args->get_WebErrorStatus(&status);
                 if (!success && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) return S_OK;
                 if (success || g_falling_back) {
+                    const bool loaded = success != FALSE;
                     g_falling_back = false;
+                    if (loaded) notify_visible(IsWindowVisible(g_window) != FALSE && !IsIconic(g_window));
                     return S_OK;
                 }
                 g_falling_back = true;
@@ -1087,6 +1112,9 @@ LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             if (wparam != kPickTimer) return DefWindowProcW(window, message, wparam, lparam);
             resolve_pick();
             return 0;
+        case WM_SHOWWINDOW:
+            if (!g_yielding_focus) notify_visible(wparam != FALSE);
+            return DefWindowProcW(window, message, wparam, lparam);
         case WM_SIZE:
             fit();
             return 0;
@@ -1145,6 +1173,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!configure()) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    GdiplusGuard gdiplus;
     SetEnvironmentVariableW(L"WEBVIEW2_DEFAULT_BACKGROUND_COLOR", L"0");
     WNDCLASSW type{};
     type.lpfnWndProc = procedure;
@@ -1176,6 +1205,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     join_workers();
     if (g_view) g_view->Release();
     if (g_controller) g_controller->Release();
+    gdiplus.shutdown();
     CoUninitialize();
     return 0;
 }

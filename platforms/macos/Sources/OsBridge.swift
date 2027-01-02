@@ -64,18 +64,45 @@ final class ReplyBox<T>: @unchecked Sendable { var value: T? }
 @available(macOS 13.0, *)
 final class LiveFrameStream: NSObject, SCStreamOutput, SCStreamDelegate {
     struct Frame {
-        let image: CGImage
+        let buffer: CVPixelBuffer
+        private let sample: CMSampleBuffer?
         let bounds: CGRect
         let hash: String
         let seq: UInt64
         let timestamp: TimeInterval
 
+        init(buffer: CVPixelBuffer, sample: CMSampleBuffer? = nil, bounds: CGRect, hash: String, seq: UInt64, timestamp: TimeInterval) {
+            self.buffer = buffer
+            self.sample = sample
+            self.bounds = bounds
+            self.hash = hash
+            self.seq = seq
+            self.timestamp = timestamp
+        }
+
+        func image() -> CGImage? {
+            LiveFrameStream.copyImage(buffer)
+        }
+
+        func image(cropping rect: CGRect) -> CGImage? {
+            guard !rect.isEmpty, bounds.contains(rect) else { return nil }
+            if rect == bounds { return LiveFrameStream.copyImage(buffer) }
+            let bw = CGFloat(CVPixelBufferGetWidth(buffer)), bh = CGFloat(CVPixelBufferGetHeight(buffer))
+            guard bounds.width > 0, bounds.height > 0, bw > 0, bh > 0 else { return nil }
+            let sx = bw / bounds.width, sy = bh / bounds.height
+            let pixels = CGRect(x: (rect.minX - bounds.minX) * sx, y: (rect.minY - bounds.minY) * sy,
+                                width: rect.width * sx, height: rect.height * sy).integral
+            return LiveFrameStream.copyImage(buffer, crop: pixels)
+        }
+
         func digest(in window: CGRect) -> String {
             guard !window.isEmpty, bounds.contains(window), window != bounds else { return hash }
-            let sx = CGFloat(image.width) / bounds.width, sy = CGFloat(image.height) / bounds.height
+            let bw = CGFloat(CVPixelBufferGetWidth(buffer)), bh = CGFloat(CVPixelBufferGetHeight(buffer))
+            guard bounds.width > 0, bounds.height > 0, bw > 0, bh > 0 else { return hash }
+            let sx = bw / bounds.width, sy = bh / bounds.height
             let pixels = CGRect(x: (window.minX - bounds.minX) * sx, y: (window.minY - bounds.minY) * sy,
                                 width: window.width * sx, height: window.height * sy).integral
-            return image.cropping(to: pixels).flatMap(OsBridge.frameHash) ?? hash
+            return OsBridge.frameHash(buffer, crop: pixels) ?? hash
         }
     }
 
@@ -87,13 +114,34 @@ final class LiveFrameStream: NSObject, SCStreamOutput, SCStreamDelegate {
     private var sequence: UInt64 = 0
     private var stream: SCStream?
     private var starting = false
+    private var generation: UInt64 = 0
     private var bounds = CGRect.zero
 
     private func fresh(after seq: UInt64) -> Frame? {
         lock.withLock {
-            guard let latest, latest.seq > seq, Date().timeIntervalSince1970 - latest.timestamp < 1.5 else { return nil }
+            guard let latest, latest.seq > seq else { return nil }
             return latest
         }
+    }
+
+    func currentFrame() -> Frame? {
+        condition.withLock {
+            guard stream != nil else { return nil }
+            return lock.withLock { latest }
+        }
+    }
+
+    func stop() {
+        let active: SCStream? = condition.withLock {
+            let current = stream
+            stream = nil
+            starting = false
+            generation &+= 1
+            lock.withLock { latest = nil }
+            condition.broadcast()
+            return current
+        }
+        active?.stopCapture { _ in }
     }
 
     func latestFrame(waitMs: Double, after seq: UInt64 = 0) -> Frame? {
@@ -104,7 +152,8 @@ final class LiveFrameStream: NSObject, SCStreamOutput, SCStreamDelegate {
         if stream == nil && !starting && seq == 0 {
             guard CGPreflightScreenCaptureAccess() else { return nil }
             starting = true
-            queue.async { self.start() }
+            let gen = generation
+            queue.async { self.start(generation: gen) }
         }
         while starting || stream != nil {
             if let frame = fresh(after: seq) { return frame }
@@ -113,11 +162,11 @@ final class LiveFrameStream: NSObject, SCStreamOutput, SCStreamDelegate {
         return fresh(after: seq)
     }
 
-    private func start() {
+    private func start(generation gen: UInt64) {
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, _ in
             guard let content, let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }),
                   !display.frame.isEmpty else {
-                self.reset(nil)
+                self.reset(nil, generation: gen)
                 return
             }
             let filter = SCContentFilter(display: display, excludingWindows: OsBridge.excludedWindows(content))
@@ -132,22 +181,26 @@ final class LiveFrameStream: NSObject, SCStreamOutput, SCStreamDelegate {
             do {
                 try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
             } catch {
-                self.reset(nil)
+                self.reset(nil, generation: gen)
                 return
             }
-            self.condition.withLock {
+            let shouldStart = self.condition.withLock { () -> Bool in
+                guard self.generation == gen else { return false }
                 self.stream = next
                 self.bounds = display.frame
                 self.starting = false
+                return true
             }
+            guard shouldStart else { return }
             next.startCapture { error in
                 if error != nil { self.reset(next) }
             }
         }
     }
 
-    private func reset(_ stopped: SCStream?) {
+    private func reset(_ stopped: SCStream?, generation gen: UInt64? = nil) {
         condition.withLock {
+            if let gen, self.generation != gen { return }
             guard stream === stopped else { return }
             stream = nil
             starting = false
@@ -160,14 +213,30 @@ final class LiveFrameStream: NSObject, SCStreamOutput, SCStreamDelegate {
         reset(stream)
     }
 
-    static func copyImage(_ buffer: CVPixelBuffer) -> CGImage? {
+    static func copyImage(_ buffer: CVPixelBuffer, crop: CGRect? = nil) -> CGImage? {
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        let stride = CVPixelBufferGetBytesPerRow(buffer), height = CVPixelBufferGetHeight(buffer)
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
         let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
-        guard let source = CVPixelBufferGetBaseAddress(buffer),
-              let context = CGContext(data: nil, width: CVPixelBufferGetWidth(buffer), height: height,
+        guard let source = CVPixelBufferGetBaseAddress(buffer), width > 0, height > 0, stride >= width * 4 else { return nil }
+        if let crop {
+            let x = max(0, min(width - 1, Int(crop.minX)))
+            let y = max(0, min(height - 1, Int(crop.minY)))
+            let cw = min(width - x, max(0, Int(crop.width)))
+            let ch = min(height - y, max(0, Int(crop.height)))
+            guard cw > 0, ch > 0 else { return nil }
+            let dstStride = cw * 4
+            guard let context = CGContext(data: nil, width: cw, height: ch,
+                                          bitsPerComponent: 8, bytesPerRow: dstStride, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: info), let data = context.data else { return nil }
+            for row in 0..<ch {
+                memcpy(data.advanced(by: row * dstStride), source.advanced(by: (y + row) * stride + x * 4), dstStride)
+            }
+            return context.makeImage()
+        }
+        guard let context = CGContext(data: nil, width: width, height: height,
                                       bitsPerComponent: 8, bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: info), let data = context.data else { return nil }
         memcpy(data, source, stride * height)
@@ -177,14 +246,24 @@ final class LiveFrameStream: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              attachments.first?[.status] as? Int == SCFrameStatus.complete.rawValue,
-              let buffer = sampleBuffer.imageBuffer, let image = Self.copyImage(buffer),
-              let hash = OsBridge.frameHash(image) else { return }
+              let info = attachments.first,
+              info[.status] as? Int == SCFrameStatus.complete.rawValue else { return }
+        let hasLatest = lock.withLock { latest != nil }
+        if hasLatest, let dirty = info[.dirtyRects] as? [Any] {
+            let changed = dirty.contains { entry in
+                guard let dict = entry as? NSDictionary,
+                      let rect = CGRect(dictionaryRepresentation: dict) else { return true }
+                return !rect.isEmpty
+            }
+            if !changed { return }
+        }
+        guard let buffer = sampleBuffer.imageBuffer,
+              let hash = OsBridge.frameHash(buffer) else { return }
         condition.withLock {
             guard self.stream === stream else { return }
             lock.withLock {
                 sequence &+= 1
-                latest = Frame(image: image, bounds: bounds, hash: hash, seq: sequence, timestamp: Date().timeIntervalSince1970)
+                latest = Frame(buffer: buffer, sample: sampleBuffer, bounds: bounds, hash: hash, seq: sequence, timestamp: Date().timeIntervalSince1970)
             }
             condition.broadcast()
         }
@@ -241,11 +320,39 @@ enum OsBridge {
         return (error, error == .success ? value : nil)
     }
 
-    static func text(_ element: AXUIElement, _ name: String) -> String? {
-        let value = attribute(element, name).1
+    static func unpackAttribute(_ raw: AnyObject) -> (AXError, CFTypeRef?) {
+        if raw === kCFNull { return (.noValue, nil) }
+        if CFGetTypeID(raw) == AXValueGetTypeID() {
+            let value = raw as! AXValue
+            if AXValueGetType(value) == .axError {
+                var error = AXError.failure
+                AXValueGetValue(value, .axError, &error)
+                return (error, nil)
+            }
+        }
+        return (.success, raw)
+    }
+
+    static func attributes(_ element: AXUIElement, _ names: [String]) -> [(AXError, CFTypeRef?)] {
+        var values: CFArray?
+        let error = AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values)
+        if error == .success, let list = values as? [AnyObject], list.count == names.count {
+            return list.map(unpackAttribute)
+        }
+        if error == .notImplemented {
+            return names.map { attribute(element, $0) }
+        }
+        return Array(repeating: (error, nil), count: names.count)
+    }
+
+    static func stringValue(_ value: CFTypeRef?) -> String? {
         if let string = value as? String { return String(string.prefix(500)) }
         if let number = value as? NSNumber { return number.stringValue }
         return nil
+    }
+
+    static func text(_ element: AXUIElement, _ name: String) -> String? {
+        stringValue(attribute(element, name).1)
     }
 
     static func element(_ source: AXUIElement, _ name: String) -> AXUIElement? {
@@ -253,19 +360,24 @@ enum OsBridge {
         return (value as! AXUIElement)
     }
 
-    static func bounds(_ element: AXUIElement) -> WireRect {
+    static func rectFromAttributes(position: CFTypeRef?, size rawSize: CFTypeRef?) -> WireRect {
         var point = CGPoint.zero
         var size = CGSize.zero
-        if let value = attribute(element, "AXPosition").1, CFGetTypeID(value) == AXValueGetTypeID() {
-            AXValueGetValue(value as! AXValue, .cgPoint, &point)
+        if let position, CFGetTypeID(position) == AXValueGetTypeID() {
+            AXValueGetValue(position as! AXValue, .cgPoint, &point)
         }
-        if let value = attribute(element, "AXSize").1, CFGetTypeID(value) == AXValueGetTypeID() {
-            AXValueGetValue(value as! AXValue, .cgSize, &size)
+        if let rawSize, CFGetTypeID(rawSize) == AXValueGetTypeID() {
+            AXValueGetValue(rawSize as! AXValue, .cgSize, &size)
         }
         func held(_ v: CGFloat) -> CGFloat { v.isFinite ? min(max(v, -1_000_000), 1_000_000) : 0 }
         return WireRect(
             x: Int32(held(point.x)), y: Int32(held(point.y)),
             w: UInt32(max(0, held(size.width))), h: UInt32(max(0, held(size.height))))
+    }
+
+    static func bounds(_ element: AXUIElement) -> WireRect {
+        let vals = attributes(element, ["AXPosition", "AXSize"])
+        return rectFromAttributes(position: vals[0].1, size: vals[1].1)
     }
 
     static func isSecure(role: String, subrole: String?, subroleUnknown: Bool) -> Bool {
@@ -298,23 +410,28 @@ enum OsBridge {
         }
     }
 
-    static func node(_ element: AXUIElement, id: String, parent: String?, depth: UInt32) -> UiNode {
-        let role = text(element, "AXRole") ?? ""
-        let (error, raw) = attribute(element, "AXSubrole")
-        let subrole = raw as? String
+    static func node(_ element: AXUIElement, id: String, parent: String?, depth: UInt32, knownFocused: Bool? = nil) -> UiNode {
+        var keys = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPlaceholderValue", "AXHelp", "AXPosition", "AXSize", "AXEnabled"]
+        if knownFocused == nil { keys.append("AXFocused") }
+        let vals = attributes(element, keys)
+        let role = stringValue(vals[0].1) ?? ""
+        let (error, rawSubrole) = vals[1]
+        let subrole = rawSubrole as? String
         let unknown = error != .success && error != .noValue && error != .attributeUnsupported
         let secure = isSecure(role: role, subrole: subrole, subroleUnknown: unknown)
-        let title = ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXHelp"].lazy
-            .compactMap { text(element, $0) }.first { !$0.isEmpty } ?? ""
+        let placeholder = stringValue(vals[4].1)
+        let title = [stringValue(vals[2].1), stringValue(vals[3].1), placeholder, stringValue(vals[5].1)]
+            .compactMap { $0 }.first { !$0.isEmpty } ?? ""
         var names: CFArray?
         AXUIElementCopyActionNames(element, &names)
+        let focused = knownFocused ?? ((vals[9].1 as? Bool) ?? false)
         return UiNode(
             id: id, role: uiRole(role, subrole), title: title,
             value: secure ? nil : text(element, "AXValue"),
-            placeholder: text(element, "AXPlaceholderValue"),
-            bounds: bounds(element),
-            enabled: (attribute(element, "AXEnabled").1 as? Bool) ?? true,
-            focused: (attribute(element, "AXFocused").1 as? Bool) ?? false,
+            placeholder: placeholder,
+            bounds: rectFromAttributes(position: vals[6].1, size: vals[7].1),
+            enabled: (vals[8].1 as? Bool) ?? true,
+            focused: focused,
             secure: secure, actions: (names as? [String]) ?? [], depth: depth, parent_id: parent)
     }
 
@@ -440,16 +557,38 @@ extension OsBridge {
         return "@e" + String(fnv1a(Data(parts.joined(separator: "\u{1f}").utf8)).prefix(10))
     }
 
+    private static let chromiumLock = NSLock()
+    private static var chromiumCache: [pid_t: (bundlePath: String?, result: Bool)] = [:]
+    static let pureContainerAxRoles: Set<String> = [
+        "AXGroup", "AXScrollArea", "AXSplitGroup", "AXTabGroup", "AXRadioGroup",
+        "AXWebArea", "AXLayoutArea", "AXToolbar",
+    ]
+
     static func isChromium(_ app: NSRunningApplication) -> Bool {
-        let id = (app.bundleIdentifier ?? "").lowercased()
-        if ["com.google.chrome", "org.chromium", "com.microsoft.edgemac", "com.brave.browser", "com.vivaldi", "company.thebrowser"]
-            .contains(where: { id.hasPrefix($0) }) { return true }
-        guard let frameworks = app.bundleURL?.appendingPathComponent("Contents/Frameworks").path else { return false }
-        let entries = (try? FileManager.default.contentsOfDirectory(atPath: frameworks)) ?? []
-        return entries.contains { name in
-            ["Electron Framework", "Chromium", "Chrome Framework", "Edge Framework", "Brave Browser Framework"]
-                .contains { name.contains($0) }
+        let pid = app.processIdentifier
+        let bundlePath = app.bundleURL?.path
+        if let cached = chromiumLock.withLock({ chromiumCache[pid] }), cached.bundlePath == bundlePath {
+            return cached.result
         }
+        let id = (app.bundleIdentifier ?? "").lowercased()
+        let result: Bool
+        if ["com.google.chrome", "org.chromium", "com.microsoft.edgemac", "com.brave.browser", "com.vivaldi", "company.thebrowser"]
+            .contains(where: { id.hasPrefix($0) }) {
+            result = true
+        } else if let frameworks = app.bundleURL?.appendingPathComponent("Contents/Frameworks").path {
+            let entries = (try? FileManager.default.contentsOfDirectory(atPath: frameworks)) ?? []
+            result = entries.contains { name in
+                ["Electron Framework", "Chromium", "Chrome Framework", "Edge Framework", "Brave Browser Framework"]
+                    .contains { name.contains($0) }
+            }
+        } else {
+            result = false
+        }
+        chromiumLock.withLock {
+            if chromiumCache.count > 256 { chromiumCache.removeAll(keepingCapacity: true) }
+            chromiumCache[pid] = (bundlePath, result)
+        }
+        return result
     }
 
     static func enhanceChromium(_ running: NSRunningApplication) -> Bool {
@@ -538,38 +677,81 @@ extension OsBridge {
         let deadline = Date().addingTimeInterval(seconds)
         var next = 0
         var reached = false
-        func keep(_ element: AXUIElement, _ entry: inout UiNode) {
-            let key = nodeKey(pid: pid, node: entry, identifier: text(element, "AXIdentifier") ?? "", depth: entry.depth)
+        func keep(_ element: AXUIElement, _ entry: inout UiNode, identifier: String) {
+            let key = nodeKey(pid: pid, node: entry, identifier: identifier, depth: entry.depth)
             let count = (seen[key] ?? 0) + 1
             seen[key] = count
             entry.id = count == 1 ? key : "\(key)-\(count)"
             found.append(BridgeElement(element: element, node: entry))
         }
+        let probeKeys = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXChildren"]
+        let detailKeys = ["AXPlaceholderValue", "AXHelp", "AXValue", "AXPosition", "AXSize", "AXEnabled", "AXIdentifier"]
+        let detailKeysWithFocused = detailKeys + ["AXFocused"]
+        let secureKeys = ["AXPosition", "AXSize", "AXEnabled", "AXIdentifier"]
+        let secureKeysWithFocused = secureKeys + ["AXFocused"]
         while next < pending.count && next < maxVisited && Date() < deadline {
             let (current, parent, depth) = pending[next]
             next += 1
-            var entry = node(current, id: "", parent: parent, depth: depth)
+            let probe = attributes(current, probeKeys)
+            let rawRole = stringValue(probe[0].1) ?? ""
+            let (subErr, rawSub) = probe[1]
+            let subrole = rawSub as? String
+            let unknown = subErr != .success && subErr != .noValue && subErr != .attributeUnsupported
+            let secure = isSecure(role: rawRole, subrole: subrole, subroleUnknown: unknown)
+            let axTitle = stringValue(probe[2].1)
+            let axDesc = stringValue(probe[3].1)
+            let children = secure ? [] : ((probe[4].1 as? [AXUIElement]) ?? [])
+            let matchedFocused = focused.map { CFEqual($0, current) }
+            let isFocused = matchedFocused ?? false
+            if isFocused { reached = true }
             var nearest = parent
-            if let focused {
-                entry.focused = CFEqual(focused, current)
-                reached = reached || entry.focused
+            let skipContainer = depth > 0 && !isFocused && !secure && pureContainerAxRoles.contains(rawRole)
+                && (axTitle ?? "").isEmpty && (axDesc ?? "").isEmpty
+            if !skipContainer {
+                let mappedRole = uiRole(rawRole, subrole)
+                if secure {
+                    let details = attributes(current, matchedFocused == nil ? secureKeysWithFocused : secureKeys)
+                    let nodeFocused = matchedFocused ?? ((details[4].1 as? Bool) ?? false)
+                    let title = [axTitle, axDesc].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+                    var names: CFArray?
+                    AXUIElementCopyActionNames(current, &names)
+                    var entry = UiNode(
+                        id: "", role: mappedRole, title: title, value: nil, placeholder: nil,
+                        bounds: rectFromAttributes(position: details[0].1, size: details[1].1),
+                        enabled: (details[2].1 as? Bool) ?? true, focused: nodeFocused,
+                        secure: true, actions: (names as? [String]) ?? [], depth: depth, parent_id: parent)
+                    keep(current, &entry, identifier: stringValue(details[3].1) ?? "")
+                    nearest = entry.id
+                } else {
+                    let details = attributes(current, matchedFocused == nil ? detailKeysWithFocused : detailKeys)
+                    let placeholder = stringValue(details[0].1)
+                    let title = [axTitle, axDesc, placeholder, stringValue(details[1].1)]
+                        .compactMap { $0 }.first { !$0.isEmpty } ?? ""
+                    let value = stringValue(details[2].1)
+                    let nodeFocused = matchedFocused ?? ((details[7].1 as? Bool) ?? false)
+                    let labeled = !title.isEmpty || !(value ?? "").isEmpty
+                    if depth == 0 || nodeFocused || interactiveRoles.contains(mappedRole) || labeled {
+                        var names: CFArray?
+                        AXUIElementCopyActionNames(current, &names)
+                        var entry = UiNode(
+                            id: "", role: mappedRole, title: title, value: value, placeholder: placeholder,
+                            bounds: rectFromAttributes(position: details[3].1, size: details[4].1),
+                            enabled: (details[5].1 as? Bool) ?? true, focused: nodeFocused,
+                            secure: false, actions: (names as? [String]) ?? [], depth: depth, parent_id: parent)
+                        keep(current, &entry, identifier: stringValue(details[6].1) ?? "")
+                        nearest = entry.id
+                    }
+                }
             }
-            let labeled = !entry.title.isEmpty || !(entry.value ?? "").isEmpty
-            if depth == 0 || entry.secure || entry.focused || interactiveRoles.contains(entry.role) || labeled {
-                keep(current, &entry)
-                nearest = entry.id
-            }
-            if entry.secure { continue }
-            let children = (attribute(current, "AXChildren").1 as? [AXUIElement]) ?? []
+            if secure { continue }
             let room = max(0, maxVisited - pending.count)
             pending += children.filter { child in !roots.contains { CFEqual($0, child) } }
                 .prefix(room).map { ($0, nearest, depth + 1) }
         }
         if let focused, !reached, !insideSecureField(focused) {
             let (parent, depth) = anchor(focused, in: found)
-            var entry = node(focused, id: "", parent: parent, depth: depth)
-            entry.focused = true
-            keep(focused, &entry)
+            var entry = node(focused, id: "", parent: parent, depth: depth, knownFocused: true)
+            keep(focused, &entry, identifier: text(focused, "AXIdentifier") ?? "")
         }
         found = trim(found, to: maxNodes)
         snapshot.nodes = found.map(\.node)
@@ -746,16 +928,13 @@ extension OsBridge {
     private static func grab(_ rect: CGRect, nominal: Bool, deadline: DispatchTime) -> (ran: Bool, image: CGImage?) {
         var path = [CChar](repeating: 0, count: 4096)
         guard proc_pidpath(getpid(), &path, UInt32(path.count)) > 0 else { return (false, nil) }
-        let helper = FileManager.default.temporaryDirectory.appendingPathComponent("starfall-grab-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: helper) }
         let process = Process()
         let output = Pipe()
-        process.executableURL = helper
+        process.executableURL = URL(fileURLWithPath: String(cString: path))
         process.arguments = ["--grab"] + [rect.minX, rect.minY, rect.width, rect.height, nominal ? 1 : 0].map { "\($0)" } + ["\(getpid())"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         do {
-            try FileManager.default.copyItem(at: URL(fileURLWithPath: String(cString: path)), to: helper)
             try process.run()
         } catch { return (false, nil) }
         let data: Data? = bounded(until: deadline) { $0(output.fileHandleForReading.readDataToEndOfFile()) }
@@ -764,11 +943,21 @@ extension OsBridge {
         return (true, source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })
     }
 
-    static func capture(_ rect: CGRect, nominal: Bool = false, timeout: Double = 5, inProcess: Bool = false) -> CGImage? {
+    static func capture(_ rect: CGRect, nominal: Bool = false, timeout: Double = 5, inProcess: Bool = true) -> CGImage? {
         guard CGPreflightScreenCaptureAccess(), !rect.isEmpty else { return nil }
+        if #available(macOS 13.0, *), let frame = LiveFrameStream.shared.currentFrame(),
+           let cropped = frame.image(cropping: rect) {
+            return cropped
+        }
         if #available(macOS 14.0, *) {
             let deadline = DispatchTime.now() + timeout
-            if inProcess { return screenshot(rect, nominal: nominal, deadline: deadline) }
+            if inProcess {
+                if let image = screenshot(rect, nominal: nominal, deadline: deadline) { return image }
+                if DispatchTime.now() < deadline {
+                    return grab(rect, nominal: nominal, deadline: deadline).image
+                }
+                return nil
+            }
             let result = grab(rect, nominal: nominal, deadline: deadline)
             return result.ran ? result.image : screenshot(rect, nominal: nominal, deadline: deadline)
         }
@@ -776,6 +965,39 @@ extension OsBridge {
         guard !ids.isEmpty, let list = CFArrayCreate(nil, &ids, ids.count, nil) else { return nil }
         let resolution: CGWindowImageOption = nominal ? .nominalResolution : .bestResolution
         return CGImage(windowListFromArrayScreenBounds: rect, windowArray: list, imageOption: [resolution, .boundsIgnoreFraming])
+    }
+
+    static func frameHash(_ buffer: CVPixelBuffer, crop: CGRect? = nil) -> String? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let raw = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        guard width > 0, height > 0, stride >= width * 4 else { return nil }
+        let rx = crop.map { max(0, min(width - 1, Int($0.minX))) } ?? 0
+        let ry = crop.map { max(0, min(height - 1, Int($0.minY))) } ?? 0
+        let rw = crop.map { min(width - rx, max(0, Int($0.width))) } ?? width
+        let rh = crop.map { min(height - ry, max(0, Int($0.height))) } ?? height
+        guard rw > 0, rh > 0 else { return nil }
+        let ptr = raw.assumingMemoryBound(to: UInt8.self)
+        var hash: UInt64 = 0xcbf29ce484222325
+        for gy in 0..<30 {
+            let py = min(height - 1, ry + (gy * rh + rh / 2) / 30)
+            let row = ptr.advanced(by: py * stride)
+            for gx in 0..<48 {
+                let px = min(width - 1, rx + (gx * rw + rw / 2) / 48)
+                let off = px * 4
+                let b = UInt32(row[off])
+                let g = UInt32(row[off + 1])
+                let r = UInt32(row[off + 2])
+                let luma = UInt8((r * 77 + g * 150 + b * 29) >> 8)
+                hash ^= UInt64(luma)
+                hash = hash &* 0x100000001b3
+            }
+        }
+        let hex = String(hash, radix: 16)
+        return String(repeating: "0", count: 16 - hex.count) + hex
     }
 
     static func frameHash(_ image: CGImage) -> String? {

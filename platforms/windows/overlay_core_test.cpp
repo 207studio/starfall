@@ -60,7 +60,10 @@ void annotations() {
     Desk desk;
     Stage stage;
     stage.apply(marks, desk, 10);
-    CHECK(stage.visible && stage.annotations_only && stage.annotations_display.area.x == -1280 && stage.wake(13.9) > 0);
+    CHECK(stage.visible && stage.annotations_only && stage.annotations_display.area.x == -1280);
+    CHECK(std::fabs(stage.wake(10) - (4.0 - kAnnotationFade)) < 1e-9 && stage.wake(10) > kCalmFrame);
+    CHECK(stage.wake(13.82) == kCalmFrame && stage.wake(13.9) > 0);
+    CHECK(stage.wake(13.99) > 0 && stage.wake(13.99) < kCalmFrame);
     stage.settle(14);
     CHECK(!stage.visible && stage.annotations.empty() && stage.wake(14) == kNeverWake);
     const auto clear = command(R"({"type":"clear_annotations"})");
@@ -89,8 +92,14 @@ void annotations() {
     CHECK(!stage.visible && stage.annotations.empty());
     stage.apply(marks, desk, 36);
     stage.apply(marks, desk, 39);
-    CHECK(stage.annotations_since == 39 && stage.annotations_ttl == 4 && stage.wake(40) > 0);
+    CHECK(stage.annotations_since == 39 && stage.annotations_ttl == 4 && stage.wake(40) > kCalmFrame);
+    CHECK(std::fabs(stage.wake(40) - (3.0 - kAnnotationFade)) < 1e-9);
     CHECK(stage.wake(43) == kNeverWake && !stage.visible);
+    stage.apply(command(R"({"type":"summon"})"), desk, 50);
+    CHECK(stage.wake(50 + kRestAfter) == kNeverWake);
+    stage.apply(marks, desk, 60);
+    CHECK(!stage.annotations_only && std::fabs(stage.wake(60) - (4.0 - kAnnotationFade)) < 1e-9);
+    CHECK(stage.wake(63.9) == kCalmFrame && stage.wake(64) == kNeverWake && stage.visible && stage.annotations.empty());
 }
 
 void double_escape() {
@@ -435,6 +444,8 @@ void replies() {
     CHECK(bridge_reply_script(9007199254740991LL, false, 503, "") == head + "9007199254740991,false,503,\"\")");
     CHECK(bridge_reply_script(-1, true, 204, "\\\n</script>") == head + "-1,true,204,\"\\\\\\u000a\\u003c/script>\")");
     CHECK(bridge_reply_script(2, true, 200, "\xED\x82\xA4") == head + "2,true,200,\"\xED\x82\xA4\")");
+    CHECK(visible_script(true) == "window.__starfallVisible && window.__starfallVisible(true)");
+    CHECK(visible_script(false) == "window.__starfallVisible && window.__starfallVisible(false)");
     CHECK(is_utf8("") && is_utf8("a\xED\x82\xA4\xF0\x9F\x8C\x9F"));
     for (const char* bad : {"\xFF", "a\x80", "\xED\x82", "\xC0\x80", "\xED\xA0\x80"}) CHECK(!is_utf8(bad));
 }

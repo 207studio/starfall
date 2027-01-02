@@ -584,6 +584,9 @@ enum BridgeOps {
         case "cursor_pos": return cursorPosition()
         case "element_at": return elementAt(request)
         case "capture": return capture()
+        case "stop_stream":
+            LiveFrameStream.shared.stop()
+            return BridgeResponse(json: #"{"ok":true}"#, ok: true)
         case "wait_frame_change": return waitFrameChange(request)
         case "frame_hash":
             let window = observed?.window_bounds.quartzRect ?? .zero
@@ -837,7 +840,7 @@ enum BridgeOps {
         return outcome(ok, rung, ok ? "\(request.op) \(id)" : "\(request.op) failed with AXError \(error.rawValue)")
     }
 
-    static func pollHash(_ window: CGRect, timeout: Double = 5, inProcess: Bool = false) -> String? {
+    static func pollHash(_ window: CGRect, timeout: Double = 5, inProcess: Bool = true) -> String? {
         let area = window.isEmpty ? CGDisplayBounds(CGMainDisplayID()) : window
         return OsBridge.capture(area, nominal: true, timeout: timeout, inProcess: inProcess).flatMap(OsBridge.frameHash)
     }
@@ -878,8 +881,8 @@ enum BridgeOps {
     }
 
     static func capture() -> BridgeResponse {
-        if Daemon.active, let frame = LiveFrameStream.shared.latestFrame(waitMs: 300) {
-            return encodeCapture(frame.image, points: frame.bounds.width)
+        if Daemon.active, let frame = LiveFrameStream.shared.latestFrame(waitMs: 300), let image = frame.image() {
+            return encodeCapture(image, points: frame.bounds.width)
         }
         guard CGPreflightScreenCaptureAccess() else { return failure("permission_denied", "screen recording permission required") }
         let display = CGMainDisplayID()
@@ -947,7 +950,7 @@ enum Daemon {
             while let line = readLine() {
                 if line.allSatisfy(\.isWhitespace) { continue }
                 let request = autoreleasepool { BridgeRequest.parse(Data(line.utf8)) }
-                if let request, ["capture", "frame_hash", "wait_frame_change", "audio_start", "audio_stop", "audio_poll"].contains(request.op) {
+                if let request, ["capture", "frame_hash", "wait_frame_change", "stop_stream", "audio_start", "audio_stop", "audio_poll"].contains(request.op) {
                     autoreleasepool {
                         print(BridgeOps.handle(request).json)
                         fflush(stdout)
@@ -1168,18 +1171,20 @@ enum SelfTest {
             memset(base, 255, stride * 60)
             memset(base.advanced(by: stride * 60), 0, stride * 60)
             CVPixelBufferUnlockBaseAddress(buffer, [])
-            if let image = LiveFrameStream.copyImage(buffer), let digest = OsBridge.frameHash(image) {
+            if let digest = OsBridge.frameHash(buffer), let image = LiveFrameStream.copyImage(buffer) {
                 let display = CGRect(x: -384, y: 10, width: 384, height: 240)
-                let frame = LiveFrameStream.Frame(image: image, bounds: display, hash: digest, seq: 1, timestamp: 0)
+                let frame = LiveFrameStream.Frame(buffer: buffer, bounds: display, hash: digest, seq: 1, timestamp: 0)
                 let bottom = CGRect(x: -384, y: 130, width: 384, height: 120)
                 check(frame.digest(in: bottom) == OsBridge.fnv1a(Data(count: 48 * 30)) && digest != frame.digest(in: bottom), "scaled window crop")
                 check(frame.digest(in: .zero) == digest && frame.digest(in: bottom.offsetBy(dx: 1, dy: 0)) == digest, "empty and offscreen use cached hash")
+                check(frame.image(cropping: bottom)?.height == 60, "lazy cropped CGImage")
                 let jpeg = object(BridgeOps.encodeCapture(image, points: display.width))
                 let bytes = Data(base64Encoded: jpeg["bytes_b64"] as? String ?? "") ?? Data()
                 check(bytes.starts(with: [0xff, 0xd8]) && jpeg["scale_factor"] as? Double == 0.5 &&
                       jpeg["content_hash"] as? String == OsBridge.fnv1a(bytes), "in-memory JPEG")
             } else { check(false, "copy BGRA frame") }
         } else { check(false, "synthetic frame buffer") }
+        check(send(#"{"op":"stop_stream","args":{}}"#)?.json == #"{"ok":true}"#, "stop_stream ack")
         for request in [#"{"op":"frame_hash"}"#, #"{"op":"capture"}"#] {
             let began = Date()
             let response = send(request)
@@ -1208,13 +1213,15 @@ enum SelfTest {
         }
         let session = daemon(
             #"{"op":"permissions","args":{}}"# + "\n\nnot json\n" + #"{"op":"cursor_pos"}"# + "\n"
+                + #"{"op":"stop_stream","args":{}}"# + "\n"
                 + #"{"op":"quit"}"# + "\n" + #"{"op":"permissions"}"# + "\n")
-        check(session?.status == 0 && session?.lines.count == 4, "daemon replies once per request and stops at quit")
-        if let lines = session?.lines, lines.count == 4 {
+        check(session?.status == 0 && session?.lines.count == 5, "daemon replies once per request and stops at quit")
+        if let lines = session?.lines, lines.count == 5 {
             check(lines[0]["accessibility"] is Bool, "daemon permissions")
             check(lines[1]["error"] as? String == "invalid_request", "daemon survives bad input")
             check(lines[2]["x"] is NSNumber && lines[2]["y"] is NSNumber, "daemon cursor_pos")
-            check(lines[3]["ok"] as? Bool == true, "daemon quit ack")
+            check(lines[3]["ok"] as? Bool == true, "daemon stop_stream ack")
+            check(lines[4]["ok"] as? Bool == true, "daemon quit ack")
         }
         let ended = daemon(#"{"op":"permissions"}"#)
         check(ended?.status == 0 && ended?.lines.count == 1, "daemon exits cleanly on EOF")

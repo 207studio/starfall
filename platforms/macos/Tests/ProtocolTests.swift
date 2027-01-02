@@ -89,7 +89,18 @@ enum ProtocolTests {
         expect(stage.voice == .listening, "early voice is kept")
         expect(stage.needsAnimation(at: 100), "active voice keeps animating")
         stage.apply(.voiceState(.idle, audioLevel: nil), now: 3, desktop: desktop)
-        expect(stage.needsAnimation(at: 6.9) && !stage.needsAnimation(at: 7), "idle rests after four seconds")
+        expect(!stage.needsAnimation(at: 3), "static summon rests immediately without guided halo")
+        let guideCmd = OverlayCommand.guide(
+            display: WireRect(x: 0, y: 0, w: 1280, h: 800),
+            step: GuideStep(index: 0, total: 2, targetRef: nil, rect: WireRect(x: 10, y: 10, w: 80, h: 30),
+                            title: "Click", hint: "Here", advanceOn: .clickInRect))
+        stage.apply(guideCmd, now: 3, desktop: desktop)
+        expect(stage.needsAnimation(at: 6.9) && !stage.needsAnimation(at: 7), "guided halo rests after four seconds")
+        let glideCmd = OverlayCommand.show(ShowCommand(
+            display: WireRect(x: 0, y: 0, w: 1280, h: 800), window: nil, target: nil,
+            cursor: WirePoint(x: 200, y: 200), clickRipple: true, gaze: nil, phase: .acting, label: "", elapsedMs: 0))
+        stage.apply(glideCmd, now: 7, desktop: desktop)
+        expect(stage.needsAnimation(at: 7.1) && stage.needsAnimation(at: 7.3) && !stage.needsAnimation(at: 7.4), "show animates only during glide and ripple")
         stage.apply(.dismiss, now: 8, desktop: desktop)
         stage.settle(now: 9)
         expect(!stage.visible && !stage.needsAnimation(at: 9), "dismiss ends quiet")
@@ -129,12 +140,12 @@ enum ProtocolTests {
         renderer.draw(stage, now: 3, scale: 2)
         expect(renderer.annotationsLayer.sublayers?.count == 4, "redraw after clearing")
         stage.settle(now: 4.999)
-        expect(stage.visible && stage.needsAnimation(at: 5), "finite annotations schedule expiration")
+        expect(stage.visible && !stage.needsAnimation(at: 4.999) && stage.annotationExpiry(at: 4.999) != nil, "finite annotations use one-shot expiration")
         stage.settle(now: 5)
-        expect(!stage.visible && stage.annotations.isEmpty && !stage.needsAnimation(at: 5), "ttl expiry")
+        expect(!stage.visible && stage.annotations.isEmpty && !stage.needsAnimation(at: 5) && stage.annotationExpiry(at: 5) == nil, "ttl expiry")
         stage.apply(.annotate(display: display, items: items, ttlMs: 0), now: 6, desktop: desktop)
         stage.settle(now: 100)
-        expect(stage.visible && !stage.needsAnimation(at: 100), "persistent annotations rest")
+        expect(stage.visible && !stage.needsAnimation(at: 100) && stage.annotationExpiry(at: 100) == nil, "persistent annotations rest")
         stage.apply(.summon(display: nil, at: nil), now: 101, desktop: desktop)
         stage.apply(command, now: 102, desktop: desktop)
         expect(stage.screen == main && stage.separateAnnotations?.screen == CGRect(display), "independent screens")

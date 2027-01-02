@@ -13,6 +13,7 @@ using std::min;
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "overlay_core.h"
 #include "win_util.h"
@@ -89,15 +90,22 @@ public:
         fonts[0].reset(new Gdiplus::Font(family.get(), 15, Gdiplus::FontStyleBold, Gdiplus::UnitPixel));
         fonts[1].reset(new Gdiplus::Font(family.get(), 14, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel));
         fonts[2].reset(new Gdiplus::Font(family.get(), 12, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel));
+        scratch_bitmap.reset(new Gdiplus::Bitmap(1, 1, PixelFormat32bppPARGB));
+        scratch_graphics.reset(new Gdiplus::Graphics(scratch_bitmap.get()));
+        scratch_graphics->SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
     }
     const Gdiplus::Font* font(Font f) const { return fonts[static_cast<int>(f)].get(); }
     double width(const std::string& text, Font f) {
-        Gdiplus::Bitmap bitmap(1, 1, PixelFormat32bppPARGB);
-        Gdiplus::Graphics g(&bitmap);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+        if (text.empty()) return 0;
+        auto& cache = widths[static_cast<int>(f)];
+        const auto found = cache.find(text);
+        if (found != cache.end()) return found->second;
         const std::wstring wide = sfw::widen(text);
         Gdiplus::RectF box;
-        g.MeasureString(wide.c_str(), static_cast<int>(wide.size()), font(f), Gdiplus::PointF(0, 0), format.get(), &box);
+        scratch_graphics->MeasureString(wide.c_str(), static_cast<int>(wide.size()), font(f), Gdiplus::PointF(0, 0),
+                                        format.get(), &box);
+        if (cache.size() >= kWidthCacheLimit) cache.clear();
+        cache.emplace(text, box.Width);
         return box.Width;
     }
     void write(Gdiplus::Graphics& g, const Line& line, double x, double y, Font f, std::uint32_t rgb) const {
@@ -107,9 +115,13 @@ public:
     }
 
 private:
+    static constexpr std::size_t kWidthCacheLimit = 4096;
     std::unique_ptr<Gdiplus::FontFamily> family;
     std::unique_ptr<Gdiplus::StringFormat> format;
     std::unique_ptr<Gdiplus::Font> fonts[3];
+    std::unique_ptr<Gdiplus::Bitmap> scratch_bitmap;
+    std::unique_ptr<Gdiplus::Graphics> scratch_graphics;
+    std::unordered_map<std::string, double> widths[3];
 };
 
 class Surface {
@@ -450,7 +462,7 @@ struct Panes {
             const Area screen = o.annotations_display.area;
             const double fade = o.annotations_ttl <= 0
                 ? 1.0
-                : std::clamp((o.annotations_since + o.annotations_ttl - now) / std::min(o.annotations_ttl, 0.18), 0.0, 1.0);
+                : std::clamp((o.annotations_since + o.annotations_ttl - now) / std::min(o.annotations_ttl, kAnnotationFade), 0.0, 1.0);
             annotations.show(screen, fade, std::to_string(o.annotations_generation),
                              [&](Gdiplus::Graphics& g) { paint_annotations(g, o.annotations, screen, desktop.face); });
         }
@@ -510,7 +522,6 @@ struct Inbox {
 
 DWORD WINAPI read_stdin(void* context) {
     Inbox& inbox = *static_cast<Inbox*>(context);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     std::string line;
     bool overlong = false, done = false;
@@ -553,30 +564,26 @@ void wait(HANDLE signal, HANDLE timer, double deadline) {
         if (deadline >= 0) {
             const double left = deadline - seconds();
             if (left <= 0) return;
-            pause = static_cast<DWORD>(std::ceil(left * 1000));
+            pause = static_cast<DWORD>(std::min<double>(std::ceil(left * 1000), 3600000.0));
             LARGE_INTEGER due;
             due.QuadPart = -static_cast<LONGLONG>(std::ceil(left * 1e7));
             armed = timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
             if (armed) pause = INFINITE;
+        } else if (timer) {
+            CancelWaitableTimer(timer);
         }
         const HANDLE handles[] = {signal, timer};
         const DWORD woken = MsgWaitForMultipleObjectsEx(armed ? 2 : 1, handles, pause, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        if (woken == WAIT_OBJECT_0 || woken == WAIT_FAILED) return;
+        if (woken == WAIT_OBJECT_0 || woken == WAIT_FAILED) {
+            if (armed) CancelWaitableTimer(timer);
+            return;
+        }
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
     }
 }
 
-void refuse_throttling() {
-    PROCESS_POWER_THROTTLING_STATE state{};
-    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
-}
-
 int serve() {
-    refuse_throttling();
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSW type{};
     type.lpfnWndProc = pass_through;

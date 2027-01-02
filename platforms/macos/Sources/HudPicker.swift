@@ -312,7 +312,7 @@ extension HudController {
         rememberFocus()
         picker.savedSelection = picker.selection
         sendTargets(preview: true)
-        panel.orderOut(nil)
+        hidePanel()
         displayOverlays(interactive: true)
         picker.hoverTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
             self?.picker.overlays.forEach { ($0.contentView as? InteractiveTargetPicker)?.refreshHover() }
@@ -376,7 +376,7 @@ extension HudController {
             restoreFocus()
         } else {
             clearOverlays()
-            panel.orderOut(nil)
+            hidePanel()
         }
     }
 }

@@ -12,6 +12,7 @@
 #include <iostream>
 #include <iterator>
 #include <sstream>
+#include <unordered_map>
 
 #include "os_bridge_linux.h"
 
@@ -73,7 +74,7 @@ bool open_pipe(int (&ends)[2]) {
     return true;
 }
 
-sfl::os::Output capture(const std::vector<std::string>& args) {
+sfl::os::Output capture_with(const std::vector<std::string>& args, int timeout_ms, std::size_t max_bytes) {
     sfl::os::Output result;
     int ends[2];
     if (!open_pipe(ends)) return result;
@@ -83,17 +84,21 @@ sfl::os::Output capture(const std::vector<std::string>& args) {
         close(ends[0]);
         return result;
     }
-    const auto deadline = Clock::now() + std::chrono::milliseconds(kTimeoutMs);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     pollfd watched{ends[0], POLLIN, 0};
     char chunk[4096];
-    while (result.text.size() <= kMaxOutput && poll(&watched, 1, remaining_ms(deadline)) > 0) {
+    while (result.text.size() <= max_bytes && poll(&watched, 1, remaining_ms(deadline)) > 0) {
         const ssize_t got = read(ends[0], chunk, sizeof(chunk));
         if (got <= 0) break;
         result.text.append(chunk, static_cast<std::size_t>(got));
     }
     close(ends[0]);
-    result.ok = settle(child, deadline);
+    result.ok = settle(child, deadline) && result.text.size() <= max_bytes;
     return result;
+}
+
+sfl::os::Output capture(const std::vector<std::string>& args) {
+    return capture_with(args, kTimeoutMs, kMaxOutput);
 }
 
 bool feed(const std::vector<std::string>& args, const std::string& input) {
@@ -128,18 +133,30 @@ bool launch(const std::vector<std::string>& args, int wait_ms) {
 }
 
 bool has_tool(const std::string& name) {
+    static std::unordered_map<std::string, bool> cache;
+    const auto hit = cache.find(name);
+    if (hit != cache.end()) return hit->second;
     const char* value = std::getenv("PATH");
     std::istringstream path(value ? value : "");
+    bool found = false;
     for (std::string dir; std::getline(path, dir, ':');) {
         const std::string file = dir + "/" + name;
         struct stat info {};
-        if (!dir.empty() && stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode) && access(file.c_str(), X_OK) == 0)
-            return true;
+        if (!dir.empty() && stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode) && access(file.c_str(), X_OK) == 0) {
+            found = true;
+            break;
+        }
     }
-    return false;
+    cache.emplace(name, found);
+    return found;
 }
 
 sfl::os::Output grab(const std::string& tool) {
+    if (tool == "import") {
+        sfl::os::Output frame = capture_with(sfl::os::capture_command(tool, "-"), kGrabTimeoutMs, kMaxFrame);
+        frame.ok = frame.ok && !frame.text.empty();
+        return frame;
+    }
     sfl::os::Output frame;
     char dir[] = "/tmp/starfall-XXXXXX";
     if (!mkdtemp(dir)) return frame;
@@ -208,7 +225,9 @@ int self_test() {
     parsed = sfl::Json();
     const std::string audio = sfl::os::handle(R"({"op":"audio_caps"})", host).json;
     check(sfl::JsonReader(audio).document(parsed) && parsed.get("mic_available"), "audio_caps");
-    std::istringstream in("{\"op\":\"nope\"}\n{\"op\":\"quit\"}\n{\"op\":\"audio_caps\"}\n");
+    const sfl::os::Reply stopped = sfl::os::handle(R"({"op":"stop_stream","args":{}})", host);
+    check(stopped.ok && !stopped.quit && stopped.json == R"({"ok":true})", "stop_stream");
+    std::istringstream in("{\"op\":\"nope\"}\n{\"op\":\"stop_stream\"}\n{\"op\":\"quit\"}\n{\"op\":\"audio_caps\"}\n");
     std::ostringstream out;
     sfl::os::serve(in, out, host);
     const std::string lines = out.str();

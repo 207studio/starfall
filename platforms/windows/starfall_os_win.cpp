@@ -25,6 +25,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 namespace Gdiplus {
@@ -156,11 +157,23 @@ public:
     Held() = default;
     Held(Held&& other) noexcept : at(other.at) { other.at = nullptr; }
     Held& operator=(Held&& other) noexcept {
-        std::swap(at, other.at);
+        if (this != &other) {
+            if (at) at->Release();
+            at = other.at;
+            other.at = nullptr;
+        }
         return *this;
     }
     ~Held() {
         if (at) at->Release();
+    }
+    static Held share(T* ptr) {
+        Held out;
+        if (ptr) {
+            ptr->AddRef();
+            out.at = ptr;
+        }
+        return out;
     }
     T** put() { return &at; }
     void** raw() { return reinterpret_cast<void**>(&at); }
@@ -188,6 +201,7 @@ struct Automation {
     Held<IUIAutomation> client;
     Held<IUIAutomationCacheRequest> cache;
     Held<IUIAutomationTreeWalker> walker;
+    std::unordered_map<std::string, Element> elements;
     bool ready = false;
 
     Automation() {
@@ -202,14 +216,47 @@ struct Automation {
         if (FAILED(client->CreateCacheRequest(cache.put())) || FAILED(client->get_ControlViewWalker(walker.put()))) return;
         for (const PROPERTYID property :
              {UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_BoundingRectanglePropertyId, UIA_IsEnabledPropertyId,
-              UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId, UIA_ClassNamePropertyId, UIA_IsValuePatternAvailablePropertyId})
+              UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId, UIA_ClassNamePropertyId,
+              UIA_IsValuePatternAvailablePropertyId, UIA_RuntimeIdPropertyId, UIA_ValueValuePropertyId,
+              UIA_ValueIsReadOnlyPropertyId})
             if (FAILED(cache->AddProperty(property))) return;
         ready = true;
     }
 };
 
+Automation* g_ui = nullptr;
+
+struct AutomationScope {
+    std::unique_ptr<Automation> owned;
+    Automation* previous = nullptr;
+
+    AutomationScope() : owned(std::make_unique<Automation>()), previous(g_ui) { g_ui = owned.get(); }
+    AutomationScope(const AutomationScope&) = delete;
+    AutomationScope& operator=(const AutomationScope&) = delete;
+    ~AutomationScope() { g_ui = previous; }
+};
+
+struct AutomationLease {
+    std::unique_ptr<Automation> local;
+    Automation* ui = nullptr;
+
+    AutomationLease() {
+        if (g_ui) {
+            ui = g_ui;
+        } else {
+            local = std::make_unique<Automation>();
+            ui = local.get();
+        }
+    }
+    Automation& get() const { return *ui; }
+};
+
+std::string read_bstr(BSTR text) {
+    return text ? sfw::narrow(std::wstring(text, std::min<UINT>(SysStringLen(text), 500)).c_str()) : std::string();
+}
+
 std::string take(BSTR text) {
-    const std::string out = text ? sfw::narrow(std::wstring(text, std::min<UINT>(SysStringLen(text), 500)).c_str()) : std::string();
+    const std::string out = read_bstr(text);
     SysFreeString(text);
     return out;
 }
@@ -221,10 +268,9 @@ Held<Pattern> pattern_of(IUIAutomationElement* element, PATTERNID id) {
     return pattern;
 }
 
-std::string runtime_id(IUIAutomationElement* element) {
-    SAFEARRAY* parts = nullptr;
+std::string format_runtime_id(SAFEARRAY* parts) {
     std::string out;
-    if (FAILED(element->GetRuntimeId(&parts)) || !parts) return out;
+    if (!parts) return out;
     LONG first = 0, last = -1;
     if (SUCCEEDED(SafeArrayGetLBound(parts, 1, &first)) && SUCCEEDED(SafeArrayGetUBound(parts, 1, &last)))
         for (LONG i = first; i <= last; ++i) {
@@ -232,6 +278,21 @@ std::string runtime_id(IUIAutomationElement* element) {
             if (FAILED(SafeArrayGetElement(parts, &i, &part))) break;
             out += (out.empty() ? "" : ".") + std::to_string(part);
         }
+    return out;
+}
+
+std::string runtime_id(IUIAutomationElement* element) {
+    VARIANT cached;
+    VariantInit(&cached);
+    std::string out;
+    if (SUCCEEDED(element->GetCachedPropertyValueEx(UIA_RuntimeIdPropertyId, TRUE, &cached)) &&
+        cached.vt == (VT_ARRAY | VT_I4) && cached.parray)
+        out = format_runtime_id(cached.parray);
+    VariantClear(&cached);
+    if (!out.empty()) return out;
+    SAFEARRAY* parts = nullptr;
+    if (FAILED(element->GetRuntimeId(&parts)) || !parts) return out;
+    out = format_runtime_id(parts);
     SafeArrayDestroy(parts);
     return out;
 }
@@ -279,15 +340,41 @@ bool read_node(IUIAutomationElement* element, bool secure, sfb::Node& node) {
                            offered.vt == VT_BOOL && offered.boolVal != VARIANT_FALSE;
     VariantClear(&offered);
     if (!has_value) return true;
+    bool got_value = false;
+    VARIANT cached_value;
+    VariantInit(&cached_value);
+    if (SUCCEEDED(element->GetCachedPropertyValueEx(UIA_ValueValuePropertyId, TRUE, &cached_value)) &&
+        cached_value.vt == VT_BSTR) {
+        node.value = read_bstr(cached_value.bstrVal);
+        node.has_value = true;
+        got_value = true;
+    }
+    VariantClear(&cached_value);
+    bool got_read_only = type != UIA_DocumentControlTypeId;
+    if (!got_read_only) {
+        VARIANT cached_ro;
+        VariantInit(&cached_ro);
+        if (SUCCEEDED(element->GetCachedPropertyValueEx(UIA_ValueIsReadOnlyPropertyId, TRUE, &cached_ro)) &&
+            cached_ro.vt == VT_BOOL) {
+            if (cached_ro.boolVal == VARIANT_FALSE) node.role = "text_area";
+            got_read_only = true;
+        }
+        VariantClear(&cached_ro);
+    }
+    if (got_value && got_read_only) return true;
     const auto value = pattern_of<IUIAutomationValuePattern>(element, UIA_ValuePatternId);
     if (!value) return true;
-    BSTR text = nullptr;
-    BOOL read_only = TRUE;
-    if (SUCCEEDED(value->get_CurrentValue(&text))) {
-        node.value = take(text);
-        node.has_value = true;
+    if (!got_value) {
+        BSTR text = nullptr;
+        if (SUCCEEDED(value->get_CurrentValue(&text))) {
+            node.value = take(text);
+            node.has_value = true;
+        }
     }
-    if (type == UIA_DocumentControlTypeId && SUCCEEDED(value->get_CurrentIsReadOnly(&read_only)) && !read_only) node.role = "text_area";
+    if (!got_read_only) {
+        BOOL read_only = TRUE;
+        if (SUCCEEDED(value->get_CurrentIsReadOnly(&read_only)) && !read_only) node.role = "text_area";
+    }
     return true;
 }
 
@@ -335,7 +422,9 @@ std::string node_id(HWND window, IUIAutomationElement* element) {
 }
 
 bool observe_uia(HWND window, sfb::Snapshot& snapshot) {
-    const Automation ui;
+    AutomationLease lease;
+    Automation& ui = lease.get();
+    ui.elements.clear();
     if (!ui.ready) return false;
     std::vector<sfb::Node>& nodes = snapshot.nodes;
     bool focused = nodes.front().focused;
@@ -354,10 +443,14 @@ bool observe_uia(HWND window, sfb::Snapshot& snapshot) {
         node.depth = depth;
         focused = focused || node.focused;
         parent = node.id;
+        ui.elements[node.id] = Element::share(element);
         nodes.push_back(std::move(node));
         return nodes.size() >= kMaxNodes ? Next::Stop : next;
     });
-    if (nodes.size() <= 1) return false;
+    if (nodes.size() <= 1) {
+        ui.elements.clear();
+        return false;
+    }
     Element active;
     if (!focused && SUCCEEDED(ui.client->GetFocusedElementBuildCache(ui.cache.get(), active.put())) && active &&
         GetForegroundWindow() == window) {
@@ -366,11 +459,15 @@ bool observe_uia(HWND window, sfb::Snapshot& snapshot) {
             node.focused = true;
             node.parent_id = root;
             node.depth = 1;
+            ui.elements[node.id] = Element::share(active.get());
             const auto same = std::find_if(nodes.begin(), nodes.end(), [&](const sfb::Node& n) { return n.id == node.id; });
             if (same != nodes.end()) {
                 same->focused = true;
             } else {
-                if (nodes.size() >= kMaxNodes) nodes.pop_back();
+                if (nodes.size() >= kMaxNodes) {
+                    ui.elements.erase(nodes.back().id);
+                    nodes.pop_back();
+                }
                 nodes.push_back(std::move(node));
             }
         }
@@ -460,7 +557,8 @@ Reply cursor_pos() {
 }
 
 bool element_uia(POINT point, bool secure, sfb::Element& out) {
-    const Automation ui;
+    AutomationLease lease;
+    const Automation& ui = lease.get();
     Element element;
     sfb::Node node;
     if (!ui.ready || FAILED(ui.client->ElementFromPointBuildCache(point, ui.cache.get(), element.put())) || !element ||
@@ -503,26 +601,55 @@ Reply element_at(const sfb::Request& r) {
     return {true, sfb::element_json(element)};
 }
 
-bool locate(const Automation& ui, const std::string& id, Element& out) {
-    sfb::NodeRef ref;
-    if (!ui.ready || !sfb::parse_node_id(id, ref)) return false;
-    const HWND window = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(ref.window));
-    if (!IsWindow(window)) return false;
+bool locate_fresh(Automation& ui, const std::string& id, const sfb::NodeRef& ref, HWND window, Element& out) {
     if (ref.runtime.empty())
         return SUCCEEDED(ui.client->ElementFromHandleBuildCache(window, ui.cache.get(), out.put())) && out;
     Element active;
     if (SUCCEEDED(ui.client->GetFocusedElementBuildCache(ui.cache.get(), active.put())) && active &&
         runtime_id(active.get()) == ref.runtime) {
+        ui.elements[id] = Element::share(active.get());
         out = std::move(active);
         return true;
     }
     walk_tree(ui, window, [&](IUIAutomationElement* element, std::string&, std::uint32_t) {
         if (runtime_id(element) != ref.runtime) return cached_password(element) ? Next::Skip : Next::Descend;
-        element->AddRef();
-        *out.put() = element;
+        out = Element::share(element);
+        ui.elements[id] = Element::share(element);
         return Next::Stop;
     });
     return static_cast<bool>(out);
+}
+
+bool locate(Automation& ui, const std::string& id, Element& out, bool& from_cache) {
+    from_cache = false;
+    sfb::NodeRef ref;
+    if (!ui.ready || !sfb::parse_node_id(id, ref)) return false;
+    const HWND window = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(ref.window));
+    if (!IsWindow(window)) return false;
+    if (!ref.runtime.empty()) {
+        const auto found = ui.elements.find(id);
+        if (found != ui.elements.end() && found->second) {
+            out = Element::share(found->second.get());
+            from_cache = true;
+            return true;
+        }
+    }
+    return locate_fresh(ui, id, ref, window, out);
+}
+
+bool element_stale(IUIAutomationElement* element) {
+    CONTROLTYPEID type = 0;
+    return FAILED(element->get_CurrentControlType(&type));
+}
+
+bool refresh_cached(Automation& ui, const std::string& id, Element& out) {
+    ui.elements.erase(id);
+    out = Element();
+    sfb::NodeRef ref;
+    if (!ui.ready || !sfb::parse_node_id(id, ref)) return false;
+    const HWND window = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(ref.window));
+    if (!IsWindow(window)) return false;
+    return locate_fresh(ui, id, ref, window, out);
 }
 
 HRESULT perform(IUIAutomationElement* element, const std::string& verb) {
@@ -561,32 +688,101 @@ Reply settle(const sfb::Request& r, HRESULT result, const char* done, const std:
 }
 
 Reply ax_action(const sfb::Request& r) {
-    const Automation ui;
+    AutomationLease lease;
+    Automation& ui = lease.get();
     Element element;
-    if (!locate(ui, r.node_id, element)) return outcome(r.op, false, "node not found: " + r.node_id);
+    bool from_cache = false;
+    if (!locate(ui, r.node_id, element, from_cache)) return outcome(r.op, false, "node not found: " + r.node_id);
     std::string verb = sfb::lower(r.action);
     if (verb.compare(0, 2, "ax") == 0) verb.erase(0, 2);
     verb.erase(std::remove(verb.begin(), verb.end(), '_'), verb.end());
-    return settle(r, perform(element.get(), verb), "performed", "node does not support " + r.action);
+    HRESULT hr = perform(element.get(), verb);
+    if (from_cache && FAILED(hr) && hr != static_cast<HRESULT>(UIA_E_TIMEOUT) &&
+        hr != static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED) &&
+        (hr == static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE) || element_stale(element.get()))) {
+        if (!refresh_cached(ui, r.node_id, element)) return outcome(r.op, false, "node not found: " + r.node_id);
+        hr = perform(element.get(), verb);
+    }
+    return settle(r, hr, "performed", "node does not support " + r.action);
 }
 
 Reply ax_set_value(const sfb::Request& r) {
-    const Automation ui;
+    AutomationLease lease;
+    Automation& ui = lease.get();
     Element element;
-    if (!locate(ui, r.node_id, element)) return outcome(r.op, false, "node not found: " + r.node_id);
+    bool from_cache = false;
+    if (!locate(ui, r.node_id, element, from_cache)) return outcome(r.op, false, "node not found: " + r.node_id);
     BOOL password = TRUE, read_only = FALSE;
-    if (FAILED(element->get_CurrentIsPassword(&password)) || password || inside_password(ui, element.get()))
+    HRESULT pw_hr = element->get_CurrentIsPassword(&password);
+    if (from_cache && FAILED(pw_hr)) {
+        if (!refresh_cached(ui, r.node_id, element)) return outcome(r.op, false, "node not found: " + r.node_id);
+        from_cache = false;
+        password = TRUE;
+        pw_hr = element->get_CurrentIsPassword(&password);
+    }
+    if (FAILED(pw_hr) || password || inside_password(ui, element.get()))
         return outcome(r.op, false, "blocked: secure field");
-    const auto value = pattern_of<IUIAutomationValuePattern>(element.get(), UIA_ValuePatternId);
+    auto value = pattern_of<IUIAutomationValuePattern>(element.get(), UIA_ValuePatternId);
+    if (!value && from_cache && element_stale(element.get())) {
+        if (!refresh_cached(ui, r.node_id, element)) return outcome(r.op, false, "node not found: " + r.node_id);
+        from_cache = false;
+        password = TRUE;
+        if (FAILED(element->get_CurrentIsPassword(&password)) || password || inside_password(ui, element.get()))
+            return outcome(r.op, false, "blocked: secure field");
+        value = pattern_of<IUIAutomationValuePattern>(element.get(), UIA_ValuePatternId);
+    }
     if (!value) return outcome(r.op, false, "node does not support a value: " + r.node_id);
     if (SUCCEEDED(value->get_CurrentIsReadOnly(&read_only)) && read_only) return outcome(r.op, false, "node is read-only: " + r.node_id);
     const std::wstring wide = sfw::widen(r.value);
     const BSTR text = SysAllocStringLen(wide.data(), static_cast<UINT>(wide.size()));
     if (!text) return outcome(r.op, false, "out of memory");
-    const HRESULT result = value->SetValue(text);
+    HRESULT result = value->SetValue(text);
+    if (from_cache && result == static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE)) {
+        if (!refresh_cached(ui, r.node_id, element)) {
+            SysFreeString(text);
+            return outcome(r.op, false, "node not found: " + r.node_id);
+        }
+        password = TRUE;
+        if (FAILED(element->get_CurrentIsPassword(&password)) || password || inside_password(ui, element.get())) {
+            SysFreeString(text);
+            return outcome(r.op, false, "blocked: secure field");
+        }
+        value = pattern_of<IUIAutomationValuePattern>(element.get(), UIA_ValuePatternId);
+        if (!value) {
+            SysFreeString(text);
+            return outcome(r.op, false, "node does not support a value: " + r.node_id);
+        }
+        read_only = FALSE;
+        if (SUCCEEDED(value->get_CurrentIsReadOnly(&read_only)) && read_only) {
+            SysFreeString(text);
+            return outcome(r.op, false, "node is read-only: " + r.node_id);
+        }
+        result = value->SetValue(text);
+    }
     SysFreeString(text);
     return settle(r, result, "value set", "node does not support a value: " + r.node_id);
 }
+
+bool g_gdiplus_ready = false;
+
+class GdiplusGuard {
+public:
+    GdiplusGuard() {
+        const Gdiplus::GdiplusStartupInput startup;
+        started = Gdiplus::GdiplusStartup(&token, &startup, nullptr) == Gdiplus::Ok;
+        g_gdiplus_ready = started;
+    }
+    GdiplusGuard(const GdiplusGuard&) = delete;
+    GdiplusGuard& operator=(const GdiplusGuard&) = delete;
+    ~GdiplusGuard() {
+        g_gdiplus_ready = false;
+        if (started) Gdiplus::GdiplusShutdown(token);
+    }
+
+private:
+    ULONG_PTR token = 0;
+    bool started = false;
+};
 
 bool find_encoder(const wchar_t* mime, CLSID& out) {
     UINT count = 0, bytes = 0;
@@ -603,13 +799,17 @@ bool find_encoder(const wchar_t* mime, CLSID& out) {
     return false;
 }
 
+const CLSID& jpeg_encoder() {
+    static CLSID jpeg = {0x557CF401, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E}};
+    static std::once_flag once;
+    std::call_once(once, [] { find_encoder(L"image/jpeg", jpeg); });
+    return jpeg;
+}
+
 std::vector<unsigned char> encode_jpeg(int width, int height, void* pixels, int target_width, int target_height) {
-    CLSID jpeg = {0x557CF401, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E}};
     std::vector<unsigned char> out;
-    Gdiplus::GdiplusStartupInput startup;
-    ULONG_PTR token = 0;
-    if (Gdiplus::GdiplusStartup(&token, &startup, nullptr) != Gdiplus::Ok) return out;
-    find_encoder(L"image/jpeg", jpeg);
+    if (!g_gdiplus_ready) return out;
+    const CLSID& jpeg = jpeg_encoder();
     IStream* stream = nullptr;
     if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) {
         Gdiplus::Bitmap image(width, height, width * 4, PixelFormat32bppRGB, static_cast<BYTE*>(pixels));
@@ -643,7 +843,6 @@ std::vector<unsigned char> encode_jpeg(int width, int height, void* pixels, int 
         }
         if (stream) stream->Release();
     }
-    Gdiplus::GdiplusShutdown(token);
     return out;
 }
 
@@ -705,9 +904,24 @@ class Duplication {
     Held<IDXGIOutputDuplication> duplication;
     Held<ID3D11Texture2D> staging;
     int width = 0, height = 0;
+    bool has_staging = false;
+
+    void copy_surface(const void* source, std::size_t pitch, std::vector<std::uint8_t>& dst) const {
+        const auto stride = static_cast<std::size_t>(width) * 4;
+        dst.resize(stride * static_cast<std::size_t>(height));
+        const auto* bytes = static_cast<const std::uint8_t*>(source);
+        if (pitch == stride) {
+            std::memcpy(dst.data(), bytes, dst.size());
+        } else {
+            for (int y = 0; y < height; ++y)
+                std::memcpy(dst.data() + static_cast<std::size_t>(y) * stride,
+                            bytes + static_cast<std::size_t>(y) * pitch, stride);
+        }
+    }
 
 public:
     bool open() {
+        has_staging = false;
         Held<IDXGIDevice> dxgi;
         Held<IDXGIAdapter> adapter;
         if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -737,12 +951,16 @@ public:
         }
     }
 
-    HRESULT next(DesktopFrame& frame, bool have_frame) {
+    bool ready() const { return has_staging; }
+    int frame_width() const { return width; }
+    int frame_height() const { return height; }
+
+    HRESULT next(std::string& out_hash, bool copy_pixels, std::vector<std::uint8_t>& out_pixels) {
         DXGI_OUTDUPL_FRAME_INFO info{};
         Held<IDXGIResource> resource;
         HRESULT hr = duplication->AcquireNextFrame(100, &info, resource.put());
         if (FAILED(hr)) return hr;
-        if (have_frame && !info.LastPresentTime.QuadPart) {
+        if (has_staging && info.LastPresentTime.QuadPart == 0 && info.TotalMetadataBufferSize == 0) {
             hr = duplication->ReleaseFrame();
             return FAILED(hr) ? hr : S_FALSE;
         }
@@ -755,7 +973,19 @@ public:
         D3D11_MAPPED_SUBRESOURCE mapped{};
         hr = context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped);
         if (FAILED(hr)) return hr;
-        frame.copy(width, height, mapped.pData, mapped.RowPitch);
+        out_hash = sfb::desktop_hash(static_cast<const std::uint8_t*>(mapped.pData), width, height, mapped.RowPitch);
+        if (copy_pixels) copy_surface(mapped.pData, mapped.RowPitch, out_pixels);
+        context->Unmap(staging.get(), 0);
+        has_staging = true;
+        return S_OK;
+    }
+
+    HRESULT read_staging(std::vector<std::uint8_t>& out_pixels) {
+        if (!has_staging) return E_FAIL;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT hr = context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr)) return hr;
+        copy_surface(mapped.pData, mapped.RowPitch, out_pixels);
         context->Unmap(staging.get(), 0);
         return S_OK;
     }
@@ -763,114 +993,302 @@ public:
 
 class DxgiFrameStream {
     using Clock = std::chrono::steady_clock;
+    enum class StreamState { Stopped, Starting, Active, Unavailable };
     std::mutex mutex;
     std::condition_variable changed;
     std::atomic<bool> stopping{false};
     std::thread worker;
-    Frame latest;
+    StreamState state = StreamState::Stopped;
+    bool has_frame = false;
+    std::string latest_hash;
     std::string last_hash;
     std::uint64_t seq = 0;
+    std::uint64_t frame_gen = 0;
+    bool snapshot_requested = false;
+    bool snapshot_ready = false;
+    std::vector<std::uint8_t> snapshot_pixels;
+    int snapshot_width = 0, snapshot_height = 0;
+    std::string snapshot_hash;
+    std::uint64_t snapshot_gen = 0;
 
-    void stamp(DesktopFrame& frame) {
-        if (last_hash != frame.hash) {
-            last_hash = frame.hash;
+    void stamp_hash(const std::string& hash) {
+        if (last_hash != hash) {
+            last_hash = hash;
             ++seq;
             changed.notify_all();
         }
-        frame.seq = seq;
+    }
+
+    void publish_snapshot(std::vector<std::uint8_t>& src, int w, int h, const std::string& hash, std::uint64_t gen) {
+        snapshot_pixels.swap(src);
+        snapshot_width = w;
+        snapshot_height = h;
+        snapshot_hash = hash;
+        snapshot_gen = gen;
+        snapshot_ready = true;
+        snapshot_requested = false;
+    }
+
+    void ensure_started() {
+        if (worker.joinable()) return;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            stopping = false;
+            state = StreamState::Starting;
+        }
+        try {
+            worker = std::thread(&DxgiFrameStream::stream, this);
+        } catch (const std::system_error&) {
+            const std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+            state = StreamState::Stopped;
+        }
     }
 
     void stream() {
-        Frame spare;
+        std::vector<std::uint8_t> staging_pixels;
         while (!stopping) {
             bool lost = false;
             {
                 Duplication source;
                 if (source.open()) {
+                    {
+                        const std::lock_guard<std::mutex> lock(mutex);
+                        state = StreamState::Active;
+                    }
                     while (!stopping) {
-                        if (!spare || spare.use_count() != 1) spare = std::make_shared<DesktopFrame>();
-                        const HRESULT hr = source.next(*spare, latest != nullptr);
-                        if (hr == DXGI_ERROR_WAIT_TIMEOUT || hr == S_FALSE) continue;
+                        bool want = false;
+                        {
+                            const std::lock_guard<std::mutex> lock(mutex);
+                            want = snapshot_requested;
+                        }
+                        std::string hash;
+                        const HRESULT hr = source.next(hash, want, staging_pixels);
+                        if (hr == DXGI_ERROR_WAIT_TIMEOUT || hr == S_FALSE) {
+                            bool need_read = false;
+                            bool abort_snapshot = false;
+                            {
+                                const std::lock_guard<std::mutex> lock(mutex);
+                                if (snapshot_requested) {
+                                    if (source.ready()) need_read = true;
+                                    else if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                                        snapshot_requested = false;
+                                        abort_snapshot = true;
+                                    }
+                                }
+                            }
+                            if (abort_snapshot) {
+                                changed.notify_all();
+                            } else if (need_read) {
+                                const HRESULT rhr = source.read_staging(staging_pixels);
+                                if (SUCCEEDED(rhr)) {
+                                    const std::lock_guard<std::mutex> lock(mutex);
+                                    publish_snapshot(staging_pixels, source.frame_width(), source.frame_height(), latest_hash, frame_gen);
+                                    changed.notify_all();
+                                } else {
+                                    lost = rhr == DXGI_ERROR_ACCESS_LOST || rhr == DXGI_ERROR_DEVICE_REMOVED ||
+                                           rhr == DXGI_ERROR_DEVICE_RESET;
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         if (FAILED(hr)) {
                             lost = hr == DXGI_ERROR_ACCESS_LOST;
                             break;
                         }
-                        const std::lock_guard<std::mutex> lock(mutex);
-                        stamp(*spare);
-                        latest.swap(spare);
+                        bool read_after = false;
+                        std::uint64_t current_gen = 0;
+                        std::string current_hash;
+                        {
+                            const std::lock_guard<std::mutex> lock(mutex);
+                            const bool hash_changed = !has_frame || last_hash != hash;
+                            has_frame = true;
+                            latest_hash = hash;
+                            ++frame_gen;
+                            current_gen = frame_gen;
+                            current_hash = hash;
+                            if (last_hash != hash) {
+                                last_hash = hash;
+                                ++seq;
+                            }
+                            if (want) {
+                                publish_snapshot(staging_pixels, source.frame_width(), source.frame_height(), latest_hash, frame_gen);
+                                changed.notify_all();
+                            } else if (snapshot_requested) {
+                                read_after = true;
+                            } else if (hash_changed) {
+                                changed.notify_all();
+                            }
+                        }
+                        if (read_after) {
+                            const HRESULT rhr = source.read_staging(staging_pixels);
+                            if (SUCCEEDED(rhr)) {
+                                const std::lock_guard<std::mutex> lock(mutex);
+                                publish_snapshot(staging_pixels, source.frame_width(), source.frame_height(), current_hash, current_gen);
+                                changed.notify_all();
+                            } else {
+                                lost = rhr == DXGI_ERROR_ACCESS_LOST || rhr == DXGI_ERROR_DEVICE_REMOVED ||
+                                       rhr == DXGI_ERROR_DEVICE_RESET;
+                                break;
+                            }
+                        }
                     }
                 }
             }
             std::unique_lock<std::mutex> lock(mutex);
-            latest.reset();
+            has_frame = false;
+            latest_hash.clear();
+            snapshot_requested = false;
+            snapshot_ready = false;
+            state = stopping ? StreamState::Stopped : StreamState::Unavailable;
             changed.notify_all();
             changed.wait_for(lock, std::chrono::milliseconds(lost ? 100 : 3000), [&] { return stopping.load(); });
+            if (!stopping) state = StreamState::Starting;
         }
-    }
-
-    Frame current(std::unique_lock<std::mutex>& lock, bool hash_only) {
-        if (latest) return latest;
-        lock.unlock();
-        Frame fallback = gdi_frame(hash_only);
-        lock.lock();
-        if (latest) return latest;
-        if (fallback) stamp(*fallback);
-        return fallback;
     }
 
 public:
-    void start() {
-        try {
-            worker = std::thread(&DxgiFrameStream::stream, this);
-        } catch (const std::system_error&) {
-            stopping = true;
-        }
-    }
-
     ~DxgiFrameStream() { stop(); }
 
     void stop() {
         {
             const std::lock_guard<std::mutex> lock(mutex);
             stopping = true;
+            snapshot_requested = false;
+            snapshot_ready = false;
         }
         changed.notify_all();
         if (worker.joinable()) worker.join();
+        const std::lock_guard<std::mutex> lock(mutex);
+        has_frame = false;
+        latest_hash.clear();
+        last_hash.clear();
+        snapshot_pixels.clear();
+        snapshot_pixels.shrink_to_fit();
+        snapshot_width = snapshot_height = 0;
+        snapshot_hash.clear();
+        snapshot_gen = 0;
+        state = StreamState::Stopped;
     }
 
     Reply capture(bool hash_only) {
-        std::unique_lock<std::mutex> lock(mutex);
-        const auto frame = current(lock, hash_only);
-        lock.unlock();
-        if (!frame) return {false, sfb::failure_json("failed", "screen capture failed")};
-        if (hash_only) return {true, sfb::frame_json(sfb::kHashWidth, sfb::kHashHeight, 1, {}, frame->hash)};
-        const int w = std::min(frame->width, 1920);
-        const int h = std::max(1, frame->height * w / frame->width);
-        const auto jpeg = encode_jpeg(frame->width, frame->height, frame->pixels.data(), w, h);
+        ensure_started();
+        if (hash_only) {
+            std::unique_lock<std::mutex> lock(mutex);
+            std::string hash;
+            if (has_frame && !latest_hash.empty()) {
+                hash = latest_hash;
+            } else {
+                lock.unlock();
+                Frame fallback = gdi_frame(true);
+                lock.lock();
+                if (has_frame && !latest_hash.empty()) {
+                    hash = latest_hash;
+                } else if (fallback && !fallback->hash.empty()) {
+                    stamp_hash(fallback->hash);
+                    hash = fallback->hash;
+                }
+            }
+            lock.unlock();
+            if (hash.empty()) return {false, sfb::failure_json("failed", "screen capture failed")};
+            return {true, sfb::frame_json(sfb::kHashWidth, sfb::kHashHeight, 1, {}, hash)};
+        }
+        std::vector<std::uint8_t> pixels;
+        int width = 0, height = 0;
+        std::string hash;
+        std::uint64_t captured_gen = 0;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (has_frame && snapshot_gen == frame_gen && !snapshot_pixels.empty() && snapshot_width > 0 && snapshot_height > 0) {
+                pixels.swap(snapshot_pixels);
+                width = snapshot_width;
+                height = snapshot_height;
+                hash = snapshot_hash;
+                captured_gen = snapshot_gen;
+            } else if (has_frame && state == StreamState::Active && !stopping) {
+                snapshot_ready = false;
+                snapshot_requested = true;
+                changed.wait(lock, [&] {
+                    return !snapshot_requested || state != StreamState::Active || !has_frame || stopping;
+                });
+                if (snapshot_ready && !snapshot_pixels.empty() && snapshot_width > 0 && snapshot_height > 0) {
+                    pixels.swap(snapshot_pixels);
+                    width = snapshot_width;
+                    height = snapshot_height;
+                    hash = snapshot_hash;
+                    captured_gen = snapshot_gen;
+                }
+            }
+        }
+        if (pixels.empty() || width <= 0 || height <= 0) {
+            Frame fallback = gdi_frame(false);
+            if (!fallback || fallback->width <= 0 || fallback->height <= 0 || fallback->pixels.empty())
+                return {false, sfb::failure_json("failed", "screen capture failed")};
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                if (!has_frame) stamp_hash(fallback->hash);
+            }
+            pixels = std::move(fallback->pixels);
+            width = fallback->width;
+            height = fallback->height;
+            hash = fallback->hash;
+        }
+        const int w = std::min(width, 1920);
+        const int h = std::max(1, height * w / width);
+        const auto jpeg = encode_jpeg(width, height, pixels.data(), w, h);
+        if (captured_gen != 0) {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (!stopping && snapshot_pixels.empty() && snapshot_gen == captured_gen) snapshot_pixels.swap(pixels);
+        }
         if (jpeg.empty()) return {false, sfb::failure_json("failed", "JPEG encoding failed")};
         return {true, sfb::frame_json(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h),
-                                      static_cast<double>(w) / frame->width, sfb::base64(jpeg.data(), jpeg.size()), frame->hash)};
+                                      static_cast<double>(w) / width, sfb::base64(jpeg.data(), jpeg.size()), hash)};
     }
 
     Reply wait_frame_change(const sfb::Request& request) {
+        ensure_started();
         const auto start = Clock::now();
         const auto deadline = start + std::chrono::milliseconds(request.timeout_ms);
-        std::unique_lock<std::mutex> lock(mutex);
-        auto frame = current(lock, true);
         const auto baseline = request.since_hash.value_or("");
-        while ((!frame || frame->hash == baseline) && Clock::now() < deadline) {
-            frame.reset();
-            if (latest) {
-                changed.wait_until(lock, deadline, [&] { return !latest || latest->hash != baseline; });
-            } else {
-                changed.wait_until(lock, std::min(deadline, Clock::now() + std::chrono::milliseconds(40)),
-                                   [&] { return latest != nullptr; });
+        std::unique_lock<std::mutex> lock(mutex);
+        std::string hash;
+        std::uint64_t current_seq = 0;
+        const auto sample = [&] {
+            if (has_frame) {
+                hash = latest_hash;
+                current_seq = seq;
+                return !hash.empty();
             }
-            frame = current(lock, true);
+            lock.unlock();
+            Frame fallback = gdi_frame(true);
+            lock.lock();
+            if (has_frame) {
+                hash = latest_hash;
+                current_seq = seq;
+                return !hash.empty();
+            }
+            if (!fallback || fallback->hash.empty()) return false;
+            stamp_hash(fallback->hash);
+            hash = fallback->hash;
+            current_seq = seq;
+            return true;
+        };
+        bool ok = sample();
+        while ((!ok || hash == baseline) && Clock::now() < deadline) {
+            if (stopping) break;
+            if (has_frame) {
+                changed.wait_until(lock, deadline, [&] { return stopping || !has_frame || latest_hash != baseline; });
+            } else if (state == StreamState::Starting || state == StreamState::Active) {
+                changed.wait_until(lock, deadline, [&] { return stopping || has_frame || state == StreamState::Unavailable; });
+            } else {
+                changed.wait_until(lock, deadline, [&] { return stopping || has_frame; });
+            }
+            ok = sample();
         }
-        if (!frame) return {false, sfb::failure_json("failed", "fingerprint unavailable")};
+        if (!ok) return {false, sfb::failure_json("failed", "fingerprint unavailable")};
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
-        return {true, sfb::change_json(frame->hash != baseline, frame->hash, static_cast<std::uint64_t>(elapsed), frame->seq)};
+        return {true, sfb::change_json(hash != baseline, hash, static_cast<std::uint64_t>(elapsed), current_seq)};
     }
 };
 
@@ -1217,10 +1635,34 @@ std::wstring start_menu_shortcut(const std::wstring& app) {
     return std::wstring();
 }
 
+bool shell_open_on_sta(const std::wstring& target, const wchar_t* system) {
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    info.lpVerb = L"open";
+    info.lpFile = target.c_str();
+    info.lpDirectory = system;
+    info.nShow = SW_SHOWNORMAL;
+    const bool ok = ShellExecuteExW(&info) != 0;
+    if (SUCCEEDED(init)) CoUninitialize();
+    return ok;
+}
+
 bool shell_open(const std::wstring& target) {
     wchar_t system[MAX_PATH] = {};
     if (!GetSystemDirectoryW(system, MAX_PATH)) return false;
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (init == RPC_E_CHANGED_MODE) {
+        bool ok = false;
+        try {
+            std::thread worker([&] { ok = shell_open_on_sta(target, system); });
+            worker.join();
+            return ok;
+        } catch (const std::system_error&) {
+            return false;
+        }
+    }
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof(info);
     info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
@@ -1411,6 +1853,7 @@ class WasapiMicStream {
     std::atomic<bool> stopping{false};
     std::mutex mutex;
     std::condition_variable ready;
+    Handle stop_event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     HRESULT status = E_FAIL;
     bool initialized = false, running = false;
     std::uint8_t level = 0;
@@ -1418,7 +1861,7 @@ class WasapiMicStream {
     std::deque<std::unique_ptr<Utterance>> pending;
     std::deque<sfb::Transcript> segments;
 
-    static HRESULT open(Held<IAudioClient>& client, Held<IAudioCaptureClient>& source) {
+    static HRESULT open(Held<IAudioClient>& client, Held<IAudioCaptureClient>& source, HANDLE audio_event) {
         Held<IMMDeviceEnumerator> enumerator;
         Held<IMMDevice> mic;
         HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
@@ -1436,8 +1879,11 @@ class WasapiMicStream {
         format.nBlockAlign = 2;
         format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
         hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                                 1000000, 0, &format, nullptr);
+        if (FAILED(hr)) return hr;
+        hr = client->SetEventHandle(audio_event);
         if (FAILED(hr)) return hr;
         hr = client->GetService(__uuidof(IAudioCaptureClient), source.raw());
         if (FAILED(hr)) return hr;
@@ -1446,9 +1892,12 @@ class WasapiMicStream {
 
     void listen() {
         Apartment apartment;
+        Handle audio_event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
         Held<IAudioClient> client;
         Held<IAudioCaptureClient> source;
-        const HRESULT result = FAILED(apartment.entered) ? apartment.entered : open(client, source);
+        const HRESULT result = FAILED(apartment.entered) ? apartment.entered
+                               : !audio_event.value      ? HRESULT_FROM_WIN32(GetLastError())
+                                                         : open(client, source, audio_event.value);
         {
             const std::lock_guard<std::mutex> lock(mutex);
             status = result;
@@ -1459,44 +1908,52 @@ class WasapiMicStream {
         if (FAILED(result)) return;
         sfb::VoiceActivity voice;
         std::unique_ptr<Utterance> chunk;
-        ULONGLONG last = GetTickCount64();
+        const HANDLE events[] = {stop_event.value, audio_event.value};
         while (!stopping) {
-            BYTE* data = nullptr;
-            UINT32 frames = 0;
-            DWORD flags = 0;
-            const HRESULT hr = source->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
-            if (FAILED(hr)) break;
-            if (hr == AUDCLNT_S_BUFFER_EMPTY) {
-                if (GetTickCount64() - last > 100) {
-                    const std::lock_guard<std::mutex> lock(mutex);
-                    level = 0;
+            bool failed = false;
+            while (!stopping) {
+                BYTE* data = nullptr;
+                UINT32 frames = 0;
+                DWORD flags = 0;
+                const HRESULT hr = source->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+                if (hr == AUDCLNT_S_BUFFER_EMPTY) break;
+                if (FAILED(hr)) {
+                    failed = true;
+                    break;
                 }
-                Sleep(5);
-                continue;
+                const auto* samples = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : reinterpret_cast<const std::int16_t*>(data);
+                const auto value = sfb::audio_level(sfb::pcm_rms(samples, frames));
+                const bool complete = voice.append(value, frames);
+                if (voice.length && !program.empty()) {
+                    if (!chunk) {
+                        chunk = std::make_unique<Utterance>();
+                        chunk->start = unix_ms() - static_cast<std::int64_t>(frames) * 1000 / sfb::kMicRate;
+                    }
+                    if (samples) chunk->pcm.insert(chunk->pcm.end(), samples, samples + frames);
+                    else chunk->pcm.insert(chunk->pcm.end(), frames, 0);
+                    if (value >= 30) chunk->end = unix_ms();
+                }
+                if (FAILED(source->ReleaseBuffer(frames))) {
+                    failed = true;
+                    break;
+                }
+                const std::lock_guard<std::mutex> lock(mutex);
+                level = value;
+                if (complete) {
+                    voice = {};
+                    if (chunk) {
+                        if (pending.size() == 4) pending.pop_front();
+                        pending.push_back(std::move(chunk));
+                        ready.notify_all();
+                    }
+                }
             }
-            last = GetTickCount64();
-            const auto* samples = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : reinterpret_cast<const std::int16_t*>(data);
-            const auto value = sfb::audio_level(sfb::pcm_rms(samples, frames));
-            const bool complete = voice.append(value, frames);
-            if (voice.length && !program.empty()) {
-                if (!chunk) {
-                    chunk = std::make_unique<Utterance>();
-                    chunk->start = unix_ms() - static_cast<std::int64_t>(frames) * 1000 / sfb::kMicRate;
-                }
-                if (samples) chunk->pcm.insert(chunk->pcm.end(), samples, samples + frames);
-                else chunk->pcm.insert(chunk->pcm.end(), frames, 0);
-                if (value >= 30) chunk->end = unix_ms();
-            }
-            if (FAILED(source->ReleaseBuffer(frames))) break;
-            const std::lock_guard<std::mutex> lock(mutex);
-            level = value;
-            if (complete) {
-                voice = {};
-                if (chunk) {
-                    if (pending.size() == 4) pending.pop_front();
-                    pending.push_back(std::move(chunk));
-                    ready.notify_all();
-                }
+            if (failed || stopping) break;
+            const DWORD woken = WaitForMultipleObjects(2, events, FALSE, 100);
+            if (woken == WAIT_OBJECT_0 || woken == WAIT_FAILED) break;
+            if (woken == WAIT_TIMEOUT) {
+                const std::lock_guard<std::mutex> lock(mutex);
+                level = 0;
             }
         }
         client->Stop();
@@ -1537,6 +1994,8 @@ public:
             if (running) return outcome(sfb::Op::AudioStart, true, "audio started");
         }
         stop();
+        if (!stop_event.value) return {false, sfb::failure_json("unsupported", "audio worker unavailable")};
+        ResetEvent(stop_event.value);
         stopping = false;
         initialized = false;
         program = stt_program();
@@ -1562,6 +2021,7 @@ public:
             const std::lock_guard<std::mutex> lock(mutex);
             stopping = true;
         }
+        if (stop_event.value) SetEvent(stop_event.value);
         ready.notify_all();
         if (capture.joinable()) capture.join();
         if (recognizer.joinable()) recognizer.join();
@@ -1598,6 +2058,9 @@ Reply run(const sfb::Request& r) {
     case sfb::Op::Capture: return g_frames.capture(false);
     case sfb::Op::FrameHash: return g_frames.capture(true);
     case sfb::Op::WaitFrameChange: return g_frames.wait_frame_change(r);
+    case sfb::Op::StopStream:
+        g_frames.stop();
+        return {true, sfb::ok_json()};
     case sfb::Op::SetCursorSpeed:
         g_speed = *r.speed;
         return outcome(r.op, true, "cursor speed updated");
@@ -1648,6 +2111,10 @@ int self_test() {
     const auto jpeg = encode_jpeg(4, 4, sample.data(), 4, 4);
     check(jpeg.size() > 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 && jpeg[jpeg.size() - 2] == 0xFF && jpeg[jpeg.size() - 1] == 0xD9,
           "jpeg encoder");
+    const auto jpeg2 = encode_jpeg(4, 4, sample.data(), 4, 4);
+    check(jpeg2 == jpeg, "jpeg encoder repeat");
+    check(sfb::parse_request(R"({"op":"stop_stream","args":{}})", request, error) && request.op == sfb::Op::StopStream &&
+          run(request).ok && run(request).json == sfb::ok_json(), "stop_stream");
     check(sfb::parse_request(R"({"op":"focus_app","args":{"app_pid":42,"window_id":7,"app_name":"Notepad"}})", request, error) &&
           request.op == sfb::Op::FocusApp && request.app_pid == 42 && request.window_id == 7, "focus_app parser");
     check(!sfb::parse_request(R"({"op":"focus_app","args":{}})", request, error), "focus_app requires target");
@@ -1676,8 +2143,8 @@ bool read_line(std::string& line, bool& oversized) {
 }
 
 int daemon() {
+    AutomationScope ui_scope;
     InputStop stop;
-    g_frames.start();
     _setmode(_fileno(stdin), _O_BINARY);
     std::string line;
     bool oversized = false, lost = false;
@@ -1741,6 +2208,7 @@ bool parse_arguments(const std::vector<std::string>& args, sfb::Request& out, st
 int main() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     _setmode(_fileno(stdout), _O_BINARY);
+    GdiplusGuard gdiplus;
     const std::vector<std::string> args = arguments();
     if (args.size() == 1 && args[0] == "--self-test") return self_test();
     if (args.size() == 1 && args[0] == "--daemon") return daemon();

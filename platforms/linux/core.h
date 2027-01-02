@@ -557,4 +557,9 @@ inline std::string secret_script(const std::string& secret, const std::string& h
            ").origin)Object.defineProperty(window,'STARFALL_SECRET',{value:" + js_string(secret) + "});";
 }
 
+inline const char* visibility_script(bool visible) {
+    return visible ? "window.__starfallVisible && window.__starfallVisible(true);"
+                   : "window.__starfallVisible && window.__starfallVisible(false);";
+}
+
 }

@@ -14,13 +14,14 @@ namespace sfb {
 enum class Op {
     Permissions, Observe, Capture, Click, MoveCursor, Drag, Scroll, TypeText, Paste, KeyCombo,
     OpenApp, OpenUrl, AxAction, AxSetValue, AudioCaps, CursorPos, ElementAt, Quit, FrameHash, KeyHold, ResetInput,
-    WaitFrameChange, SetCursorSpeed, AudioStart, AudioStop, AudioPoll, FocusApp
+    WaitFrameChange, SetCursorSpeed, AudioStart, AudioStop, AudioPoll, FocusApp, StopStream
 };
 
 static const char* const kOps[] = {"permissions", "observe", "capture", "click", "move_cursor", "drag", "scroll", "type_text",
                                    "paste", "key_combo", "open_app", "open_url", "ax_action", "ax_set_value", "audio_caps",
                                    "cursor_pos", "element_at", "quit", "frame_hash", "key_hold", "reset_input",
-                                   "wait_frame_change", "set_cursor_speed", "audio_start", "audio_stop", "audio_poll", "focus_app"};
+                                   "wait_frame_change", "set_cursor_speed", "audio_start", "audio_stop", "audio_poll", "focus_app",
+                                   "stop_stream"};
 
 enum class Button { Left, Right, Middle };
 
@@ -180,6 +181,7 @@ inline bool build_request(const std::string& op, const sfo::Json& args, Request&
     case Op::Quit:
     case Op::FrameHash:
     case Op::ResetInput:
+    case Op::StopStream:
         return true;
     case Op::KeyHold: {
         const sfo::Json* down = args.get("down");
@@ -573,7 +575,9 @@ struct Element {
     bool secure = false;
 };
 
-inline std::string quit_json() { return "{\"ok\":true}"; }
+inline std::string ok_json() { return "{\"ok\":true}"; }
+
+inline std::string quit_json() { return ok_json(); }
 
 inline std::string cursor_json(Point p) { return "{\"x\":" + std::to_string(p.x) + ",\"y\":" + std::to_string(p.y) + "}"; }
 
@@ -681,17 +685,22 @@ inline std::string gray_hash(const unsigned char* bgra, std::size_t pixels) {
     return hex64(fnv1a(gray.data(), gray.size()));
 }
 
-inline std::string desktop_hash(const std::uint8_t* bgra, int width, int height) {
-    if (!bgra || width <= 0 || height <= 0) return {};
+inline std::string desktop_hash(const std::uint8_t* bgra, int width, int height, std::size_t pitch) {
+    if (!bgra || width <= 0 || height <= 0 || pitch < static_cast<std::size_t>(width) * 4) return {};
     std::uint8_t sample[kHashWidth * kHashHeight * 4];
     for (int y = 0; y < kHashHeight; ++y) {
-        const auto row = static_cast<std::size_t>((2 * y + 1) * height / (2 * kHashHeight)) * width;
+        const auto row = static_cast<std::size_t>((2 * y + 1) * height / (2 * kHashHeight)) * pitch;
         for (int x = 0; x < kHashWidth; ++x) {
-            const auto col = (2 * x + 1) * width / (2 * kHashWidth);
-            std::memcpy(sample + (y * kHashWidth + x) * 4, bgra + (row + col) * 4, 4);
+            const auto col = static_cast<std::size_t>((2 * x + 1) * width / (2 * kHashWidth)) * 4;
+            std::memcpy(sample + (y * kHashWidth + x) * 4, bgra + row + col, 4);
         }
     }
     return gray_hash(sample, kHashWidth * kHashHeight);
+}
+
+inline std::string desktop_hash(const std::uint8_t* bgra, int width, int height) {
+    if (width <= 0 || height <= 0) return {};
+    return desktop_hash(bgra, width, height, static_cast<std::size_t>(width) * 4);
 }
 
 inline std::string outcome_json(bool ok, const char* rung, const std::string& detail) {

@@ -728,8 +728,8 @@ inline Vec2 held_tip(const Display& display, Vec2 tip) {
 }
 
 constexpr double kVoiceHold = 2.0, kGlideTime = 0.18, kAppearTime = 0.16, kFadeTime = 0.09, kRippleTime = 0.34,
-                 kGreetingTime = 0.5, kRestAfter = 4.0, kFastFrame = 1.0 / 120, kVoiceFrame = 1.0 / 60,
-                 kCalmFrame = 1.0 / 30, kNeverWake = -1;
+                 kGreetingTime = 0.5, kRestAfter = 4.0, kAnnotationFade = 0.18, kFastFrame = 1.0 / 120,
+                 kVoiceFrame = 1.0 / 60, kCalmFrame = 1.0 / 30, kNeverWake = -1;
 
 inline double progress(double now, double began, double lasts) {
     return std::min(std::max((now - began) / lasts, 0.0), 1.0);
@@ -784,7 +784,7 @@ public:
     bool rippling(double now) const { return ripple.lasts > 0 && now - ripple.began < ripple.lasts; }
 
     void apply(const Command& c, Host& host, double now) {
-        roused = now;
+        if (c.kind != Kind::Annotate && c.kind != Kind::ClearAnnotations) roused = now;
         switch (c.kind) {
             case Kind::Annotate:
                 annotations = c.items;
@@ -841,20 +841,35 @@ public:
         settle(now);
         if (fading) return kFastFrame;
         if (!visible) return kNeverWake;
-        if (!annotations.empty() && annotations_only) return std::min(kCalmFrame, annotations_since + annotations_ttl - now);
-        if (now - glide_began < kGlideTime || now - since < kAppearTime || rippling(now)) return kFastFrame;
-        if (voice == Voice::Listening || voice == Voice::Thinking || voice == Voice::Speaking) return kVoiceFrame;
-        if (!annotations.empty()) return std::min(kCalmFrame, annotations_since + annotations_ttl - now);
+        const double ann = annotation_wake(now);
+        if (annotations_only) return ann;
+        const auto combine = [&](double star) {
+            if (star < 0) return ann;
+            if (ann < 0) return star;
+            return std::min(star, ann);
+        };
+        if (now - glide_began < kGlideTime || now - since < kAppearTime || rippling(now)) return combine(kFastFrame);
+        if (voice == Voice::Listening || voice == Voice::Thinking || voice == Voice::Speaking) return combine(kVoiceFrame);
         const bool working = phase == Phase::Thinking || phase == Phase::Acting || phase == Phase::SkillReplay;
-        if (working || guided || lively(voice)) return kCalmFrame;
+        if (working || guided || lively(voice)) return combine(kCalmFrame);
         const double left = kRestAfter - (now - roused);
-        return left > 0 ? std::min(kCalmFrame, left) : kNeverWake;
+        return combine(left > 0 ? std::min(kCalmFrame, left) : kNeverWake);
     }
 
 private:
     Vec2 from, to;
     double glide_began = -1e9, since = -1e9, faded = -1e9, roused = -1e9, heard = -1e9;
     bool summoned = false;
+
+    double annotation_wake(double now) const {
+        if (annotations.empty()) return kNeverWake;
+        const double remaining = annotations_since + annotations_ttl - now;
+        if (remaining <= 0) return kNeverWake;
+        const double fade_len = std::min(annotations_ttl, kAnnotationFade);
+        const double until_fade = remaining - fade_len;
+        if (until_fade > 0) return until_fade;
+        return std::min(kCalmFrame, remaining);
+    }
 
     void clear_annotations() {
         annotations.clear();
@@ -1101,6 +1116,10 @@ inline bool parse_loopback_host_port(const std::string& origin, std::string& hos
 inline std::string bridge_reply_script(long long id, bool ok, int status, const std::string& text) {
     return "window.__starfallBridgeReply && window.__starfallBridgeReply(" + std::to_string(id) + "," + (ok ? "true" : "false") + "," +
            std::to_string(status) + "," + quote_json(text) + ")";
+}
+
+inline std::string visible_script(bool visible) {
+    return std::string("window.__starfallVisible && window.__starfallVisible(") + (visible ? "true" : "false") + ")";
 }
 
 inline bool is_utf8(const std::string& s) {

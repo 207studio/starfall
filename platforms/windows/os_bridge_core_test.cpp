@@ -47,6 +47,15 @@ void realtime() {
     bgra[0] = 255;
     CHECK(sfb::desktop_hash(pixel, 1, 1) != sfb::desktop_hash(bgra.data(), 48, 30));
     CHECK(sfb::desktop_hash(nullptr, 0, 0).empty());
+    std::vector<std::uint8_t> pitched(30 * (48 * 4 + 16), 0xAA);
+    for (int y = 0; y < 30; ++y)
+        std::memcpy(pitched.data() + static_cast<std::size_t>(y) * (48 * 4 + 16),
+                    bgra.data() + static_cast<std::size_t>(y) * (48 * 4), 48 * 4);
+    CHECK(sfb::desktop_hash(pitched.data(), 48, 30, 48 * 4 + 16) == sfb::desktop_hash(bgra.data(), 48, 30));
+    CHECK(sfb::desktop_hash(pitched.data(), 48, 30, 48 * 4 - 4).empty());
+    CHECK(request(R"({"op":"stop_stream"})").op == sfb::Op::StopStream);
+    CHECK(request(R"({"op":"stop_stream","args":{}})").op == sfb::Op::StopStream);
+    CHECK(sfb::known_op("stop_stream") && sfb::ok_json() == R"({"ok":true})");
     CHECK(request(R"({"op":"audio_start","args":{"source":"mic"}})").op == sfb::Op::AudioStart);
     CHECK(request(R"({"op":"audio_stop"})").op == sfb::Op::AudioStop);
     CHECK(request(R"({"op":"audio_poll"})").op == sfb::Op::AudioPoll);
@@ -91,7 +100,8 @@ void realtime() {
                             R"({"op":"wait_frame_change","args":{"timeout_ms":"5"}})", R"({"op":"set_cursor_speed"})",
                             R"({"op":"set_cursor_speed","args":{"speed":"turbo"}})", R"({"op":"click","args":{"x":0,"y":1,"speed":2}})",
                             R"({"op":"move_cursor","args":{"x":0,"y":1,"speed":"bad"}})",
-                            R"({"op":"drag","args":{"from_x":0,"from_y":1,"to_x":2,"to_y":3,"speed":"bad"}})"}) {
+                            R"({"op":"drag","args":{"from_x":0,"from_y":1,"to_x":2,"to_y":3,"speed":"bad"}})",
+                            R"({"op":"stop_stream","args":[]})"}) {
         std::string error, op;
         CHECK(!sfb::parse_request(bad, r, error, &op));
         CHECK(sfb::rejection_json(op, error).find("invalid arguments") != std::string::npos);

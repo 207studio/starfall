@@ -1,13 +1,19 @@
 import AppKit
+import notify
 import WebKit
 
 final class HudBridge {
-    var summonTimer: Timer?
-    var lastSummonSeq: UInt64 = 0
+    static let summonNotification = "studio.207.starfall.summon"
+    var summonToken: Int32 = NOTIFY_TOKEN_INVALID
     var tasks: [Int: URLSessionDataTask] = [:]
-    var polling = false
     var captures = Set<Int>()
     let captureQueue = DispatchQueue(label: "starfall.capture", qos: .userInitiated)
+
+    deinit {
+        if summonToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(summonToken)
+        }
+    }
 }
 
 extension HudController: WKScriptMessageHandler {
@@ -137,32 +143,22 @@ extension HudController: WKScriptMessageHandler {
                 self.finishPick(commit: false, restore: false)
             } else if self.panel.isVisible && !self.agentRunning {
                 self.clearOverlays()
-                self.panel.orderOut(nil)
+                self.hidePanel()
             }
         }
     }
 
-    func installSummonPoller() {
-        guard let summonUrl = URL(string: "/v1/starfall/summon", relativeTo: url) else { return }
-        bridge.summonTimer?.invalidate()
-        bridge.summonTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            guard let self, !self.bridge.polling else { return }
-            self.bridge.polling = true
-            var req = URLRequest(url: summonUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
-            req.httpMethod = "GET"
-            URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.bridge.polling = false
-                    guard let data,
-                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let seq = (obj["seq"] as? NSNumber)?.uint64Value,
-                          seq > self.bridge.lastSummonSeq else { return }
-                    self.bridge.lastSummonSeq = seq
-                    self.picker.selection.clear()
-                    self.beginPick()
-                }
-            }.resume()
+    func installSummonObserver() {
+        if bridge.summonToken != NOTIFY_TOKEN_INVALID {
+            notify_cancel(bridge.summonToken)
+            bridge.summonToken = NOTIFY_TOKEN_INVALID
+        }
+        var token: Int32 = NOTIFY_TOKEN_INVALID
+        let status = notify_register_dispatch(HudBridge.summonNotification, &token, DispatchQueue.main) { [weak self] _ in
+            self?.beginPick(fresh: true)
+        }
+        if status == NOTIFY_STATUS_OK {
+            bridge.summonToken = token
         }
     }
 }

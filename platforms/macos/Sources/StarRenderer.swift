@@ -190,16 +190,22 @@ struct Stage {
         return max(0, 1 - (now - since) / Stage.fadeTime)
     }
 
+    func annotationExpiry(at now: Double) -> Double? {
+        guard let since = annotationsSince, annotationsTtl > 0 else { return nil }
+        return max(0, since + annotationsTtl - now)
+    }
+
     func needsAnimation(at now: Double) -> Bool {
-        if annotationsSince != nil && annotationsTtl > 0 { return true }
         guard starVisible else { return false }
         if fadingSince != nil { return true }
         if voice == .listening || voice == .thinking || voice == .speaking { return true }
-        return now - roused < Stage.restAfter
+        if from != to && now - glideSince < Stage.glideTime { return true }
+        if let since = rippleSince, now - since < Stage.rippleTime { return true }
+        return guided != nil && now - roused < Stage.restAfter
     }
 
     func pulsing(at now: Double) -> Bool {
-        now - roused < Stage.restAfter
+        guided != nil && now - roused < Stage.restAfter
     }
 }
 

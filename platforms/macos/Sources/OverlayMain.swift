@@ -11,6 +11,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     private var stage = Stage()
     private let renderer = StarRenderer()
     private var timer: Timer?
+    private var expiryTimer: Timer?
     private var window: OverlayWindow!
     private let secondaryRenderer = StarRenderer()
     private var secondary: OverlayWindow?
@@ -105,18 +106,32 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     }
 
     private func schedule() {
-        guard stage.needsAnimation(at: CACurrentMediaTime()) else {
-            timer?.invalidate()
-            timer = nil
+        let now = CACurrentMediaTime()
+        if stage.needsAnimation(at: now) {
+            expiryTimer?.invalidate()
+            expiryTimer = nil
+            guard timer == nil else { return }
+            let fps = max(1, (window.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 60)
+            let next = Timer(timeInterval: 1.0 / Double(fps), repeats: true) { [weak self] _ in
+                self?.frame()
+                self?.schedule()
+            }
+            RunLoop.main.add(next, forMode: .common)
+            timer = next
             return
         }
-        guard timer == nil else { return }
-        let next = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+        timer?.invalidate()
+        timer = nil
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        guard let delay = stage.annotationExpiry(at: now) else { return }
+        let oneShot = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            self?.expiryTimer = nil
             self?.frame()
             self?.schedule()
         }
-        RunLoop.main.add(next, forMode: .common)
-        timer = next
+        RunLoop.main.add(oneShot, forMode: .common)
+        expiryTimer = oneShot
     }
 }
 

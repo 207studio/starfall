@@ -29,13 +29,13 @@ constexpr const char* kPureWaylandNote =
 
 enum class Op {
     Permissions, Observe, CursorPos, ElementAt, OpenUrl, AudioCaps, Click, MoveCursor, Drag, Scroll,
-    TypeText, Paste, KeyCombo, KeyHold, OpenApp, Capture, FrameHash, ResetInput, Quit
+    TypeText, Paste, KeyCombo, KeyHold, OpenApp, Capture, FrameHash, StopStream, ResetInput, Quit
 };
 
-static const char* const kOps[] = {"permissions", "observe",   "cursor_pos", "element_at",  "open_url",
-                                   "audio_caps",  "click",     "move_cursor", "drag",       "scroll",
-                                   "type_text",   "paste",     "key_combo",  "key_hold",    "open_app",
-                                   "capture",     "frame_hash", "reset_input", "quit"};
+static const char* const kOps[] = {"permissions", "observe",    "cursor_pos", "element_at",  "open_url",
+                                   "audio_caps",  "click",      "move_cursor", "drag",       "scroll",
+                                   "type_text",   "paste",      "key_combo",  "key_hold",    "open_app",
+                                   "capture",     "frame_hash", "stop_stream", "reset_input", "quit"};
 
 struct Request {
     Op op = Op::Permissions;
@@ -365,7 +365,32 @@ inline Reply no_x11(const Host& host) {
                    pure_wayland(host) ? kPureWayland : "desktop access needs a reachable X11 display and xdotool");
 }
 
+inline bool parse_chained_window(const Host& host, const std::string& text, Window& out) {
+    long id = 0;
+    if (!shell_value(text, "WINDOW", id) || id <= 0 || !shell_value(text, "X", out.x) ||
+        !shell_value(text, "Y", out.y) || !shell_value(text, "WIDTH", out.w) ||
+        !shell_value(text, "HEIGHT", out.h) || out.w < 0 || out.h < 0)
+        return false;
+    const std::string lines = "\n" + text;
+    const std::size_t screen = lines.find("\nSCREEN=");
+    if (screen == std::string::npos) return false;
+    const std::size_t after_screen = lines.find('\n', screen + 1);
+    if (after_screen == std::string::npos) return false;
+    const std::string tail = lines.substr(after_screen + 1);
+    long pid = 0;
+    if (!integer(tail, pid) || pid <= 0) return false;
+    out.id = std::to_string(id);
+    out.pid = pid;
+    out.app = host.process_name(out.pid);
+    const std::size_t nl = tail.find('\n');
+    if (nl != std::string::npos) out.title = first_line(tail.substr(nl + 1));
+    return true;
+}
+
 inline bool active_window(const Host& host, Window& out) {
+    const Output chained = host.run(
+        {"xdotool", "getactivewindow", "getwindowgeometry", "--shell", "getwindowpid", "getwindowname"});
+    if (chained.ok && parse_chained_window(host, chained.text, out)) return true;
     const Output active = host.run({"xdotool", "getactivewindow"});
     long id = 0;
     if (!active.ok || !integer(active.text, id) || id <= 0) return false;
@@ -427,18 +452,47 @@ def children(node, most):
         child = attempt(lambda: node.get_child_at_index(index))
         if child is not None:
             yield index, child
+CONTAINERS = frozenset((
+    "panel", "filler", "grouping", "group", "section", "form", "landmark", "article",
+    "split pane", "layered pane", "root pane", "glass pane", "option pane",
+    "scroll pane", "scroll area", "viewport", "tool bar", "toolbar", "menu bar",
+    "status bar", "page tab list", "frame", "window", "dialog", "document frame", "document web"
+))
 def find_window():
-    apps = [app for _, app in children(pyatspi.Registry.getDesktop(0), 256)]
-    owned = [app for app in apps if pid > 0 and attempt(app.get_process_id, 0) == pid]
-    windows = [window for app in owned or apps for _, window in children(app, 64)]
-    active = [w for w in windows if attempt(lambda: w.get_state_set().contains(State.ACTIVE), False)]
-    named = [w for w in windows if attempt(w.get_name, "") == title]
-    both = [w for w in active if w in named]
-    if owned:
-        found = both or active or named or (windows if len(windows) == 1 else [])
-    else:
-        found = both or (active if pid <= 0 and len(active) == 1 else [])
-    return found[0] if found else None
+    desktop = pyatspi.Registry.getDesktop(0)
+    apps = []
+    owned_windows = []
+    owned_active = None
+    owned_named = None
+    for _, app in children(desktop, 256):
+        if pid > 0 and attempt(app.get_process_id, 0) == pid:
+            for _, w in children(app, 64):
+                owned_windows.append(w)
+                is_active = attempt(lambda: w.get_state_set().contains(State.ACTIVE), False)
+                is_named = attempt(w.get_name, "") == title
+                if is_active and is_named:
+                    return w
+                if is_active and owned_active is None:
+                    owned_active = w
+                if is_named and owned_named is None:
+                    owned_named = w
+            if owned_active is not None:
+                return owned_active
+            if owned_named is not None:
+                return owned_named
+        else:
+            apps.append(app)
+    if owned_windows:
+        return owned_windows[0] if len(owned_windows) == 1 else None
+    active = []
+    for app in apps:
+        for _, w in children(app, 64):
+            is_active = attempt(lambda: w.get_state_set().contains(State.ACTIVE), False)
+            if is_active and attempt(w.get_name, "") == title:
+                return w
+            if is_active:
+                active.append(w)
+    return active[0] if pid <= 0 and len(active) == 1 else None
 def describe(node, key, parent, depth):
     states = node.get_state_set()
     if not states.contains(State.SHOWING):
@@ -460,22 +514,23 @@ def describe(node, key, parent, depth):
             row["role"] = "search box"
         elif states.contains(State.MULTI_LINE):
             row["role"] = "text area"
-    text = attempt(node.get_text_iface)
-    number = None if text else attempt(node.get_value_iface)
-    if text:
-        size = min(attempt(lambda: Atspi.Text.get_character_count(text), 0), 1000)
-        value = (attempt(lambda: Atspi.Text.get_text(text, 0, size)) or "").replace("\ufffc", "")
-        if states.contains(State.EDITABLE) or value not in ("", row["title"]):
-            row["value"] = value
-    elif number:
-        value = attempt(lambda: Atspi.Value.get_current_value(number))
-        if value is not None:
-            row["value"] = "%g" % value
-    action = attempt(node.get_action_iface)
-    if action:
-        count = min(attempt(lambda: Atspi.Action.get_n_actions(action), 0), 8)
-        names = [attempt(lambda: Atspi.Action.get_action_name(action, n)) for n in range(count)]
-        row["actions"] = [name[:64] for name in names if name]
+    if role not in CONTAINERS or states.contains(State.EDITABLE):
+        text = attempt(node.get_text_iface)
+        number = None if text else attempt(node.get_value_iface)
+        if text:
+            size = min(attempt(lambda: Atspi.Text.get_character_count(text), 0), 1000)
+            value = (attempt(lambda: Atspi.Text.get_text(text, 0, size)) or "").replace("\ufffc", "")
+            if states.contains(State.EDITABLE) or value not in ("", row["title"]):
+                row["value"] = value
+        elif number:
+            value = attempt(lambda: Atspi.Value.get_current_value(number))
+            if value is not None:
+                row["value"] = "%g" % value
+        action = attempt(node.get_action_iface)
+        if action:
+            count = min(attempt(lambda: Atspi.Action.get_n_actions(action), 0), 8)
+            names = [attempt(lambda: Atspi.Action.get_action_name(action, n)) for n in range(count)]
+            row["actions"] = [name[:64] for name in names if name]
     return row
 def walk():
     attempt(lambda: Atspi.set_timeout(300, 300))
@@ -654,11 +709,11 @@ inline std::string content_hash(const std::string& data) {
 }
 
 inline Reply observe(const Host& host) {
-    if (!x11_reachable(host)) return no_x11(host);
+    if (!x11(host)) return no_x11(host);
+    long width = 0, height = 0;
+    if (!display_size(host, width, height)) return no_x11(host);
     Window window;
     if (!active_window(host, window)) return failure("target_not_found", "no active window");
-    long width = 0, height = 0;
-    if (!display_size(host, width, height)) return failure("failed", "display geometry unavailable");
     const std::string w = std::to_string(width), h = std::to_string(height);
     const Output walked = host.run(atspi_command(window));
     const std::string nodes = nodes_json(window, walked.ok ? atspi_nodes(walked.text) : std::vector<Node>());
@@ -700,6 +755,11 @@ inline Reply element_at(const Host& host, const Request& request) {
 inline std::vector<std::string> capture_command(const std::string& tool, const std::string& path) {
     if (tool == "import") return {"import", "-silent", "-window", "root", "-quality", "80", "jpeg:" + path};
     return {"scrot", "-q", "80", path};
+}
+
+inline std::vector<std::string> hash_command(const std::string& tool) {
+    if (tool == "import") return {"import", "-silent", "-window", "root", "-resize", "48x30!", "-depth", "8", "gray:-"};
+    return {};
 }
 
 inline std::vector<std::string> capture_tools(const Host& host) {
@@ -779,13 +839,24 @@ inline std::string base64(const std::string& data) {
 }
 
 inline Reply frame(const Host& host, bool pixels) {
-    if (!x11_reachable(host)) return no_x11(host);
+    if (!x11(host)) return no_x11(host);
+    long width = 0, height = 0;
+    if (!display_size(host, width, height)) return no_x11(host);
     if (xwayland(host)) return failure("unsupported", "screen capture needs an X11 session; XWayland cannot see the desktop");
     const std::vector<std::string> tools = capture_tools(host);
     if (tools.empty()) return failure("unsupported", "screen capture needs ImageMagick import or scrot in PATH");
-    long width = 0, height = 0;
-    if (!display_size(host, width, height)) return failure("failed", "display geometry unavailable");
     for (const auto& tool : tools) {
+        if (!pixels) {
+            const std::vector<std::string> cmd = hash_command(tool);
+            if (!cmd.empty()) {
+                const Output gray = host.run(cmd);
+                if (gray.ok && !gray.text.empty()) {
+                    return {true, false,
+                            "{\"width\":48,\"height\":30,\"scale_factor\":1.0,\"bytes_b64\":\"\",\"content_hash\":\"" +
+                                content_hash(gray.text) + "\"}"};
+                }
+            }
+        }
         const Output image = host.grab(tool);
         if (!image.ok || image.text.compare(0, 2, "\xFF\xD8") != 0) continue;
         return {true, false,
@@ -806,9 +877,8 @@ inline Reply synthesized(bool ok, const char* detail) {
     return outcome(ok, "hid_coordinate", ok ? detail : "xdotool failed to send input");
 }
 
-inline bool on_display(const Host& host, int x, int y) {
-    long width = 0, height = 0;
-    return display_size(host, width, height) && x >= 0 && y >= 0 && x < width && y < height;
+inline bool in_bounds(int x, int y, long width, long height) {
+    return x >= 0 && y >= 0 && x < width && y < height;
 }
 
 inline Reply off_display() { return outcome(false, "hid_coordinate", "point is outside the display"); }
@@ -826,8 +896,8 @@ inline bool send(const Host& host, const std::vector<std::string>& modifiers, co
     return false;
 }
 
-inline Reply click(const Host& host, const Request& r) {
-    if (!on_display(host, r.x, r.y)) return off_display();
+inline Reply click(const Host& host, const Request& r, long width, long height) {
+    if (!in_bounds(r.x, r.y, width, height)) return off_display();
     return synthesized(send(host, r.modifiers,
                             {"mousemove", std::to_string(r.x), std::to_string(r.y), "click", "--repeat",
                              std::to_string(r.clicks), "--delay", "60", r.button},
@@ -839,12 +909,12 @@ inline bool move(const Host& host, const Request& r) {
     return host.run({"xdotool", "mousemove", std::to_string(r.x), std::to_string(r.y)}).ok;
 }
 
-inline Reply move_cursor(const Host& host, const Request& r) {
-    return on_display(host, r.x, r.y) ? synthesized(move(host, r), "moved") : off_display();
+inline Reply move_cursor(const Host& host, const Request& r, long width, long height) {
+    return in_bounds(r.x, r.y, width, height) ? synthesized(move(host, r), "moved") : off_display();
 }
 
-inline Reply drag(const Host& host, const Request& r) {
-    if (!on_display(host, r.x, r.y) || !on_display(host, r.to_x, r.to_y)) return off_display();
+inline Reply drag(const Host& host, const Request& r, long width, long height) {
+    if (!in_bounds(r.x, r.y, width, height) || !in_bounds(r.to_x, r.to_y, width, height)) return off_display();
     std::vector<std::string> steps{"mousemove", std::to_string(r.x), std::to_string(r.y), "mousedown", r.button};
     constexpr int parts = 5;
     for (int n = 1; n <= parts; ++n)
@@ -854,8 +924,8 @@ inline Reply drag(const Host& host, const Request& r) {
     return synthesized(send(host, r.modifiers, steps, r.button), "dragged");
 }
 
-inline Reply scroll(const Host& host, const Request& r) {
-    if (r.has_point && !on_display(host, r.x, r.y)) return off_display();
+inline Reply scroll(const Host& host, const Request& r, long width, long height) {
+    if (r.has_point && !in_bounds(r.x, r.y, width, height)) return off_display();
     if (r.has_point && !move(host, r)) return synthesized(false, "");
     const auto axis = [&](int amount, const char* forward, const char* backward) {
         const std::string button = amount > 0 ? forward : backward;
@@ -897,12 +967,13 @@ inline Reply key_combo(const Host& host, const Request& r) {
 }
 
 inline Reply input(const Host& host, const Request& r) {
-    if (!x11_reachable(host)) return no_x11(host);
+    long width = 0, height = 0;
+    if (!x11(host) || !display_size(host, width, height)) return no_x11(host);
     switch (r.op) {
-    case Op::Click: return click(host, r);
-    case Op::MoveCursor: return move_cursor(host, r);
-    case Op::Drag: return drag(host, r);
-    case Op::Scroll: return scroll(host, r);
+    case Op::Click: return click(host, r, width, height);
+    case Op::MoveCursor: return move_cursor(host, r, width, height);
+    case Op::Drag: return drag(host, r, width, height);
+    case Op::Scroll: return scroll(host, r, width, height);
     case Op::TypeText: return type_text(host, r);
     case Op::Paste: return paste(host, r);
     case Op::KeyCombo: return key_combo(host, r);
@@ -968,6 +1039,7 @@ inline Reply run(const Request& request, const Host& host) {
     case Op::OpenApp: return open_app(host, request.app_name);
     case Op::Capture: return frame(host, true);
     case Op::FrameHash: return frame(host, false);
+    case Op::StopStream: return {true, false, "{\"ok\":true}"};
     case Op::ResetInput: return outcome(true, "hid_coordinate", "input reset");
     case Op::Quit: break;
     }

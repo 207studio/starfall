@@ -71,6 +71,11 @@ void place(Hud& hud, const sfl::OverlayCommand& command) {
     }
 }
 
+void set_visible(const Hud& hud, bool visible) {
+    webkit_web_view_evaluate_javascript(hud.view, sfl::visibility_script(visible), -1, nullptr, nullptr, nullptr, nullptr,
+                                        nullptr);
+}
+
 void apply(Hud& hud, const std::string& line) {
     sfl::OverlayCommand command;
     if (!sfl::parse_command(line, command)) return;
@@ -82,15 +87,18 @@ void apply(Hud& hud, const std::string& line) {
             gtk_widget_show_all(widget);
             gtk_window_present(hud.window);
             gtk_widget_grab_focus(GTK_WIDGET(hud.view));
+            set_visible(hud, true);
             break;
         case sfl::OverlayCommand::Show:
         case sfl::OverlayCommand::Guide:
             gtk_window_set_focus_on_map(hud.window, FALSE);
             gtk_widget_show_all(widget);
+            set_visible(hud, true);
             break;
         case sfl::OverlayCommand::Dismiss:
         case sfl::OverlayCommand::Hide:
             gtk_widget_hide(widget);
+            set_visible(hud, false);
             break;
         case sfl::OverlayCommand::Quit:
             gtk_main_quit();
@@ -146,9 +154,16 @@ gboolean on_load_failed(WebKitWebView*, WebKitLoadEvent, const char*, GError* er
     return FALSE;
 }
 
-gboolean on_delete(GtkWidget* widget, GdkEvent*, gpointer) {
+void on_load_changed(WebKitWebView*, WebKitLoadEvent event, gpointer data) {
+    if (event != WEBKIT_LOAD_FINISHED) return;
+    const Hud& hud = *static_cast<Hud*>(data);
+    set_visible(hud, gtk_widget_get_visible(GTK_WIDGET(hud.window)) != FALSE);
+}
+
+gboolean on_delete(GtkWidget* widget, GdkEvent*, gpointer data) {
     if (!stdin_is_controlled()) return FALSE;
     gtk_widget_hide(widget);
+    if (auto* hud = static_cast<Hud*>(data)) set_visible(*hud, false);
     return TRUE;
 }
 
@@ -181,7 +196,8 @@ void build(Hud& hud, const std::string& secret) {
 
     g_signal_connect(hud.view, "decide-policy", G_CALLBACK(on_decide_policy), &hud);
     g_signal_connect(hud.view, "load-failed", G_CALLBACK(on_load_failed), &hud);
-    g_signal_connect(hud.window, "delete-event", G_CALLBACK(on_delete), nullptr);
+    g_signal_connect(hud.view, "load-changed", G_CALLBACK(on_load_changed), &hud);
+    g_signal_connect(hud.window, "delete-event", G_CALLBACK(on_delete), &hud);
     g_signal_connect(hud.window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
     share_secret(hud, secret);
     webkit_web_view_load_uri(hud.view, hud.config.url.c_str());

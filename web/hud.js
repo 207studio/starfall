@@ -9,7 +9,7 @@
   badge.id = "hud-progress";
   badge.hidden = true;
   badge.setAttribute("role", "status");
-  badge.setAttribute("style", "align-self:flex-start;padding:2px 9px;border-radius:12px;background:var(--me);color:white;font-size:12px;font-weight:600");
+  badge.setAttribute("style", "align-self:flex-start;padding:2px 9px;border-radius:12px;background:var(--gold);color:var(--on-lit);font-size:12px;font-weight:650");
   banner.prepend(badge);
   const actions = $("ask-actions");
   const yesBtn = $("confirm-yes");
@@ -36,7 +36,7 @@
   let speedChanged = false;
 
   const face = window.BotFace
-    ? window.BotFace.mount($("bar-face"), { shape: "star", color: "#7b86eb", size: 36, state: "idle" })
+    ? window.BotFace.mount($("bar-face"), { shape: "star", color: "#c49234", size: 36, state: "idle" })
     : null;
   let turn = 0;
   let generation = 0;
@@ -110,9 +110,10 @@
       cstlConnected = true;
       const look = state && state.settings && state.settings.botLook;
       if (look && face) {
-        face.update({ shape: look.shape || "star", color: look.color || "#7b86eb" });
+        face.update({ shape: look.shape || "star", color: look.color || "#c49234" });
       }
-      const title = (look && look.title) ? `키위 · ${look.title}에게 메시지 보내기` : "키위에게 메시지 보내기";
+      const botName = (look && look.name && look.name.trim()) || "조율자";
+      const title = (look && look.title) ? `${botName} · ${look.title}에게 메시지 보내기` : `${botName}에게 메시지 보내기`;
       placeholder = title;
       if (!busy && !replyId) input.placeholder = title;
       input.setAttribute("aria-label", title);

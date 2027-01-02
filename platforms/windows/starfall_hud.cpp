@@ -881,7 +881,7 @@ std::wstring bridge_script() {
 std::wstring fallback_page() {
     return sfw::widen("<!doctype html><meta charset=utf-8><body style='font:14px Segoe UI;background:#1b1838;color:#fff;padding:20px'>"
                       "<p>Starfall is not reachable on " + g_origin.substr(7) +
-                      ".</p><p><a style='color:#7b86eb' href='" + g_home + "'>Retry</a></p>");
+                      ".</p><p><a style='color:#e9c46a' href='" + g_home + "'>Retry</a></p>");
 }
 
 void attach(ICoreWebView2Controller* controller) {

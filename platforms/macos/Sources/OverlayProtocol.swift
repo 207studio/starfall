@@ -23,7 +23,7 @@ struct Annotation: Codable, Equatable {
     var to: WirePoint?
     var point: WirePoint?
     var text: String?
-    var color = "#7b86eb"
+    var color = "#d6a43a"
     var bgColor = "#111827cc"
 
     enum CodingKeys: String, CodingKey {

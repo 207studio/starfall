@@ -259,8 +259,8 @@ inline bool operator==(const Display& a, const Display& b) {
     return a.area.x == b.area.x && a.area.y == b.area.y && a.area.w == b.area.w && a.area.h == b.area.h && a.unit == b.unit;
 }
 
-constexpr std::uint32_t kPeriwinkle = 0x7b86eb;
-constexpr std::uint32_t kPeriwinkleDeep = 0x606bd4;
+constexpr std::uint32_t kPeriwinkle = 0xd6a43a;
+constexpr std::uint32_t kPeriwinkleDeep = 0xb8871c;
 constexpr std::uint32_t kCoral = 0xcd7c5c;
 constexpr std::uint32_t kSage = 0xa8bda0;
 
@@ -339,7 +339,7 @@ struct Annotation {
     std::optional<Rect> rect;
     std::optional<Vec2> from, to, point;
     std::optional<std::string> text;
-    std::string color = "#7b86eb", bg_color = "#111827cc";
+    std::string color = "#d6a43a", bg_color = "#111827cc";
 };
 
 struct GuideStep {

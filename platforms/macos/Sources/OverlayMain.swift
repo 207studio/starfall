@@ -152,7 +152,7 @@ enum SelfTest {
         var found = 0
         for i in 0..<(width * height) {
             let p = pixels + i * 4
-            if abs(Int(p[0]) - 0x7b) < 6 && abs(Int(p[1]) - 0x86) < 6 && abs(Int(p[2]) - 0xeb) < 6 && p[3] > 250 {
+            if abs(Int(p[0]) - 0xd6) < 6 && abs(Int(p[1]) - 0xa4) < 6 && abs(Int(p[2]) - 0x3a) < 6 && p[3] > 250 {
                 found += 1
             }
         }

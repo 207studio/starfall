@@ -46,7 +46,7 @@ void annotations() {
         R"({"kind":"text","text":"Hello","point":{"x":11,"y":12},"bg_color":"#223344aa"}]})");
     CHECK(marks.kind == CommandKind::Annotate && marks.has_display && marks.items.size() == 5 && marks.ttl_ms == 4000);
     CHECK(marks.items[0].kind == AnnotationKind::Circle && marks.items[0].point->x == -200 && !marks.items[0].rect);
-    CHECK(marks.items[0].color == "#7b86eb" && marks.items[0].bg_color == "#111827cc");
+    CHECK(marks.items[0].color == "#d6a43a" && marks.items[0].bg_color == "#111827cc");
     CHECK(marks.items[1].rect->w == 3 && !marks.items[1].point);
     CHECK(marks.items[2].kind == AnnotationKind::Arrow && marks.items[2].from->y == 8 && marks.items[2].to->x == 9);
     CHECK(marks.items[2].color == "#ffff00" && marks.items[3].kind == AnnotationKind::Box && marks.items[3].rect->h == 4);

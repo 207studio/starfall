@@ -4232,7 +4232,7 @@ void main(){
 	}
 	const CURSOR_CSS = `:where(.cstl-face){position:relative;display:inline-block;flex:none;vertical-align:middle}
 .cstl-cur{position:absolute;left:0;top:0;width:0;height:0;--c:var(--sf,#A56CC1)}.cstl-cur svg{position:absolute;overflow:visible;transform-origin:0 0;filter:drop-shadow(0 1.5px 2px rgb(0 0 0/.28))}.cstl-cur .cstl-b{fill:var(--c)}.cstl-o1{fill:none;stroke:rgb(20 22 34/.62);stroke-linejoin:round}.cstl-o2{fill:none;stroke:#fff;stroke-linejoin:round}
-.cstl-ring{box-sizing:border-box;position:absolute;left:-14px;top:-14px;width:28px;height:28px;border-radius:50%;border:2px solid #7B86EB;opacity:0}.cstl-click .cstl-ring{opacity:.7;transform:scale(1.15)}.cstl-click svg{transform:scale(.88)}.cstl-think svg{transform:rotate(-4.5deg)}.cstl-warn{--c:#CD7C5C!important}
+.cstl-ring{box-sizing:border-box;position:absolute;left:-14px;top:-14px;width:28px;height:28px;border-radius:50%;border:2px solid #c49234;opacity:0}.cstl-click .cstl-ring{opacity:.7;transform:scale(1.15)}.cstl-click svg{transform:scale(.88)}.cstl-think svg{transform:rotate(-4.5deg)}.cstl-warn{--c:#CD7C5C!important}
 .cstl-pop svg{animation:cstl-pop .24s cubic-bezier(.34,1.45,.64,1)}.cstl-pop .cstl-ring{animation:cstl-rip .34s cubic-bezier(.16,1,.3,1)}@keyframes cstl-pop{22%{transform:scale(.88)}62%{transform:scale(1.12)}}@keyframes cstl-rip{0%{transform:scale(.28);opacity:.82}100%{transform:scale(2.1);opacity:0}}
 @media(prefers-reduced-motion:reduce){.cstl-pop svg,.cstl-pop .cstl-ring{animation:none}}`;
 	const MODES = {

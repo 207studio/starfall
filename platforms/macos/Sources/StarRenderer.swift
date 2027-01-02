@@ -218,8 +218,8 @@ enum Palette {
             alpha: alpha)
     }
 
-    static let periwinkle = hex(0x7b86eb)
-    static let deep = hex(0x606bd4)
+    static let periwinkle = hex(0xd6a43a)
+    static let deep = hex(0xb8871c)
     static let coral = hex(0xcd7c5c)
     static let sage = hex(0xa8bda0)
     static let paper = hex(0xffffff, 0.97)
@@ -318,7 +318,7 @@ final class StarRenderer {
         halo.shadowOffset = .zero
         halo.shadowRadius = 8
         halo.shadowOpacity = 0.9
-        outline.strokeColor = Palette.hex(0x7b86eb, 0.8)
+        outline.strokeColor = Palette.hex(0xd6a43a, 0.85)
         outline.lineWidth = 2
     }
 

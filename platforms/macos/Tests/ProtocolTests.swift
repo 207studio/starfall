@@ -104,8 +104,8 @@ enum ProtocolTests {
         guard let command = OverlayCommand.parse(wire), case .annotate(let display, let items, let ttl) = command,
               let encoded = try? command.wire() else { return expect(false, "parse annotations") }
         expect(OverlayCommand.parse(encoded) == command && ttl == 4000 && items.map(\.kind) == [.circle, .arrow, .box, .text], "annotation roundtrip")
-        expect(items.allSatisfy { $0.color == "#7b86eb" && $0.bgColor == "#111827cc" }, "default colors")
-        expect(Palette.parseHex("#7B86EB", fallback: Palette.ink) == Palette.periwinkle, "hex rgb")
+        expect(items.allSatisfy { $0.color == "#d6a43a" && $0.bgColor == "#111827cc" }, "default colors")
+        expect(Palette.parseHex("#D6A43A", fallback: Palette.ink) == Palette.periwinkle, "hex rgb")
         expect(Palette.parseHex("#111827cc", fallback: Palette.ink) == Palette.hex(0x111827, 0.8), "hex rgba")
         expect(Palette.parseHex("#-12345", fallback: Palette.ink) == Palette.ink, "invalid hex")
         let main = CGRect(x: 0, y: 0, width: 640, height: 400)

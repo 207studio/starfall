@@ -378,7 +378,7 @@ public:
 void paint_annotations(Gdiplus::Graphics& g, const std::vector<Annotation>& items, const Area& screen, const Typeface& face) {
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     for (const auto& item : items) {
-        const Gdiplus::Color ink(parse_hex_rgba(item.color, 0xff7b86ebu));
+        const Gdiplus::Color ink(parse_hex_rgba(item.color, 0xffd6a43au));
         Gdiplus::Pen pen(ink, 3.0f);
         switch (item.kind) {
             case AnnotationKind::Circle: {

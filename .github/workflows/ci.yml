@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   blood:
-    name: Blood 0.0.22 & Native (${{ matrix.os }})
+    name: Blood 0.0.30 & Native (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
